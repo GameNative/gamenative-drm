@@ -1,6 +1,8 @@
 # In-game upscalers (NeuralScale) in a gamescope session
 
-Status: **plan.** Nothing here is written, measured or shipped.
+Status: **adopted.** §6 is the placement of every artefact across the two repos;
+the code lands as it is written, and hardware verification is carried as the
+named debts in §5 rather than as gates.
 
 This is an **in-game DLL integration**, not an upscaler of ours and not
 gamescope's built-in one. The game keeps doing exactly what it does today — it
@@ -290,52 +292,137 @@ The corollary for scope: a title that calls no upscaler API gets nothing from
 this, and that boundary is hard. Titles on FSR 2 get MVs of insufficient quality.
 Titles on DLSS, FSR 3+ or XeSS are the target set.
 
-## 5. Probes
+## 5. What can be settled without a device
 
-Cheap, read-only, and each decides a branch. None is a build.
+The adoption below does **not** wait on hardware. Every item is either answerable
+from the tree, the fork's own documentation, or a static property of this repo —
+and the few that genuinely need a device are carried as named debts rather than
+as gates.
 
-| # | question | how it is settled | if the answer is no |
-|---|---|---|---|
-| P1 | is the unit's Hexagon arch one the fork bundles (v79 = Odin 3, v81)? | the README's table and the unit's SoC id | NPU is the v73/v75 port, not a package |
-| P2 | does QNN load in the guest process and report a device? | the fork's own log lines from `fsr4_qnn.c` | NPU backends off; GPU backends only |
-| P3 | does that process hold an fd on a FastRPC node? | `/proc/<pid>/fd` while a QNN context is alive | same as P2 |
-| P4 | which of the layer's nine extensions does our shim already pass to the guest? | one session, the shim's per-process feature line | the missing ones become our decision, not the layer's |
-| P5 | does the guest reach our ICD with the layer in front of it? | one game, one launch, `last_gpu_us` in the mailbox | the layer cannot be used under our route at all |
-| P6 | does gamescope's own `vkCreateDevice` survive the layer? | the session reaches the compositor | the layer is kept out of gamescope's process (§3) |
-| P7 | does a DLL-override install survive a session and a container switch? | `WINEDLLOVERRIDES` and `WINEDLLPATH` read back from the guest env | the bridge never loads and the layer idles |
+**Settled from the tree, no device needed.**
 
-P5 and P7 are the ones that would sink this quietly: a layer that is discovered
-but never doorbelled looks identical to a working install from the outside.
+- *Which extensions reach the guest.* None of the layer's nine are named anywhere
+  in `icd_shim`: no mask rule touches `VK_EXT_descriptor_buffer`,
+  `VK_EXT_mutable_descriptor_type`, `VK_KHR_compute_shader_derivatives`,
+  `VK_KHR_shader_integer_dot_product`, `VK_KHR_shader_float16_int8`,
+  `VK_KHR_8bit_storage`, `VK_KHR_16bit_storage` or
+  `VK_KHR_buffer_device_address`. What the driver reports is what the guest gets,
+  and the layer may ask for any of them. The one that *is* conditional is
+  `VK_ANDROID_external_memory_android_hardware_buffer`, which the shim only
+  **adds** when `placed::enabled()`, `export::enabled()` or
+  `AHB_IMPORT_ALLOWED` (`proxy.rs:11451`); a guest that asks for it itself still
+  gets it forwarded, so the layer's AHB import works and the *addition* stays
+  reserved for the swapchain path.
+- *Which Hexagon arch a unit has.* The fork's README table is explicit and the
+  fleet's SoCs are known: Adreno 830 → v79, 740 → v73, mt6899 → not in the table.
+- *The model sizes.* Read from the layer's own constants (§1), including the fact
+  that `render_w/h` and `output_w/h` are different numbers.
 
-## 6. Staged plan
+**Settled structurally.**
 
-**Stage 0 — probes.** P1–P7, one session each on Odin 3, Nova and RP6 — Odin 3
-first, because it is the only NPU-capable unit we own. The deliverable is a row
-per device. No code.
+- *gamescope never has to be asked.* The layer does not need to be an *implicit*
+  layer. Wine activates layers through `VK_INSTANCE_LAYERS`, which gamescope's
+  own instance never sets, so an **explicit** layer reachable through
+  `VK_LAYER_PATH` plus `VK_INSTANCE_LAYERS=VK_LAYER_WINLATOR_fsr4_npu` on the
+  guest reaches the game and leaves gamescope's `vkCreateInstance` untouched.
+  That does not prove the layer is harmless in gamescope's process — it means
+  gamescope's process is no longer part of the question. The fork installs it
+  into `implicit_layer.d` because Winlator has no reason not to.
 
-**Stage 1 — package and plumb, do not port.** If P5 and P7 pass, the fork's two
-halves ship as-is: the layer `.so` plus its manifest in `implicit_layer.d`, the
-bridge DLLs into the prefix's `WINEDLLPATH` with `WINEDLLOVERRIDES`, the asset
-pack from user storage, and `ADSP_LIBRARY_PATH` for the QNN half. The app-side
-work is a per-container seed (backend class, sync/async, sharpness) and a way to
-stage the user-supplied QNN runtime; live switching stays the layer's own control
-word, because that is what the mailbox is for. Nothing in `gamenative-drm`
-changes: §2's table is the whole story. Nothing in gamescope changes either —
-`-F` keeps whatever the user set (§3).
+**Carried as debts, with the check named.**
 
-**Stage 2 — contingency only.** If P5 fails — the layer cannot live above our ICD
-with winevulkan in the way — the seam consumer moves into the shim instead: hook
-`vkCmdUpdateBuffer`, recognise the doorbell and mailbox, and dispatch into the
-guest's command buffer from there. Shape it like `liblsfg_engine.so` (leaf
-library, 16-symbol allowlist, host table) for the reason doc 17 gives: the ICD's
-export gate (`tools/check-exports.sh`) admits three Khronos entry points and
-nothing else. This is a large cost for one benefit — not depending on layer
-discovery — so it is a contingency, not a stage to start.
+| # | debt | the check when a device is available |
+|---|---|---|
+| D1 | does QNN load in the guest process and report a device? | the layer's own `HTP v81 runtime initialized` line |
+| D2 | does that process hold a FastRPC fd? | `/proc/<pid>/fd` while a QNN context is alive |
+| D3 | does the seam survive our ICD (the doorbell reaches the layer, `last_gpu_us` updates)? | one launch, the layer's mailbox ack |
+| D4 | does a DLL-override install survive a container switch? | `WINEDLLOVERRIDES`/`WINEDLLPATH` read back from the guest env |
+| D5 | does `VK_INSTANCE_LAYERS` reach winevulkan? | the layer's `vkCreateDevice attached` line in a guest log |
 
-**Stage 3 — NPU on the Adreno 740 units.** Only if stage 1's HUD shows the GPU
-backends worth having and the v73 recipe is as mechanical as the README claims.
-It needs no new algorithm, and it is the only way this feature reaches more than
-one unit we own.
+D5 is the one that gates the structural answer above: winevulkan is expected to
+honour `VK_INSTANCE_LAYERS`, and this repo has never depended on it. If it does
+not, the fallback is the fork's own arrangement (implicit layer) plus a gamescope
+probe, i.e. D5 failing costs one env var and one unknown.
+
+## 6. Adoption: every artefact, and where it lands
+
+The instruction is to adopt the whole stack rather than gate it behind probes, so
+what follows is a placement table — no stage waits for a device. What *does* wait
+is verification of anything that only runs at frame time, and that is §5's debt
+list.
+
+| artefact of `a0ab6b0f` | home | why there |
+|---|---|---|
+| `fsr4npu/{fsr4_layer,fsr4_pipeline,fsr4_builtin,fsr412_lite,fsr411_full_gpu,fsr3_gpu,fsr4_qnn}.c` | **gamenative-drm**, `neuralscale/` | a guest-side native library with an export gate, exactly `lsfg/`'s shape (§6.1) |
+| `neuralscale.map` + `tools/build-neuralscale.sh` | **gamenative-drm** | same roll as `lsfg_engine.map` and `tools/build-lsfg.sh` |
+| `fsr4_seam_proto.h` | **gamenative-drm**, `neuralscale/` | it is the ABI between the DLLs and the layer; one copy, in the repo that ships the layer |
+| the layer's manifest | **app**, written at launch | its `library_path` is a device path, so it cannot be a build artefact |
+| `fsr4npu_win/*` (bridges) | **app**, prebuilt into the APK | MinGW/x86_64, loaded by the game; nothing in this repo can link it |
+| HTP skels, `.wpack` graphs, weights, SPIR-V | **app**, staged from the user's copy | not redistributable (the fork's own README says so) |
+| QNN userspace (`libQnnHtp.so`, stubs, `.cat`) | **app**, user-supplied | same |
+| backend / sync / sharpness / control file | **app** | per-container settings, §8 |
+| the HUD's per-frame GPU/NPU milliseconds | **app**, read from the layer's status file | the layer already publishes it |
+
+Nothing lands in gamescope, and nothing lands in the daemon (§2, §3).
+
+### 6.1 The drm half: build the layer here
+
+The layer is the one part of this feature that is a *native library in the guest*,
+and this repo already owns that role for frame generation: `lsfg/` holds the
+sources, `lsfg_engine.map` pins the export surface, and `tools/build-lsfg.sh`
+builds it for both host and Android. The FSR 4 layer gets the same treatment, for
+the same reasons doc 17 gives — the ICD's dynamic table is pinned to three
+Khronos entry points, so anything of this size lives in a leaf library with its
+own allowlist rather than inside `libadrenotools_gamescope.so`.
+
+Concretely, on adoption:
+
+- `neuralscale/` — the seven translation units, `fsr4_seam_proto.h`, and the
+  shaders the layer embeds, taken from `a0ab6b0f` with their licence headers
+  (`fsr4_seam_proto.h` and the pipeline files are GPL-3-or-later, same family as
+  this repo; the SPIR-V is AMD MIT and Qualcomm's redistributables stay out).
+- `neuralscale/neuralscale.map` — the allowlist. The layer's loader entry points
+  are the two Khronos layer entry points (`vkGetInstanceProcAddr`,
+  `vkGetDeviceProcAddr` chains plus `vkNegotiateLoaderLayerInterfaceVersion`),
+  which is a different set from the ICD's three and is what the map has to pin.
+- `tools/build-neuralscale.sh` — modelled on `build-lsfg.sh`: host and `android`
+  targets, the NDK toolchain, `-fvisibility=hidden`, and `check-exports.sh`
+  extended to audit the new library's dynamic table.
+- Packaging: the `.so` goes into the payload beside `libgndrm_shim.so`, and the
+  app writes the manifest that points at it.
+
+What the drm half does **not** do: run an upscaler, hook `vkCmdUpdateBuffer`,
+allocate anything for it, or change the ring, the park rule, the latch grid or
+the limiter. §2's table stands. If a device ever shows the seam failing (D3), the
+answer is not to move the consumer into the shim pre-emptively — that was stage 2
+in the earlier draft and it is exactly the kind of unverified re-architecture the
+adoption instruction rules out.
+
+### 6.2 The app half
+
+Already written and compiling: the settings, the control file, and the launch
+environment (`NeuralscaleSettings`). What adoption adds on top:
+
+- **Stage the layer and the manifest.** The layer ships in the payload, so the
+  manifest is the only thing to write: `library_path` = the payload's absolute
+  path, `type` = explicit, plus the `disable_environment` the fork uses
+  (`WINLATOR_FSR4_DISABLE_LAYER`).
+- **`VK_INSTANCE_LAYERS`** for the guest, and *not* for gamescope (§5). This
+  replaces the implicit-layer placement.
+- **Stage the bridges** into the container prefix, or point `WINEDLLPATH` at the
+  APK's own copy — the latter is what the current code does and needs no
+  per-container write.
+- **Stage the user's QNN assets** from a known folder into app-private storage,
+  `chmod 0755` for the skels (`fsr4_qnn.c` will not load a skel it cannot
+  execute), and refuse the NPU class when they are absent.
+- **Live switching** from the QuickMenu by rewriting the control file, which the
+  layer re-reads every 200 ms — no restart, no new mechanism.
+- **The HUD row**: backend tag, `render → output`, GPU/NPU milliseconds, read
+  from the layer's status file.
+
+Nothing here waits on hardware to be written; all of it waits on hardware to be
+believed.
+
 
 ## 7. Invariants
 
@@ -369,9 +456,10 @@ one unit we own.
 | Backend choice | per-container **seed**, live override in-session | the seven IDs are `WL_FSR_BACKEND_*`; expose three classes (off / GPU / NPU) and let the layer rank within a class |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
-| Layer + manifest | shipped, if stage 1 is taken | GPL-3, same licence family as this repo |
-| Bridge DLLs | built from `fsr4npu_win/` with MinGW | they are the feature, not glue |
-| HTP skels, `.wpack` graphs, weights, SPIR-V | already in that tree | Qualcomm redistributables plus AMD MIT; all of it belongs in `THIRD_PARTY_NOTICES` |
+| Layer `.so` | built here, packaged into the payload (§6.1) | GPL-3-or-later, same licence family as this repo |
+| Layer manifest | written by the app at launch | a device path, not a build artefact |
+| Bridge DLLs | built from `fsr4npu_win/` with MinGW, shipped in the APK | they are the feature, not glue |
+| HTP skels, `.wpack` graphs, weights, SPIR-V | staged from the user's copy | Qualcomm redistributables plus AMD MIT; all of it belongs in `THIRD_PARTY_NOTICES` |
 | QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, stubs, `.cat`) | **user-supplied**, staged into app-private storage | not redistributable |
 
 Permission is settled. Asked in that thread whether GameNative could take it, the
@@ -381,19 +469,23 @@ negotiation.
 
 ## 9. What would make us drop it
 
-- **P7 fails, or the override is fragile.** No bridge DLL, no seam, no feature:
-  the game keeps the upscaler it ships, and nothing else in the session changes.
-- P2 fails on Odin 3 — the only NPU-capable unit we own. Then this is a GPU-only
-  feature, and its case rests on beating **the upscaler the game already calls**
-  (DLSS, FSR 2/3, XeSS) rather than on anything about gamescope: FSR 4 Lite on
-  Adreno against a title's own XeSS is a much narrower win than against nothing,
-  and on some titles it is no win at all.
-- P5 and P6 both fail: the layer cannot live in our route and cannot be kept out
-  of gamescope, and stage 2 is the only path left. That is disproportionate to
-  the benefit.
-- Stage 1 ships and the measured cost at the panel's resolution on Adreno 740
-  exceeds the frame time the panel leaves (doc 12): the upscaler costs the frames
-  it is meant to buy.
+Adoption is not gated, so none of these stop the work from being written; each is
+a condition under which the shipped feature should be retired or its default
+flipped back to off.
+
+- **D4 shows the override is fragile.** No bridge DLL, no seam, no feature: the
+  game keeps the upscaler it ships, and nothing else in the session changes.
+- **D1 fails on Odin 3** — the only NPU-capable unit we own. Then this is a
+  GPU-only feature, and its case rests on beating **the upscaler the game already
+  calls** (DLSS, FSR 2/3, XeSS) rather than on anything about gamescope: FSR 4
+  Lite on Adreno against a title's own XeSS is a much narrower win than against
+  nothing, and on some titles it is no win at all.
+- **D3 and D5 both fail**: the seam never reaches the layer under our ICD and the
+  explicit-layer route does not work either. That combination leaves no placement
+  that is both functional and safe, and the feature stops at "installed, inert".
+- The measured cost at the panel's resolution on Adreno 740 exceeds the frame
+  time the panel leaves (doc 12): the upscaler costs the frames it is meant to
+  buy.
 - **Power does not fall.** The thread's sharpest objection, left unanswered: on
   Android the limit is often the package's total draw, so moving work to the NPU
   can raise total power even while it frees the GPU. One user reports a large
