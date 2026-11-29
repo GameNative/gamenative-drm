@@ -2,12 +2,14 @@
 
 Status: **plan.** Nothing here is written, measured or shipped.
 
-This is an **in-game DLL integration**, not an upscaler of ours. The upscaler
-runs inside the game's own process, is invoked at the vendor API call the game
-already makes, and writes into the image the game is about to present. It is not
-gamescope's built-in upscaler (`-F fsr|nis|sgsr`), which is a spatial filter on
-the finished composite, and it is not a new stage in this repo's frame path — §2
-shows that the frame path does not change at all.
+This is an **in-game DLL integration**, not an upscaler of ours and not
+gamescope's built-in one. The game keeps doing exactly what it does today — it
+asks for DLSS, FSR or XeSS at a render percentage it chose — and the DLLs
+**substitute the algorithm behind that call**, running FSR 4 on the GPU or the
+Qualcomm NPU and writing into the image the game is about to present. It is not
+`-F fsr|nis|sgsr`, which resamples a finished composite after compositing and
+answers a different question entirely (§3), and it is not a new stage in this
+repo's frame path — §2 shows the frame path does not change at all.
 
 Our stack's role is narrow: host it, plumb it, do not step on it. Every claim
 about `Winlator-NeuralScale@a0ab6b0f` is read from its tree, its README, or its
@@ -115,6 +117,16 @@ Two properties decide most of what follows:
   it silently gets the weakest upscaler. That fallback is why stage 1 is
   low-risk.
 
+Those two sizes are not the same size, and confusing them is easy because the
+layer's own constants are unqualified. **Render** is what the game asks the
+upscaler for — `frame->render_w/h`, the resolution the game actually draws at,
+and the number the 645×360 minimum applies to. **Output** is `frame->output_w/h`,
+the image the game is about to present, which in this route is its swapchain
+image and therefore the size the shim can see. FSR 4 renders at a fixed 1920×1080
+internally and blits to whatever the output is, so a 720p output costs one extra
+linear scale and nothing else; a *render* size below the minimum is the case that
+cannot be served, and only the guest knows it.
+
 ### Which devices get the NPU
 
 The fork's README carries an explicit arch table, and it maps onto this fleet
@@ -178,42 +190,77 @@ imagefs, `WINEDLLPATH`/`WINEDLLOVERRIDES` for the bridge DLLs, the
 `ADSP_LIBRARY_PATH` for the QNN half, an asset pack from user storage, and one
 settings seed. None of it is written here.
 
+The seed exists for one reason, and it is worth being precise about what it can
+and cannot say. The shim sees the guest's swapchain extent, so it can report
+whether the **output** matches the model's fixed 1920×1080 (§1) — a 1080p output
+is a straight blit, anything else pays one linear scale. It cannot see the
+**render** size, so it cannot know whether the model's minimum is respected, and
+it cannot know whether the game calls an upscaler at all: that is decided inside
+the guest, by a DLL the game may never load. A line saying "this session hosts an
+upscaler" would therefore be a claim about a setting, not about anything running.
+What the census may say is the seed and the extent.
+
 The one thing that does change is **frame cost**, and the rule that governs it is
 already this repo's: the cap is a rate, not a phase (`limits.rs`). An upscale
 that lengthens the frame does not move the rate the guest acquires at, and the
 limiter must not be re-derived from the measured frame time or it starts chasing
 the upscaler.
 
-## 3. Where gamescope actually enters
+## 3. The one place gamescope enters: its own device
 
-Three places. Two are real, and one is a mistake this document used to make.
+gamescope creates its own `VkInstance` (`src/rendervulkan.cpp:3638`) and inherits
+the session environment, including the `VK_LAYER_PATH` that points at the
+imagefs's `implicit_layer.d` (`BionicProgramLauncherComponent.java:370`, appended
+per container by `LsfgVkManager`). An implicit layer in that directory is
+therefore discovered by gamescope's own instance, not only by the guest's — and
+this layer's first job is augmenting `vkCreateDevice`.
 
-**Real: gamescope loads the layer too.** gamescope creates its own `VkInstance`
-(`src/rendervulkan.cpp:3638`) and inherits the session environment, including the
-`VK_LAYER_PATH` that points at the imagefs's `implicit_layer.d`
-(`BionicProgramLauncherComponent.java:370`, appended per container by
-`LsfgVkManager`). So an implicit layer in that directory is discovered by
-gamescope's own instance, not only by the guest's. That is the exact failure mode
-`LsfgVkManager.disableLayer()` exists for with the X11 LSFG layer, and doc 17
-records why it was banned: a failed device init took gamescope's
-`vkCreateDevice` with it. Any integration either keeps the layer out of
-gamescope's process or makes it inert there — decided by probe P6, not assumed.
+That is the exact failure mode `LsfgVkManager.disableLayer()` exists for with the
+X11 LSFG layer, and doc 17 records why it was banned: a failed device init took
+gamescope's `vkCreateDevice` with it. Any integration either keeps the layer out
+of gamescope's process or makes it inert there — probe P6, not an assumption.
 
-**Real: gamescope still does the final scale.** The guest presents at its own
-window size; gamescope composites and outputs at `-W`/`-H`. Where that is not a
-1:1 match, gamescope performs the scale, and its `-F` filter (`fsr`, `nis`,
-`sgsr`, all with `--fsr-sharpness`) is then a *second* sharpener on top of a
-temporally upscaled image. That is the only gamescope-side rule this feature
-needs: `-F` goes to `linear` while an in-game upscaler is on. Whether the scale
-exists at all is a property of the panel, not of this feature.
+That is the whole of it.
 
-**Not real: gamescope as a placement.** An earlier draft of this document put
-gamescope's `-F` filter in a table of places a stage "could sit", next to the
-ICD present worker and the daemon. That answered a question nobody asked.
-NeuralScale's placement is fixed by design — inside the game, at the vendor API
-call, writing into the game's own output image — and there is no design freedom
-here to exercise. The questions that are actually open are hosting (this
-section), the filter rule above, and whether the GPU work fits the frame budget.
+### `-F` is not this feature, and this feature is not `-F`
+
+An earlier draft of this document claimed a second gamescope entry: that
+gamescope still scales the window to the session's output, so `-F fsr|nis|sgsr`
+had to go to `linear` while an upscaler was on. That was wrong, and worth
+recording as wrong, because it is the confusion this feature invites.
+
+The two are at different stages and take different inputs:
+
+| | the game's upscaler (this integration) | gamescope's `-F` |
+|---|---|---|
+| where | inside the game's command buffer, at the vendor API call | after compositing, in gamescope's render pass |
+| input | colour, depth, motion vectors, jitter, camera — the full frame descriptor | one finished RGBA (or YCbCr) composite |
+| what it scales | render resolution → the game's own output image | the window / session output → the panel's output |
+| chosen by | the game's own quality menu | the QuickMenu |
+
+The seam does not add upscaling to a game. It **substitutes the algorithm behind
+the upscaler the game already calls**: the game still picks its render percentage
+and still asks for DLSS, FSR or XeSS, and what runs is FSR 4 on the GPU or the
+NPU. `-F` answers a different question — how to show a window that is not the
+panel's size — and would do its job identically whether the game upscaled well,
+upscaled badly, or never upscaled at all.
+
+Two consequences follow, and both cut against the rule the earlier draft
+proposed:
+
+- Where the session presents 1:1 — output size equal to the window size, which is
+  what `EXTRA_OUTPUT_RESOLUTION = off` does by default — gamescope resamples
+  nothing and `-F` performs no work. A "force linear" rule changes nothing there,
+  which is why it looked harmless in the common case.
+- Where the session's output is deliberately below the panel, gamescope's scale is
+  real work the user asked for, and taking its filter away costs quality they
+  chose. Forcing `linear` on a title that never calls an upscaler API would be a
+  pure regression: it removes the only scaling filter the session had, on behalf
+  of a feature that is not running.
+
+So there is no rule. The two settings are independent, and a session that runs
+both sharpening stages is the user's own configuration, visible in the QuickMenu.
+What this integration must not do is decide it on their behalf.
 
 ## 4. The input problem, and why the DLLs are the feature
 
@@ -269,11 +316,12 @@ per device. No code.
 **Stage 1 — package and plumb, do not port.** If P5 and P7 pass, the fork's two
 halves ship as-is: the layer `.so` plus its manifest in `implicit_layer.d`, the
 bridge DLLs into the prefix's `WINEDLLPATH` with `WINEDLLOVERRIDES`, the asset
-pack from user storage, `ADSP_LIBRARY_PATH` for the QNN half, and the one
-gamescope rule from §3. The app-side work is a per-container seed (backend class,
-sync/async, sharpness) and a way to stage the user-supplied QNN runtime; live
-switching stays the layer's own control word, because that is what the mailbox is
-for. Nothing in `gamenative-drm` changes: §2's table is the whole story.
+pack from user storage, and `ADSP_LIBRARY_PATH` for the QNN half. The app-side
+work is a per-container seed (backend class, sync/async, sharpness) and a way to
+stage the user-supplied QNN runtime; live switching stays the layer's own control
+word, because that is what the mailbox is for. Nothing in `gamenative-drm`
+changes: §2's table is the whole story. Nothing in gamescope changes either —
+`-F` keeps whatever the user set (§3).
 
 **Stage 2 — contingency only.** If P5 fails — the layer cannot live above our ICD
 with winevulkan in the way — the seam consumer moves into the shim instead: hook
@@ -306,8 +354,10 @@ one unit we own.
   request; what the guest's device actually has is `advertise.rs`'s decision. Two
   deciders in series is how a title ends up with a feature enabled but not
   implemented.
-- **No second sharpener.** gamescope's `-F fsr|nis|sgsr` off while an in-game
-  upscaler is on, and FSR's own RCAS is the only sharpening in the chain.
+- **gamescope's filter is the user's.** `-F` is a compositor-side resample at a
+  different stage from this integration (§3). Neither the upscaler's presence nor
+  its absence may change it, and the upscaler's own RCAS strength is a separate
+  control with its own scale, not a second use of `--fsr-sharpness`.
 - **Colour.** sRGB and the HDR path (`GNDRM_HDR`) have to reach the frame
   descriptor (`WLFSR4_FLAG_SRGB_OUT`/`HDR` exist for exactly this) or the session
   loses its colour management silently.
@@ -318,7 +368,7 @@ one unit we own.
 |---|---|---|
 | Backend choice | per-container **seed**, live override in-session | the seven IDs are `WL_FSR_BACKEND_*`; expose three classes (off / GPU / NPU) and let the layer rank within a class |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
-| Sharpness | the existing QuickMenu sharpness row | RCAS and `--fsr-sharpness` must not both be live |
+| Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer + manifest | shipped, if stage 1 is taken | GPL-3, same licence family as this repo |
 | Bridge DLLs | built from `fsr4npu_win/` with MinGW | they are the feature, not glue |
 | HTP skels, `.wpack` graphs, weights, SPIR-V | already in that tree | Qualcomm redistributables plus AMD MIT; all of it belongs in `THIRD_PARTY_NOTICES` |
@@ -331,10 +381,13 @@ negotiation.
 
 ## 9. What would make us drop it
 
-- **P7 fails, or the override is fragile.** No bridge DLL, no seam, no feature.
+- **P7 fails, or the override is fragile.** No bridge DLL, no seam, no feature:
+  the game keeps the upscaler it ships, and nothing else in the session changes.
 - P2 fails on Odin 3 — the only NPU-capable unit we own. Then this is a GPU-only
-  feature competing with gamescope's `-F fsr` on its own merit, which is a much
-  weaker case.
+  feature, and its case rests on beating **the upscaler the game already calls**
+  (DLSS, FSR 2/3, XeSS) rather than on anything about gamescope: FSR 4 Lite on
+  Adreno against a title's own XeSS is a much narrower win than against nothing,
+  and on some titles it is no win at all.
 - P5 and P6 both fail: the layer cannot live in our route and cannot be kept out
   of gamescope, and stage 2 is the only path left. That is disproportionate to
   the benefit.
@@ -352,8 +405,11 @@ negotiation.
 
 - **A gamescope-side upscaler of ours.** `-F fsr|nis|sgsr` already ships and the
   app already selects it; a second spatial implementation would be a maintenance
-  regression with no visible difference. The same argument covers Qualcomm's own
-  spatial scaler, which a commenter raised and the author had not considered.
+  regression with no visible difference. It is also not a substitute for this
+  feature — it scales a finished composite, which is the one thing an in-game
+  upscaler cannot do, and it can see none of the inputs one needs (§3). The same
+  argument covers Qualcomm's own spatial scaler, which a commenter raised and the
+  author had not considered.
 - Reimplementing the upscaler in this repo's frame path. Stage 2 is the only
   exception, and only as a contingency.
 - An upscaler in the daemon. It has no Vulkan device and sees the composite after
