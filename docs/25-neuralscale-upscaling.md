@@ -643,6 +643,13 @@ neuralscale-<version>.tzst
   adsp/libQnnHtpV{79,81}Skel.so
 ```
 
+`readelf -d` on all six settles the flat layout rather than leaving it to argument: each
+carries `RUNPATH=[$ORIGIN]` and none NEEDs another, so DT_NEEDED resolves inside the
+payload wherever it is extracted. The only external NEED is `libcdsprpc.so` in the two
+arch stubs, and that is vendor, reached through the sphal namespace the layer already
+dlopen's into (`get_sphal_ns`, `fsr4_qnn.c:164`). That is why the app exports no
+`LD_LIBRARY_PATH` entry for the QNN half — there is nothing for it to do.
+
 `adsp/` is the one subdirectory, and it is load-bearing: `ensure_adsp_path`
 (`fsr4_qnn.c:151`) prepends `<dir>/adsp` to `ADSP_LIBRARY_PATH`, and flattening the skels
 would hand FastRPC the whole asset tree — every SPIR-V and `.wpack` — to scan by name. The
