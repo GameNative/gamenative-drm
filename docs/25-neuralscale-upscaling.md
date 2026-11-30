@@ -30,8 +30,8 @@ halves have different portability:
   all loaded into the game's process through `WINEDLLPATH` +
   `WINEDLLOVERRIDES`. Guest-side; our stack cannot reach in and does not need to.
 - `app/src/main/cpp/fsr4npu/` builds **one** Android library,
-  `libVkLayer_winlator_fsr4_npu.so`, a Khronos loader layer named
-  `VK_LAYER_WINLATOR_fsr4_npu`, installed to
+  `libVkLayer_gamescope_npu.so`, a Khronos loader layer named
+  `VK_LAYER_GAMESCOPE_npu`, installed to
   `<imagefs>/share/vulkan/implicit_layer.d`. It is the *executor*: the bridge
   asks, the layer runs the passes.
 
@@ -323,7 +323,7 @@ as gates.
 - *gamescope never has to be asked.* The layer does not need to be an *implicit*
   layer. Wine activates layers through `VK_INSTANCE_LAYERS`, which gamescope's
   own instance never sets, so an **explicit** layer reachable through
-  `VK_LAYER_PATH` plus `VK_INSTANCE_LAYERS=VK_LAYER_WINLATOR_fsr4_npu` on the
+  `VK_LAYER_PATH` plus `VK_INSTANCE_LAYERS=VK_LAYER_GAMESCOPE_npu` on the
   guest reaches the game and leaves gamescope's `vkCreateInstance` untouched.
   That does not prove the layer is harmless in gamescope's process — it means
   gamescope's process is no longer part of the question. The fork installs it
@@ -375,21 +375,57 @@ the same reasons doc 17 gives — the ICD's dynamic table is pinned to three
 Khronos entry points, so anything of this size lives in a leaf library with its
 own allowlist rather than inside `libadrenotools_gamescope.so`.
 
-Concretely, on adoption:
+Concretely, as adopted:
 
-- `neuralscale/` — the seven translation units, `fsr4_seam_proto.h`, and the
-  shaders the layer embeds, taken from `a0ab6b0f` with their licence headers
-  (`fsr4_seam_proto.h` and the pipeline files are GPL-3-or-later, same family as
-  this repo; the SPIR-V is AMD MIT and Qualcomm's redistributables stay out).
-- `neuralscale/neuralscale.map` — the allowlist. The layer's loader entry points
-  are the two Khronos layer entry points (`vkGetInstanceProcAddr`,
-  `vkGetDeviceProcAddr` chains plus `vkNegotiateLoaderLayerInterfaceVersion`),
-  which is a different set from the ICD's three and is what the map has to pin.
-- `tools/build-neuralscale.sh` — modelled on `build-lsfg.sh`: host and `android`
-  targets, the NDK toolchain, `-fvisibility=hidden`, and `check-exports.sh`
-  extended to audit the new library's dynamic table.
-- Packaging: the `.so` goes into the payload beside `libgndrm_shim.so`, and the
-  app writes the manifest that points at it.
+- `neuralscale/src/` — the seven translation units and their headers
+  (`fsr4_layer`, `fsr4_pipeline`, `fsr4_builtin`, `fsr412_lite`,
+  `fsr411_full_gpu`, `fsr3_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
+  `a0ab6b0f` with their licence headers intact — GPL-3-or-later, same family as
+  this repo. `neuralscale/shaders/` keeps the eight `.comp` sources; they are
+  sources, not inputs: the layer reads `.spv` at runtime from the staged
+  directory, which is where the user's copy supplies them.
+- `tools/exports/libVkLayer_gamescope_npu.map` — the allowlist, and it is a
+  *different* set from the ICD's three: four `vkEnumerate*LayerProperties`/
+  `*ExtensionProperties` entry points, `vkGetInstanceProcAddr`,
+  `vkGetDeviceProcAddr` and `vkNegotiateLoaderLayerInterfaceVersion`. The
+  enumerators are what `VK_INSTANCE_LAYERS` resolves against — a build that hides
+  them installs and never activates — so they are pinned, not left local.
+- `tools/build-neuralscale.sh` — modelled on `build-lsfg.sh`: NDK host and
+  `android` targets, the version script, `--strip-all`,
+  `-z max-page-size=16384`. It is C, so no libc++ and no libvulkan: the artifact's
+  whole NEEDED set is `liblog`, `libdl`, `libc`.
+- `tools/build-android.sh` calls it, so the layer is a sibling of the cargo
+  artifacts in the same release directory; `tools/check-exports.sh` audits it as
+  the fourth shipped library.
+- Packaging (`gamescope`'s `android/package-gamescope.sh`) copies it to
+  `lib/libVkLayer_gamescope_npu.so` in the payload, beside `libgndrm_shim.so`,
+  and adds it to the existence and freshness guards the other artifacts already
+  pass through. It is deliberately **not** under `share/vulkan`: see §3.
+
+### 6.1.1 What the shim does to the layer's device
+
+Worth recording because it is the one place the two designs touch. The layer
+works by augmenting the game's `vkCreateDevice` feature chain and retrying with
+the game's original list when the driver refuses. The shim intercepts that same
+call:
+
+- **The `pNext` chain passes through.** `gn_vkCreateDevice` copies
+  `VkDeviceCreateInfo` and rewrites only the extension list, the loader's chain
+  link, and a `strip` set drawn from `wsi_policy::stripped_feature_stypes()` plus
+  the robustness2/placed structs when those are faked. A
+  `VkPhysicalDeviceVulkan12Features` the layer added is not in that set, so the
+  driver sees it.
+- **The core feature mask does not touch this.** `advertise::mask` intersects
+  eleven `VkPhysicalDeviceFeatures` bits that the X11 wrapper had lifted
+  (`geometryShader`, `dualSrcBlend`, the clip/cull distances, …). `shaderInt8`,
+  `shaderFloat16`, `storageBuffer8BitAccess` and
+  `shaderIntegerDotProduct` live in the 1.2/1.3 feature structs, are not in that
+  list, and are not in `CoreFeatures` at all — so the shim neither lifts nor
+  masks them; the driver's answer is what the layer gets.
+- **The one extension that is conditional** is
+  `VK_ANDROID_external_memory_android_hardware_buffer`: the shim only *adds* it
+  when `placed::enabled()`, `export::enabled()` or `AHB_IMPORT_ALLOWED`. A guest
+  that names it itself still has it forwarded, which is the path the layer takes.
 
 What the drm half does **not** do: run an upscaler, hook `vkCmdUpdateBuffer`,
 allocate anything for it, or change the ring, the park rule, the latch grid or
@@ -400,28 +436,55 @@ adoption instruction rules out.
 
 ### 6.2 The app half
 
-Already written and compiling: the settings, the control file, and the launch
-environment (`NeuralscaleSettings`). What adoption adds on top:
+`NeuralscaleSettings` is the whole surface: three per-container settings
+(`neuralscaleBackend`, `neuralscaleSync`, `neuralscaleSharpness`), the manifest,
+the launch environment, the control seed, and the asset staging. Nothing in it
+runs an upscaler.
 
-- **Stage the layer and the manifest.** The layer ships in the payload, so the
-  manifest is the only thing to write: `library_path` = the payload's absolute
-  path, `type` = explicit, plus the `disable_environment` the fork uses
-  (`WINLATOR_FSR4_DISABLE_LAYER`).
-- **`VK_INSTANCE_LAYERS`** for the guest, and *not* for gamescope (§5). This
-  replaces the implicit-layer placement.
-- **Stage the bridges** into the container prefix, or point `WINEDLLPATH` at the
-  APK's own copy — the latter is what the current code does and needs no
-  per-container write.
-- **Stage the user's QNN assets** from a known folder into app-private storage,
-  `chmod 0755` for the skels (`fsr4_qnn.c` will not load a skel it cannot
-  execute), and refuse the NPU class when they are absent.
-- **Live switching** from the QuickMenu by rewriting the control file, which the
-  layer re-reads every 200 ms — no restart, no new mechanism.
-- **The HUD row**: backend tag, `render → output`, GPU/NPU milliseconds, read
-  from the layer's status file.
+- **The manifest is written at launch**, not shipped, because its
+  `library_path` is a device path. `type` is `GLOBAL` and activation is by
+  `VK_INSTANCE_LAYERS`; see §3 for why it is not implicit.
+- **`VK_INSTANCE_LAYERS`** is set on the guest's environment only. gamescope's
+  own instance never names the layer, so it never loads it.
+- **The bridges** are reached through `WINEDLLPATH` pointing at
+  `files/neuralscale/dll` plus `WINEDLLOVERRIDES` entries (`nvngx`, `nvapi64`,
+  `amd_fidelityfx_{vk,dx12}`, `ffx_fsr3upscaler_x64`, `ffx_fsr2_api_x64`,
+  `libxess`), each `n,b` so an absent bridge degrades to the game's own copy
+  rather than failing to load.
+- **The user's assets are staged** into app-private storage from
+  `getExternalFilesDir()/neuralscale` or `/sdcard/Download/neuralscale`, because
+  a file on `/sdcard` cannot be `dlopen`ed and FastRPC will not load a skel that
+  is not executable. `.so` and `.bin` are chmod 0755 after the copy; the copy is
+  size-driven, so a second launch walks the tree and writes nothing.
+- **The class falls back.** `effectiveBackend` answers `GPU` when the stored
+  class is `NPU` and the QNN runtime is not staged, so a missing asset pack costs
+  the NPU half rather than the session.
+- **The control seed** is written in the layer's own grammar
+  (`WINLATOR_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
+  `sharpness=` as a 0–1 float).
 
-Nothing here waits on hardware to be written; all of it waits on hardware to be
-believed.
+The staged layout, which is the layer's own expectation and not ours:
+
+```
+files/neuralscale/
+  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess
+  layer/      VK_LAYER_GAMESCOPE_npu.json          (written at launch)
+  ctrl                                             (written at launch)
+  fsr3_{prepare,accumulate,rcas}.spv
+  fsr4_builtin_{pre,post_a,post_b}.spv
+  fsr4_v07_i8.wpack
+  fsr412_lite/{0000..0013}.spv  weights.bin
+  fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin
+  1080/{performance,ultraperf}/{pass-00,pass-01-npu,pass-28}.spv  initializers.bin
+  v81/nf4_k1h.bin  nf4up_k1h.bin
+  jni/arm64-v8a/libQnnHtp.so + arch stub
+  adsp/*.so + *.cat
+```
+
+What the app half still owes: live switching from the QuickMenu (rewrite the
+control file; the layer re-reads it every 200 ms) and the HUD row (backend,
+`render → output`, GPU/NPU milliseconds, read from the layer's status file).
+Neither is a mechanism the layer lacks — both read files it already publishes.
 
 
 ## 7. Invariants

@@ -27,6 +27,24 @@ are distributed.
 License text: `lsfg/thirdparty/dxbc/LICENSE.md`. Also recorded in GameNative's
 `THIRD_PARTY_NOTICES`.
 
+## FSR 4 upscaler layer (`neuralscale/`)
+
+Adopted from **Winlator-NeuralScale** (`michaelisomer-cyber/Winlator-NeuralScale`,
+commit `a0ab6b0f`), whose upscaler layer and Windows bridges are
+**GPL-3.0-or-later** — the same license as this library. Adopted with the
+author's permission, given publicly in the project's announcement thread, on the
+condition that credit is given; the credit is here and in GameNative's
+`THIRD_PARTY_NOTICES`.
+
+The FSR 4 model weights, the compiled Qualcomm QNN graphs, the Hexagon skels,
+the QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, the arch stubs and `.cat`
+signatures) and the AMD FidelityFX SPIR-V are **not** distributed by this
+repository. The layer reads them at runtime from the directory the application
+stages them into (`WINLATOR_FSR4_DIR`), which is the user's own copy.
+
+`libVkLayer_gamescope_npu.so` is a separate artifact from
+`libadrenotools_gamescope.so` and is licensed GPL-3.0-or-later.
+
 ---
 
 The `LICENSE` in this repository covers its own code — the daemon, the DRM UAPI

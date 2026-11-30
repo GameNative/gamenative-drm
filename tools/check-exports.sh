@@ -46,6 +46,7 @@ else
     PAIRS=(
         "$REL/libgamenative_drm.so"        "$EXPORTS/libgamenative_drm.map"
         "$REL/libadrenotools_gamescope.so" "$EXPORTS/libadrenotools_gamescope.map"
+        "$REL/libVkLayer_gamescope_npu.so" "$EXPORTS/libVkLayer_gamescope_npu.map"
         "$SHIM/libgndrm_shim.so"           "$EXPORTS/libgndrm_shim.map"
     )
 fi

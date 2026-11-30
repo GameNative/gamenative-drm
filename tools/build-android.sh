@@ -59,6 +59,11 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-args=-Wl,-z,max-pag
 cargo build $PROFILE --target aarch64-linux-android \
     -p gndrm-android -p adrenotools_gamescope -p gn-utils
 
+# The upscaler layer is C, not Rust, so it is a sibling of the cargo artifacts
+# rather than one of them; it lands in the same release directory so the payload
+# picks all three up from one place.
+bash "$ROOT/tools/build-neuralscale.sh"
+
 # Export drift guard: the dynamic export set of each shipped library must match
 # its allowlist (tools/exports/*.map), so a dropped JNI/ICD symbol or a newly
 # leaked internal one fails the build instead of the device.
