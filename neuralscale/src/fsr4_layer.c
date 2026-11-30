@@ -166,9 +166,9 @@ static volatile int g_rdr2_patched = 0; /* 0=not rdr2, 1=partial, 2=full */
 static volatile int g_rdr2_scan_done = 0;
 
 static int has_external_banana_pack(void) {
-    const char *dir = getenv("WINLATOR_FSR4_DIR");
+    const char *dir = getenv("GN_FSR4_DIR");
     if (!dir || !*dir) dir = getenv("DM_FSR4_DIR");
-    if (!dir || !*dir) dir = "/data/user/0/com.winlator.cmod/files/fsr4";
+    if (!dir || !*dir) dir = "/data/user/0/app.gamenative/files/neuralscale";
     char p[640];
     snprintf(p, sizeof p, "%s/1080/performance/pass-01-npu.spv", dir);
     return access(p, R_OK) == 0;
@@ -237,10 +237,10 @@ static int proc_is_rdr2(void) {
 
 // Optional OptiPatcher for RDR2.exe — DISABLED by default because RDR2's Arxan anti-tamper
 // crashes after the loading screen if RDR2.exe's .text pages are modified. Enable only via
-// WINLATOR_FSR4_RDR2_PATCH=1 on Arxan-free builds.
+// GN_FSR4_RDR2_PATCH=1 on Arxan-free builds.
 static void try_patch_rdr2_exe(void) {
     if (__atomic_exchange_n(&g_rdr2_scan_done, 1, __ATOMIC_ACQ_REL)) return;
-    const char *en = getenv("WINLATOR_FSR4_RDR2_PATCH");
+    const char *en = getenv("GN_FSR4_RDR2_PATCH");
     if (!en || en[0] != '1') return;
     if (!proc_is_rdr2()) return;
 
@@ -463,12 +463,12 @@ static void read_live_ctrl(LiveCtrlState *out) {
     static LiveCtrlState cached = { 1, -1, 0, -1.0f };
     static uint64_t last_check_ms = 0;
     if (cached.backend < 0) {
-        const char *env_b = getenv("WINLATOR_FSR4_BACKEND");
-        if (!env_b || !*env_b) env_b = getenv("WINLATOR_FSR4_ENGINE");
+        const char *env_b = getenv("GN_FSR4_BACKEND");
+        if (!env_b || !*env_b) env_b = getenv("GN_FSR4_ENGINE");
         cached.backend = (env_b && *env_b) ? parse_backend_str(env_b) : WL_FSR_BACKEND_FSR4_0_NPU;
-        const char *env_sync = getenv("WINLATOR_FSR4_NPU_SYNC");
+        const char *env_sync = getenv("GN_FSR4_NPU_SYNC");
         cached.npu_sync = (env_sync && (!strcmp(env_sync, "sync") || !strcmp(env_sync, "1") || !strcmp(env_sync, "true"))) ? 1 : 0;
-        const char *env_sh = getenv("WINLATOR_FSR4_SHARPNESS");
+        const char *env_sh = getenv("GN_FSR4_SHARPNESS");
         cached.sharpness = (env_sh && *env_sh) ? (float)atof(env_sh) : 0.55f;
         if (cached.sharpness < 0.0f) cached.sharpness = 0.0f;
         if (cached.sharpness > 1.0f) cached.sharpness = 1.0f;
@@ -476,7 +476,7 @@ static void read_live_ctrl(LiveCtrlState *out) {
     uint64_t now = layer_now_ms();
     if (now - last_check_ms >= 200ULL) {
         last_check_ms = now;
-        const char *p = getenv("WINLATOR_FSR4_CTRL_FILE");
+        const char *p = getenv("GN_FSR4_CTRL_FILE");
         if (p && *p) {
             FILE *f = fopen(p, "r");
             if (f) {
@@ -530,7 +530,7 @@ static void write_live_status(const WlFsr4Pipeline *pipe, const LiveCtrlState *c
     last_enabled = ctrl->enabled; last_backend = ctrl->backend;
     last_sync = ctrl->npu_sync; last_npu = npu; last_qm = qm; last_rw = rw;
 
-    const char *p = getenv("WINLATOR_FSR4_STATUS_FILE");
+    const char *p = getenv("GN_FSR4_STATUS_FILE");
     if (!p || !*p) return;
     const char *ahb_mode = "pending";
     const char *npu_state = "standby";
@@ -561,13 +561,13 @@ static void write_live_status(const WlFsr4Pipeline *pipe, const LiveCtrlState *c
 
 // ---- GPU & DLSS spoof helpers ----
 static int spoof_dlss_enabled(void) {
-    const char *v = getenv("WINLATOR_FSR4_SPOOF_DLSS");
+    const char *v = getenv("GN_FSR4_SPOOF_DLSS");
     return (v && v[0] == '1') || (g_rdr2_patched > 0);
 }
 
 static void apply_gpu_spoof(VkPhysicalDeviceProperties *props) {
     if (!props) return;
-    const char *mode = getenv("WINLATOR_FSR4_GPU_SPOOF");
+    const char *mode = getenv("GN_FSR4_GPU_SPOOF");
     if (!mode || !*mode || !strcmp(mode, "off") || !strcmp(mode, "none")) return;
     if (!strcmp(mode, "rdna4")) {
         props->vendorID = 0x1002u;
@@ -587,7 +587,7 @@ static void apply_gpu_spoof(VkPhysicalDeviceProperties *props) {
 static void apply_gpu_spoof2(VkPhysicalDeviceProperties2 *props2) {
     if (!props2) return;
     apply_gpu_spoof(&props2->properties);
-    const char *mode = getenv("WINLATOR_FSR4_GPU_SPOOF");
+    const char *mode = getenv("GN_FSR4_GPU_SPOOF");
     if (!mode || !*mode || !strcmp(mode, "off") || !strcmp(mode, "none")) return;
     int is_rtx = !strcmp(mode, "rtx");
     int is_rdna4 = !strcmp(mode, "rdna4");
@@ -710,7 +710,7 @@ static VkResult VKAPI_CALL hook_vkCreateInstance(const VkInstanceCreateInfo *pCr
     pthread_mutex_unlock(&g_mu);
     try_patch_rdr2_exe();
     F4_LOGI("vkCreateInstance attached (dlss_spoof=%d gpu_spoof=%s rdr2_patch=%d)",
-            spoof_dlss_enabled(), getenv("WINLATOR_FSR4_GPU_SPOOF") ? getenv("WINLATOR_FSR4_GPU_SPOOF") : "off",
+            spoof_dlss_enabled(), getenv("GN_FSR4_GPU_SPOOF") ? getenv("GN_FSR4_GPU_SPOOF") : "off",
             (int)g_rdr2_patched);
     return VK_SUCCESS;
 }
@@ -728,9 +728,9 @@ static void VKAPI_CALL hook_vkDestroyInstance(VkInstance instance, const VkAlloc
 }
 
 static uint64_t configured_vram_override_bytes(void) {
-    const char *ov = getenv("WINLATOR_FSR4_VRAM_OVERRIDE");
+    const char *ov = getenv("GN_FSR4_VRAM_OVERRIDE");
     if (!ov || strcmp(ov, "1") != 0) return 0ULL;
-    const char *v = getenv("WINLATOR_FSR4_VRAM_MB");
+    const char *v = getenv("GN_FSR4_VRAM_MB");
     if (!v || !*v) v = getenv("WRAPPER_VMEM_MAX_SIZE");
     if (!v || !*v) return 0ULL;
     unsigned long long mb = strtoull(v, NULL, 10);

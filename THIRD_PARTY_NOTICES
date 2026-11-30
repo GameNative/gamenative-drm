@@ -40,7 +40,7 @@ The FSR 4 model weights, the compiled Qualcomm QNN graphs, the Hexagon skels,
 the QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, the arch stubs and `.cat`
 signatures) and the AMD FidelityFX SPIR-V are **not** distributed by this
 repository. The layer reads them at runtime from the directory the application
-stages them into (`WINLATOR_FSR4_DIR`), which is the user's own copy.
+stages them into (`GN_FSR4_DIR`), which is the user's own copy.
 
 `libVkLayer_gamescope_npu.so` is a separate artifact from
 `libadrenotools_gamescope.so` and is licensed GPL-3.0-or-later.

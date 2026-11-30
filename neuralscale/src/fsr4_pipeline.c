@@ -440,7 +440,7 @@ static void *npu_worker_main(void *arg) {
         __atomic_store_n(&p->npu_ready_slot, slot, __ATOMIC_RELEASE);
         __atomic_store_n(&p->npu_busy_slot, -1, __ATOMIC_RELEASE);
 
-        if (n == 1u || (n % 240u) == 0u || env_int("WINLATOR_FSR4_LOG", 0) >= 2) {
+        if (n == 1u || (n % 240u) == 0u || env_int("GN_FSR4_LOG", 0) >= 2) {
             F4_LOGI("HTP v81 dispatch #%llu preset=%s slot=%d htp=%.2f ms",
                     (unsigned long long)n, preset == WL_FSR4_PRESET_ULTRAPERF ? "ultraperf" : "perf", slot, htp_ms);
         }
@@ -563,17 +563,17 @@ static int f4_ensure_ready(WlFsr4Pipeline *p, int initial_preset) {
         return 0;
     }
 
-    const char *dir = getenv("WINLATOR_FSR4_DIR");
+    const char *dir = getenv("GN_FSR4_DIR");
     if (!dir || !*dir) dir = getenv("DM_FSR4_DIR");
     if (!dir || !*dir) {
-        F4_LOGW("WINLATOR_FSR4_DIR is not set; using GPU blit fallback");
+        F4_LOGW("GN_FSR4_DIR is not set; using GPU blit fallback");
         snprintf(p->last_fail_reason, sizeof p->last_fail_reason, "missing_assets");
         p->state = -1;
         return 0;
     }
     snprintf(p->dir, sizeof p->dir, "%s", dir);
 
-    const char *pwr = getenv("WINLATOR_FSR4_POWER");
+    const char *pwr = getenv("GN_FSR4_POWER");
     if (!pwr || !*pwr) pwr = "turbo";
 
     p->qnn = wl_fsr4_qnn_init(p->dir, initial_preset, pwr);
@@ -823,14 +823,14 @@ WlFsr4Pipeline *wl_fsr4_pipe_create(const WlVkDispatch *vk) {
 }
 
 static const char *resolve_fsr4_dir(void) {
-    const char *dir = getenv("WINLATOR_FSR4_DIR");
+    const char *dir = getenv("GN_FSR4_DIR");
     if (!dir || !*dir) dir = getenv("DM_FSR4_DIR");
-    if (!dir || !*dir) dir = "/data/user/0/com.winlator.cmod/files/fsr4";
+    if (!dir || !*dir) dir = "/data/user/0/app.gamenative/files/neuralscale";
     return dir;
 }
 
 static const char *resolve_power_mode(void) {
-    const char *pwr = getenv("WINLATOR_FSR4_POWER");
+    const char *pwr = getenv("GN_FSR4_POWER");
     return (pwr && *pwr) ? pwr : "turbo";
 }
 
@@ -1235,7 +1235,7 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
 
     // Pick preset (performance 2x or ultraperf 3x)
     int preset = WL_FSR4_PRESET_PERF;
-    const char *penv = getenv("WINLATOR_FSR4_PRESET");
+    const char *penv = getenv("GN_FSR4_PRESET");
     if (frame->preset_hint == WLFSR4_PRESET_ULTRAPERF ||
         frame->quality_mode == WLFSR4_QUALITY_ULTRA_PERF ||
         (penv && !strcmp(penv, "ultraperf"))) {
@@ -1383,10 +1383,10 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
     int first_imgs = !p->imgs_inited;
     int reset = first_imgs || (frame->flags & WLFSR4_FLAG_RESET) || (p->last_preset >= 0 && p->last_preset != preset) || dt_ms > 250.f;
     float pe = (isfinite(frame->pre_exposure) && frame->pre_exposure > 0.f) ? frame->pre_exposure : 1.f;
-    float jx = frame->jitter_x * env_float("WINLATOR_FSR4_JX", 1.0f);
-    float jy = frame->jitter_y * env_float("WINLATOR_FSR4_JY", 1.0f);
-    float mx = frame->mv_scale_x * env_float("WINLATOR_FSR4_MX", 1.0f) / (float)rw;
-    float my = frame->mv_scale_y * env_float("WINLATOR_FSR4_MY", 1.0f) / (float)rh;
+    float jx = frame->jitter_x * env_float("GN_FSR4_JX", 1.0f);
+    float jy = frame->jitter_y * env_float("GN_FSR4_JY", 1.0f);
+    float mx = frame->mv_scale_x * env_float("GN_FSR4_MX", 1.0f) / (float)rw;
+    float my = frame->mv_scale_y * env_float("GN_FSR4_MY", 1.0f) / (float)rh;
 
     f4_consts k;
     memset(&k, 0, sizeof k);

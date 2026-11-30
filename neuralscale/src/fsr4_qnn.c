@@ -132,7 +132,7 @@ static void civac_range(const void *ptr, size_t bytes, size_t line) {
 }
 
 static int qnn_log_verbose(void) {
-    const char *e = getenv("WINLATOR_FSR4_LOG");
+    const char *e = getenv("GN_FSR4_LOG");
     return e && atoi(e) >= 2;
 }
 
@@ -196,8 +196,8 @@ static int resolve_qnn_lib_path(const char *fsr4_dir, const char *soname, char *
     // 2. <fsr4_dir>/<soname>
     snprintf(out, out_sz, "%s/%s", fsr4_dir, soname);
     if (access(out, R_OK) == 0) return 1;
-    // 3. <WINLATOR_FSR4_NATIVELIB_DIR>/<soname>
-    const char *nld = getenv("WINLATOR_FSR4_NATIVELIB_DIR");
+    // 3. <GN_FSR4_NATIVELIB_DIR>/<soname>
+    const char *nld = getenv("GN_FSR4_NATIVELIB_DIR");
     if (nld && *nld) {
         snprintf(out, out_sz, "%s/%s", nld, soname);
         if (access(out, R_OK) == 0) return 1;

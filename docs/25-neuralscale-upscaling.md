@@ -381,9 +381,9 @@ Concretely, as adopted:
   (`fsr4_layer`, `fsr4_pipeline`, `fsr4_builtin`, `fsr412_lite`,
   `fsr411_full_gpu`, `fsr3_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
   `a0ab6b0f` with their licence headers intact — GPL-3-or-later, same family as
-  this repo. `neuralscale/shaders/` keeps the eight `.comp` sources; they are
-  sources, not inputs: the layer reads `.spv` at runtime from the staged
-  directory, which is where the user's copy supplies them.
+  this repo. `neuralscale/shaders/` keeps the eight `.comp` sources as sources:
+  the layer reads compiled `.spv` at runtime from the staged directory, which the
+  application populates from its own assets (§6.2).
 - `tools/exports/libVkLayer_gamescope_npu.map` — the allowlist, and it is a
   *different* set from the ICD's three: four `vkEnumerate*LayerProperties`/
   `*ExtensionProperties` entry points, `vkGetInstanceProcAddr`,
@@ -394,6 +394,11 @@ Concretely, as adopted:
   `android` targets, the version script, `--strip-all`,
   `-z max-page-size=16384`. It is C, so no libc++ and no libvulkan: the artifact's
   whole NEEDED set is `liblog`, `libdl`, `libc`.
+  The vendored sources are otherwise `a0ab6b0f`'s, with one deliberate
+  divergence: every environment variable is `GN_FSR4_*` rather than
+  `WINLATOR_FSR4_*`, and the asset-dir fallback (dead code when the app sets
+  `GN_FSR4_DIR`, which it always does) points at this application. A re-sync from
+  upstream has to re-apply both, or the layer silently reads nothing the app set.
 - `tools/build-android.sh` calls it, so the layer is a sibling of the cargo
   artifacts in the same release directory; `tools/check-exports.sh` audits it as
   the fourth shipped library.
@@ -452,7 +457,7 @@ runs an upscaler.
   `libxess`), each `n,b` so an absent bridge degrades to the game's own copy
   rather than failing to load.
 - **The AMD side of the asset tree ships in the APK.** Every backend reads its shaders from
-  `WINLATOR_FSR4_DIR` at create time — `wl_fsr3_gpu_create` returns NULL when
+  `GN_FSR4_DIR` at create time — `wl_fsr3_gpu_create` returns NULL when
   `fsr3_prepare.spv` is missing — so a tree without them initialises no backend at all,
   on either class. The bridges, the SPIR-V for all four pipelines, the I8 weight packs and
   `initializers.bin` set are therefore bundled under `assets/neuralscale/` and staged once
@@ -466,7 +471,7 @@ runs an upscaler.
 - **The class falls back.** `effectiveBackend` answers `GPU` when the stored class is `NPU`
   and that pair is absent.
 - **The control seed** is written in the layer's own grammar
-  (`WINLATOR_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
+  (`GN_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
   `sharpness=` as a 0–1 float).
 
 The staged layout, which is the layer's own expectation and not ours:
