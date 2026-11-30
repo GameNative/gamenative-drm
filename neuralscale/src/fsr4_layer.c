@@ -565,6 +565,36 @@ static int spoof_dlss_enabled(void) {
     return (v && v[0] == '1') || (g_rdr2_patched > 0);
 }
 
+/**
+ * Whether this process is the compositor rather than the game.
+ *
+ * The layer hooks the game's device to augment its feature chain, and this stack
+ * runs gamescope in the same environment as the guest — same VK_LAYER_PATH, same
+ * VK_INSTANCE_LAYERS, because the launcher has one environment per session. A
+ * layer that also augments gamescope's own vkCreateDevice is doc 17's failure
+ * mode: the X11 LSFG layer was banned here because its failed device init took
+ * gamescope's device with it.
+ *
+ * So the process is identified once, by its executable, and every entry point
+ * that would touch a device is a straight pass-through in the compositor. That
+ * makes the guarantee structural rather than a property of how the launcher
+ * happens to scope its environment, which is the part that cannot be relied on.
+ */
+static int in_compositor(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+    char buf[256];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        const char *base = strrchr(buf, '/');
+        base = base ? base + 1 : buf;
+        if (strstr(base, "gamescope")) cached = 1;
+    }
+    return cached;
+}
+
 static void apply_gpu_spoof(VkPhysicalDeviceProperties *props) {
     if (!props) return;
     const char *mode = getenv("GN_FSR4_GPU_SPOOF");
@@ -786,7 +816,7 @@ static void VKAPI_CALL hook_vkGetPhysicalDeviceProperties(VkPhysicalDevice pd, V
     PFN_vkGetPhysicalDeviceProperties down = ic ? ic->GetPhysicalDeviceProperties : NULL;
     pthread_mutex_unlock(&g_mu);
     if (down) down(pd, props);
-    apply_gpu_spoof(props);
+    if (!in_compositor()) apply_gpu_spoof(props);
 }
 
 static void VKAPI_CALL hook_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *props2) {
@@ -795,7 +825,7 @@ static void VKAPI_CALL hook_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, 
     PFN_vkGetPhysicalDeviceProperties2 down = ic ? ic->GetPhysicalDeviceProperties2 : NULL;
     pthread_mutex_unlock(&g_mu);
     if (down) down(pd, props2);
-    apply_gpu_spoof2(props2);
+    if (!in_compositor()) apply_gpu_spoof2(props2);
 }
 
 static VkResult VKAPI_CALL hook_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *pLayerName,
@@ -866,6 +896,10 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
 
     PFN_vkCreateDevice next_cd = (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
     if (!next_cd) return VK_ERROR_INITIALIZATION_FAILED;
+
+    // The compositor keeps its device exactly as it asked for it: no augmentation,
+    // no spoof, no pipeline, no thread. See in_compositor().
+    if (in_compositor()) return next_cd(pd, pCreateInfo, pAllocator, pDevice);
 
     pthread_mutex_lock(&g_mu);
     InstCtx *ic = find_inst_locked(pd);

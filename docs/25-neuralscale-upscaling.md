@@ -211,18 +211,30 @@ the upscaler.
 ## 3. The one place gamescope enters: its own device
 
 gamescope creates its own `VkInstance` (`src/rendervulkan.cpp:3638`) and inherits
-the session environment, including the `VK_LAYER_PATH` that points at the
-imagefs's `implicit_layer.d` (`BionicProgramLauncherComponent.java:370`, appended
-per container by `LsfgVkManager`). An implicit layer in that directory is
-therefore discovered by gamescope's own instance, not only by the guest's — and
-this layer's first job is augmenting `vkCreateDevice`.
+the session environment. One environment per session is all this launcher can
+give — `ProcessHelper.execWithOutput` takes a single `String[]` env for the whole
+tree — so gamescope and the guest see the same `VK_LAYER_PATH`,
+`VK_INSTANCE_LAYERS`, `GN_FSR4_*` and spoof variables. There is no way to scope
+an activation variable to the guest's process from here.
 
-That is the exact failure mode `LsfgVkManager.disableLayer()` exists for with the
-X11 LSFG layer, and doc 17 records why it was banned: a failed device init took
-gamescope's `vkCreateDevice` with it. Any integration either keeps the layer out
-of gamescope's process or makes it inert there — probe P6, not an assumption.
+That matters because this layer's first job is augmenting `vkCreateDevice`, which
+is exactly the failure mode `LsfgVkManager.disableLayer()` exists for with the X11
+LSFG layer: doc 17 records why it was banned after a failed device init took
+gamescope's `vkCreateDevice` with it.
 
-That is the whole of it.
+**So the isolation lives in the layer, not in the launcher.** `in_compositor()`
+identifies the process once by its executable (`/proc/self/exe`), and in the
+compositor every entry point that would touch a device is a straight
+pass-through: `vkCreateDevice` calls down and returns without augmenting,
+spoofing, creating a pipeline or starting a thread, and both
+`vkGetPhysicalDeviceProperties` hooks skip the spoof. The guarantee is therefore
+structural — a property of the code the compositor runs — rather than a property
+of how the launcher happens to scope its environment, which is the part that
+cannot be relied on.
+
+That is the whole of it. It is also why the earlier draft's claim that an
+*explicit* layer "takes gamescope's instance out of the question" was wrong: the
+activation variable is shared, so only the guard makes it true.
 
 ### `-F` is not this feature, and this feature is not `-F`
 
@@ -381,9 +393,17 @@ Concretely, as adopted:
   (`fsr4_layer`, `fsr4_pipeline`, `fsr4_builtin`, `fsr412_lite`,
   `fsr411_full_gpu`, `fsr3_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
   `a0ab6b0f` with their licence headers intact — GPL-3-or-later, same family as
-  this repo. `neuralscale/shaders/` keeps the eight `.comp` sources as sources:
-  the layer reads compiled `.spv` at runtime from the staged directory, which the
-  application populates from its own assets (§6.2).
+  this repo.
+- `neuralscale/shaders/` — the eight `.comp` sources, as sources: the layer reads
+  compiled `.spv` at runtime from the staged directory, which the application
+  populates from its own assets (§6.2).
+- `neuralscale/win/` — the Windows bridge DLLs' **sources** (`wl_ffx_bridge.c`,
+  `wl_fsr23_bridge.c`, `wl_ngx_bridge.c`, `wl_nvapi_shim.c`, `wl_xess_bridge.c`,
+  their headers, the five `.def` files and `build_win_dlls.ps1`), which the app
+  ships as prebuilt PEs. They are here because GPL-3 distributes a binary only
+  alongside its corresponding source: the app carries the DLLs, and this is where
+  they come from. Nothing in this repo compiles them — that is Windows, MinGW and
+  the `fsr4npu_win` toolchain — and nothing links them.
 - `tools/exports/libVkLayer_gamescope_npu.map` — the allowlist, and it is a
   *different* set from the ICD's three: four `vkEnumerate*LayerProperties`/
   `*ExtensionProperties` entry points, `vkGetInstanceProcAddr`,
@@ -484,6 +504,29 @@ runs an upscaler.
 - **The control seed** is written in the layer's own grammar
   (`GN_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
   `sharpness=` as a 0–1 float).
+- **The rest of the layer's inputs are the app's to supply**, because the layer
+  cannot read them: `GN_FSR4_POWER` (NPU voltage corner), `GN_FSR4_PRESET`
+  (`ultraperf` forces the 3× model), `GN_FSR4_STATUS_FILE` (no default — unset
+  means nothing is published for a HUD), `GN_FSR4_NATIVELIB_DIR`,
+  `DM_FSR4_DIR`, `GN_FSR4_ENGINE`, `LD_LIBRARY_PATH` for the QNN
+  `jni/arm64-v8a` directory, and `ADSP_LIBRARY_PATH` built with the vendor
+  directories in front of the staged ones.
+- **VRAM is resolved, not asked for.** The layer can rewrite the device's memory
+  heaps (`GN_FSR4_VRAM_MB` + `GN_FSR4_VRAM_OVERRIDE`), but only from a number the
+  app supplies — it has no access to the container. The app resolves it the way
+  the rest of the UI does: `maxDeviceMemory` from the graphics-driver config
+  first, then `videoMemorySize` when it is off its default, else nothing, which
+  leaves the driver's real heap sizes standing.
+- **The spoof tier is one axis with three settings**, not the fork's six modes:
+  `off` reports the device honestly (what a title that already calls FSR 2/3 or
+  XeSS needs — the bridge substitutes the algorithm, so a false vendor only risks
+  tripping a real NVIDIA or AMD path), `rtx` spoofs an RTX 2060 with
+  `PROTON_ENABLE_NVAPI`/`DXVK_ENABLE_NVAPI` for a DLSS-only menu, and `rdna4`
+  spoofs an RX 9070 XT plus `VKD3D_SHADER_MODEL=6_8` for a title that gates
+  native FSR 4 on RDNA 4. Each tier writes **both** identities — the wrapper's
+  `WRAPPER_DEVICE_NAME`/`WRAPPER_VENDOR_ID`/`WRAPPER_DEVICE_ID` and DXVK's
+  `dxgi.custom*` — because a title that queries both would otherwise see a split
+  identity and half-apply the spoof.
 
 The staged layout, which is the layer's own expectation and not ours:
 
@@ -507,9 +550,8 @@ them either: that backend is the on-device-compiled one, and its graphs are the
 user's. `fsr411_full` and `fsr412_lite` are the two that run out of the box.
 
 What the app half still owes: live switching from the QuickMenu (rewrite the
-control file; the layer re-reads it every 200 ms) and the HUD row (backend,
-`render → output`, GPU/NPU milliseconds, read from the layer's status file).
-Neither is a mechanism the layer lacks — both read files it already publishes.
+control file; the layer re-reads it every 200 ms) and the HUD row
+(`NeuralscaleSettings.readStatus` already parses the file the layer publishes).
 
 
 ## 7. Invariants
