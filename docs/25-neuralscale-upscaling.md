@@ -451,14 +451,20 @@ runs an upscaler.
   `amd_fidelityfx_{vk,dx12}`, `ffx_fsr3upscaler_x64`, `ffx_fsr2_api_x64`,
   `libxess`), each `n,b` so an absent bridge degrades to the game's own copy
   rather than failing to load.
-- **The user's assets are staged** into app-private storage from
-  `getExternalFilesDir()/neuralscale` or `/sdcard/Download/neuralscale`, because
-  a file on `/sdcard` cannot be `dlopen`ed and FastRPC will not load a skel that
-  is not executable. `.so` and `.bin` are chmod 0755 after the copy; the copy is
-  size-driven, so a second launch walks the tree and writes nothing.
-- **The class falls back.** `effectiveBackend` answers `GPU` when the stored
-  class is `NPU` and the QNN runtime is not staged, so a missing asset pack costs
-  the NPU half rather than the session.
+- **The AMD side of the asset tree ships in the APK.** Every backend reads its shaders from
+  `WINLATOR_FSR4_DIR` at create time — `wl_fsr3_gpu_create` returns NULL when
+  `fsr3_prepare.spv` is missing — so a tree without them initialises no backend at all,
+  on either class. The bridges, the SPIR-V for all four pipelines, the I8 weight packs and
+  `initializers.bin` set are therefore bundled under `assets/neuralscale/` and staged once
+  per installer version (marker `.bundled`), because a tree walk on every launch is real
+  work and an upgrade has to replace the set rather than merge it.
+- **The Qualcomm side does not.** The QNN userspace (`jni/arm64-v8a/libQnnHtp.so`, stubs,
+  `.cat`) and the Hexagon skels (`adsp/libQnnHtpV*Skel.so`, 24 MB) are proprietary and stay
+  the user's, staged from `getExternalFilesDir()/neuralscale` or
+  `/sdcard/Download/neuralscale` into the same tree. `npuReady` therefore requires the
+  runtime **and** an arch skel, and a missing pair costs the NPU class, not the session.
+- **The class falls back.** `effectiveBackend` answers `GPU` when the stored class is `NPU`
+  and that pair is absent.
 - **The control seed** is written in the layer's own grammar
   (`WINLATOR_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
   `sharpness=` as a 0–1 float).
@@ -467,19 +473,22 @@ The staged layout, which is the layer's own expectation and not ours:
 
 ```
 files/neuralscale/
-  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess
-  layer/      VK_LAYER_GAMESCOPE_npu.json          (written at launch)
-  ctrl                                             (written at launch)
-  fsr3_{prepare,accumulate,rcas}.spv
-  fsr4_builtin_{pre,post_a,post_b}.spv
-  fsr4_v07_i8.wpack
-  fsr412_lite/{0000..0013}.spv  weights.bin
-  fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin
-  1080/{performance,ultraperf}/{pass-00,pass-01-npu,pass-28}.spv  initializers.bin
-  v81/nf4_k1h.bin  nf4up_k1h.bin
-  jni/arm64-v8a/libQnnHtp.so + arch stub
-  adsp/*.so + *.cat
+  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess     bundled
+  fsr3_{prepare,accumulate,rcas}.spv                                       bundled
+  fsr4_builtin_{pre,post_a,post_b}.spv   fsr4_v07_i8.wpack                 bundled
+  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_i8.wpack          bundled
+  fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin          bundled
+  jni/arm64-v8a/libQnnHtp.so + arch stub                                   user
+  adsp/libQnnHtpV*Skel.so + *.cat                                          user
+  v81/nf4_k1h.bin  nf4up_k1h.bin                                           user
+  1080/{performance,ultraperf}/*.spv  initializers.bin                     user
+  layer/VK_LAYER_GAMESCOPE_npu.json                                        written
+  ctrl                                                                     written
 ```
+
+The `1080/` and `v81/` sets are the FSR 4.0.2 NPU path, and the fork does not ship
+them either: that backend is the on-device-compiled one, and its graphs are the
+user's. `fsr411_full` and `fsr412_lite` are the two that run out of the box.
 
 What the app half still owes: live switching from the QuickMenu (rewrite the
 control file; the layer re-reads it every 200 ms) and the HUD row (backend,

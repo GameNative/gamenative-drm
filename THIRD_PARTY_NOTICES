@@ -45,6 +45,12 @@ stages them into (`WINLATOR_FSR4_DIR`), which is the user's own copy.
 `libVkLayer_gamescope_npu.so` is a separate artifact from
 `libadrenotools_gamescope.so` and is licensed GPL-3.0-or-later.
 
+GameNative (the application this library is packaged into) bundles the AMD-side
+assets — the SPIR-V compute passes and the INT8 weight packs — under
+`app/src/main/assets/neuralscale/`, and leaves the Qualcomm QNN userspace, the
+Hexagon skels and the per-arch NPU graphs to the user. See GameNative's
+`THIRD_PARTY_NOTICES` for the split.
+
 ---
 
 The `LICENSE` in this repository covers its own code — the daemon, the DRM UAPI
