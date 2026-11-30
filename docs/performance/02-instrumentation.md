@@ -80,6 +80,10 @@ Guest, re-emitted into logcat by the app (see §3.1):
 | G11 | `proxy wait: n=… want=[…] last_signalled=… timeout=…` | `proxy.rs:3597` | ≤1/s | — (`vkWaitSemaphores`, DXVK latency-sleep path) |
 | G12 | `x11 stall ring (acquire blocked >=1s for a swapchain slot): …` | `proxy.rs:104` (`:2893`) | once per process | — |
 | G13 | `x11 release: slot=…` (X11 route only — see note) | `proxy.rs:708` | ≤1/s | — |
+| G14 | `gn-vkshim wsi stall: no guest call for …ms last=… tid=… [in=… handle=… for=…ms] [unreleased=… oldest=…ms] acq= present= submit= wait= images=` | `proxy.rs` (`wsi_watch_start`, `WSI_IDLE_MS`) | ≥2 s quiet: every 1 s to 3 s, then every 30 s | `acq=`, `present=`, `submit=`, `wait=` |
+| G15 | `gn-vkshim present wait on an uncommitted frame: sc=… id=… timeout=… (n=…)` | `proxy.rs` (`gn_vkWaitForPresentKHR`) | first 4, then every 600th | `(n=)` |
+| G16 | `gn-vkshim blocked: vkWaitForFences\|vkDeviceWaitIdle\|vkQueueWaitIdle handle=… timeout=… took=…ms res=… (n=…)` | `proxy.rs` (`block_line`, `BLOCK_LINE_MS`) | every wait ≥500 ms, first 8 then every 120th | `took=`, `(n=)` |
+| G17 | `gn-vkshim release stall: N commit(s) await wl_buffer.release, none for …ms present= rel= allocated=` | `proxy.rs` (`wsi_watch_start`, `REL_LINE_MS`) | ≥1 s since the last `wl_buffer.release`: every 1 s to 2 s, then every 30 s | `present=`, `rel=` |
 
 Gamescope process (via the interposer, `stderr`):
 
@@ -282,6 +286,10 @@ grep -F 'gn-vkshim idle: present worker has no work'   $C   # G9
 grep -F 'proxy acquire: sc='                           $C   # G10
 grep -F 'proxy wait: n='                               $C   # G11
 grep -F 'x11 stall ring ('                             $C   # G12
+grep -F 'wsi stall: no guest call for'                 $C   # G14
+grep -F 'present wait on an uncommitted frame'         $C   # G15
+grep -F 'gn-vkshim blocked: '                          $C   # G16
+grep -F 'release stall: '                              $C   # G17
 grep -F 'ATOMIC heartbeat #'                           $C   # S1
 grep -F 'ATOMIC FAIL'                                  $C   # S2
 ```
