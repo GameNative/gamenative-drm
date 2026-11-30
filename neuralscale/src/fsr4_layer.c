@@ -161,6 +161,9 @@ typedef struct {
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static InstCtx g_insts[MAX_INSTANCES];
 static DevCtx *g_devs[MAX_DEVICES];
+// The compositor's device is never wrapped, so it has no DevCtx to carry the
+// downstream proc-addr. Kept here so vkGetDeviceProcAddr can still chain down.
+static PFN_vkGetDeviceProcAddr g_pass_gdpa;
 static char g_real_gpu_name[128] = "Unknown";
 static volatile int g_rdr2_patched = 0; /* 0=not rdr2, 1=partial, 2=full */
 static volatile int g_rdr2_scan_done = 0;
@@ -791,7 +794,9 @@ static void VKAPI_CALL hook_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice
     PFN_vkGetPhysicalDeviceMemoryProperties down = ic ? ic->GetPhysicalDeviceMemoryProperties : NULL;
     pthread_mutex_unlock(&g_mu);
     if (down) down(pd, mp);
-    apply_vram_override_mp(mp, NULL);
+    // The compositor sizes its own allocations off the real heap; the VRAM
+    // override is a guest-side lie. See in_compositor().
+    if (!in_compositor()) apply_vram_override_mp(mp, NULL);
 }
 
 static void VKAPI_CALL hook_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *mp2) {
@@ -806,7 +811,7 @@ static void VKAPI_CALL hook_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevic
         VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget =
             (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)find_pnext(
                 mp2->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
-        apply_vram_override_mp(&mp2->memoryProperties, budget);
+        if (!in_compositor()) apply_vram_override_mp(&mp2->memoryProperties, budget);
     }
 }
 
@@ -833,6 +838,15 @@ static VkResult VKAPI_CALL hook_vkEnumerateDeviceExtensionProperties(VkPhysicalD
     if (pLayerName && !strcmp(pLayerName, WL_LAYER_NAME)) {
         if (pPropertyCount) *pPropertyCount = 0;
         return VK_SUCCESS;
+    }
+    // The compositor sees the device exactly as the driver describes it, NVX
+    // stubs included: nothing of ours is in its path. See in_compositor().
+    if (in_compositor()) {
+        pthread_mutex_lock(&g_mu);
+        InstCtx *c = find_inst_locked(pd);
+        PFN_vkEnumerateDeviceExtensionProperties g = c ? c->EnumerateDeviceExtensionProperties : NULL;
+        pthread_mutex_unlock(&g_mu);
+        return g ? g(pd, pLayerName, pPropertyCount, pProperties) : VK_ERROR_INITIALIZATION_FAILED;
     }
     pthread_mutex_lock(&g_mu);
     InstCtx *ic = find_inst_locked(pd);
@@ -898,8 +912,14 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     if (!next_cd) return VK_ERROR_INITIALIZATION_FAILED;
 
     // The compositor keeps its device exactly as it asked for it: no augmentation,
-    // no spoof, no pipeline, no thread. See in_compositor().
-    if (in_compositor()) return next_cd(pd, pCreateInfo, pAllocator, pDevice);
+    // no spoof, no pipeline, no thread. See in_compositor(). It still needs its own
+    // device dispatch, and no DevCtx will exist to hold it, so keep the chain here.
+    if (in_compositor()) {
+        pthread_mutex_lock(&g_mu);
+        g_pass_gdpa = next_gdpa;
+        pthread_mutex_unlock(&g_mu);
+        return next_cd(pd, pCreateInfo, pAllocator, pDevice);
+    }
 
     pthread_mutex_lock(&g_mu);
     InstCtx *ic = find_inst_locked(pd);
@@ -1579,6 +1599,17 @@ LAYER_EXPORT VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(VkPhysical
 LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *pName) {
     if (!pName) return NULL;
     if (!strcmp(pName, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+
+    // In the compositor no hook of ours is in the path — in_compositor() left
+    // vkCreateDevice a straight pass-through, so there is no DevCtx to answer with.
+    // Every device function it asks for goes down the chain as-is.
+    if (in_compositor()) {
+        pthread_mutex_lock(&g_mu);
+        PFN_vkGetDeviceProcAddr pass = g_pass_gdpa;
+        pthread_mutex_unlock(&g_mu);
+        return pass ? pass(device, pName) : NULL;
+    }
+
     if (!strcmp(pName, "vkDestroyDevice")) return (PFN_vkVoidFunction)hook_vkDestroyDevice;
     if (!strcmp(pName, "vkCreateBuffer")) return (PFN_vkVoidFunction)hook_vkCreateBuffer;
     if (!strcmp(pName, "vkDestroyBuffer")) return (PFN_vkVoidFunction)hook_vkDestroyBuffer;
@@ -1623,6 +1654,17 @@ LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance inst
     if (!strcmp(pName, "vkEnumerateInstanceExtensionProperties")) return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;
     if (!strcmp(pName, "vkEnumerateDeviceLayerProperties")) return (PFN_vkVoidFunction)vkEnumerateDeviceLayerProperties;
     if (!strcmp(pName, "vkEnumerateDeviceExtensionProperties")) return (PFN_vkVoidFunction)hook_vkEnumerateDeviceExtensionProperties;
+
+    // In the compositor there is no DevCtx, so the device-level entries below
+    // could only answer VK_ERROR_INITIALIZATION_FAILED. Hand the name down
+    // instead; the chain's own proc-addr resolves it against the real device.
+    if (in_compositor()) {
+        pthread_mutex_lock(&g_mu);
+        InstCtx *c = find_inst_locked(instance);
+        PFN_vkGetInstanceProcAddr g = c ? c->next_gipa : NULL;
+        pthread_mutex_unlock(&g_mu);
+        return g ? g(instance, pName) : NULL;
+    }
 
     // Also resolve device-level intercepted procs when queried via vkGetInstanceProcAddr
     if (!strcmp(pName, "vkDestroyDevice")) return (PFN_vkVoidFunction)hook_vkDestroyDevice;
