@@ -27,7 +27,7 @@ halves have different portability:
 - `app/src/main/cpp/fsr4npu_win/` builds the Windows DLLs that do the
   intercepting: `amd_fidelityfx_vk.dll`, `amd_fidelityfx_dx12.dll`, `nvngx.dll`,
   `nvapi64.dll`, the FSR 2/3 upscaler stubs and a XeSS bridge — all x86_64 PE,
-  all loaded into the game's process through `WINEDLLPATH` +
+  all loaded into the game's process through `WINEDLLPATH` + (as Wine builtins — §6.2)
   `WINEDLLOVERRIDES`. Guest-side; our stack cannot reach in and does not need to.
 - `app/src/main/cpp/fsr4npu/` builds **one** Android library,
   `libVkLayer_gamescope_npu.so`, a Khronos loader layer named
@@ -509,10 +509,25 @@ runs an upscaler.
 - **`VK_INSTANCE_LAYERS`** is set on the guest's environment only. gamescope's
   own instance never names the layer, so it never loads it.
 - **The bridges** are reached through `WINEDLLPATH` pointing at
-  `files/neuralscale/dll` plus `WINEDLLOVERRIDES` entries (`nvngx`, `nvapi64`,
-  `amd_fidelityfx_{vk,dx12}`, `ffx_fsr3upscaler_x64`, `ffx_fsr2_api_x64`,
-  `libxess`), each `n,b` so an absent bridge degrades to the game's own copy
-  rather than failing to load.
+  `files/neuralscale/dll` plus `WINEDLLOVERRIDES` entries for all twelve façade names.
+  Two details decide whether that works at all, and both were wrong until they were
+  checked against `Fsr4NpuManager`:
+
+  **The DLL must be stamped as a Wine builtin.** `WINEDLLPATH` is only searched for
+  builtins — `virtual.c:4102` drops anything else with "found in WINEDLLPATH but not a
+  builtin, ignoring", which is what every KZ session logged. The mark is the 17 bytes
+  `"Wine builtin DLL\0"` at file offset `0x40`, compared by `server/mapping.c:978`
+  against the 32 bytes after the 64-byte DOS header. The packager writes it (§6.3) and
+  guards the write with `e_lfanew` the way the fork does, so a PE whose header starts
+  too early is refused rather than corrupted.
+
+  **The flags must be `b,n`.** `b` asks for the builtin first and falls back to the
+  title's own copy; `n,b` asks for native first, which is the game's DLL in its own
+  directory, so the stamped bridge in `WINEDLLPATH` is never reached. Lookup is a
+  `bsearch` (`loadorder.c:260`), so entry order does not matter but a duplicate name
+  would, and an entry the container already carries is rewritten rather than trusted —
+  a container holding `amd_fidelityfx_dx12=n,b` otherwise keeps native-first forever
+  while the merge reports success.
 - **Everything travels as one payload, nothing in the APK** (§6.3). The two halves are
   useless apart: every backend reads its shaders from `GN_FSR4_DIR` at create time —
   `wl_fsr3_gpu_create` returns NULL when `fsr3_prepare.spv` is missing — so a tree
@@ -594,6 +609,12 @@ diffing the archive's members against
 `git diff --name-only --diff-filter=A a0ab6b0f^ a0ab6b0f -- app/src/main/assets app/src/main/jniLibs`,
 both directions: no extras, nothing missing.
 
+The packager also **stamps every `.dll` in `dll/` as a Wine builtin** before writing the
+archive (`"Wine builtin DLL\0"` at offset `0x40`), because `WINEDLLPATH` serves builtins
+only — without the stamp the payload's bridges are found and then discarded, which is
+exactly what all five KZ sessions logged before this was found in the fork's
+`installBuiltinOverrideDlls`.
+
 `tools/pack-neuralscale-payload.sh <version>` builds it. It takes no source arguments —
 every path is derived from the script's own location, the same convention
 `android/package-gamescope.sh` uses, with each root overridable by an env var:
@@ -602,9 +623,16 @@ There is no staging directory in either repo: inputs are read in place, the tree
 assembled in a `mktemp -d`, and the only output is the archive.
 
 ```
-neuralscale-20261130.1.tzst     66 468 186 B
-sha256 dbea2206295ce8cac00b8931d838dfe0c2a55ba881a9160f5e75d0a825594a9c
+neuralscale-20261130.1.tzst     66 536 201 B
+sha256 6b04a2d9e58354b20d13721021bfa209f5431c19af24ea42d071ff7321207b0a
 ```
+
+That is 103 members: the commit's 102 plus `layer/libVkLayer_gamescope_npu.so`, which the
+packager builds here with `tools/build-neuralscale.sh`. The layer is in the payload because
+it is the executor — everything the app exports describes how to reach it, so a payload
+without it would leave the feature silently off while looking configured. Reaching for it
+under `filesDir/gamescope/lib/`, as an earlier draft did, tied an in-game upscaler to an
+unrelated payload that the X11 route never installs.
 
 **The twelve bridge DLLs are built by the packager, not copied.** The fork's
 `assets/fsr4_bridge/` holds its own builds of those names, compiled before the
@@ -641,6 +669,7 @@ neuralscale-<version>.tzst
   libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so
   libQnnHtpV{79,81}Stub.so
   adsp/libQnnHtpV{79,81}Skel.so
+  layer/libVkLayer_gamescope_npu.so
 ```
 
 `readelf -d` on all six settles the flat layout rather than leaving it to argument: each
@@ -733,7 +762,7 @@ Two consequences worth stating in the code, not just here:
 | Backend choice | per-container **seed**, live override in-session | the seven IDs are `WL_FSR_BACKEND_*`; expose three classes (off / GPU / NPU) and let the layer rank within a class |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
-| Layer `.so` | built here, packaged into the payload (§6.1) | GPL-3-or-later, same licence family as this repo |
+| Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |
 | Layer manifest | written by the app at launch | a device path, not a build artefact |
 | Bridge DLLs | built from `fsr4npu_win/` with MinGW, shipped in the payload | they are the feature, not glue |
 | AMD `.wpack` graphs, weights, SPIR-V | the same payload, read from `Winlator-NeuralScale` at pack time | AMD MIT; recorded in `THIRD_PARTY_NOTICES` |

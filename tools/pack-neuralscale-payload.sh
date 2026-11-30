@@ -58,7 +58,12 @@ mkdir -p "$STAGE/dll"
 # ---- 1. The twelve bridge DLLs, built from our own sources -------------------
 # Our builds carry the post-rename GN_FSR4_* names and the ../src include fix, so the
 # payload never depends on what the fork committed under assets/fsr4_bridge.
-CF="-O2 -shared -Wall -Wextra -Wno-unused-function -static-libgcc -I$WIN"
+# `--no-insert-timestamp` zeroes the PE header's TimeDateStamp, which MinGW otherwise
+# fills with the link time. `--disable-auto-image-base` stops binutils picking a
+# pseudo-random preferred base per link (that choice shifts every relocated address, so
+# it showed up as ~980 differing bytes spread through .text). Both are needed before the
+# archive can be byte-reproducible, and the app pins the archive's SHA-256.
+CF="-O2 -shared -Wall -Wextra -Wno-unused-function -static-libgcc -Wl,--no-insert-timestamp -Wl,--disable-auto-image-base -I$WIN"
 build() { # <source> <def> <out> [extra ldflags]
     local src="$1" def="$2" out="$3" extra="${4:-}"
     # shellcheck disable=SC2086
@@ -94,13 +99,51 @@ for n in libQnnHtp.so libQnnHtpPrepare.so libQnnHtpNetRunExtensions.so \
     cp "$NS_JNI/$n" "$STAGE/$n"
 done
 
+# ---- 4. The Vulkan layer, so the payload is self-contained -------------------
+# Without it the app has nothing to point VK_LAYER_PATH at, and NeuralScale is
+# silently off — the layer used to be reached through the *gamescope* payload's lib/
+# directory, which made this feature depend on an unrelated payload being installed
+# (and impossible on the X11 route, where there is no gamescope payload at all).
+# The layer and its manifest share layer/, so VK_LAYER_PATH is that one directory.
+echo "building the layer..." >&2
+"$GD_DIR/tools/build-neuralscale.sh" >/dev/null
+mkdir -p "$STAGE/layer"
+cp "$GD_DIR/target/aarch64-linux-android/release/libVkLayer_gamescope_npu.so" "$STAGE/layer/"
+
+# ---- 5. Stamp the DLLs as Wine builtins ---------------------------------------
+# A DLL found in WINEDLLPATH that is not marked a builtin is discarded:
+# virtual.c:4102 "found in WINEDLLPATH but not a builtin, ignoring" -> STATUS_DLL_NOT_FOUND.
+# The mark is the 17 bytes "Wine builtin DLL\0" at file offset 0x40, which is what
+# server/mapping.c:978 memcmps against mz.buffer (the 32 bytes after the 64-byte DOS
+# header). Wine's own builtin DLLs carry it; a raw MinGW link does not.
+#
+# This is the whole difference between the bridges loading and not: without the stamp
+# WINEDLLPATH is searched, the file is found, and the loader drops it. The fork does the
+# same thing at install time (Fsr4NpuManager.installBuiltinOverrideDlls); doing it here
+# means the extracted tree matches the archive byte for byte.
+#
+# Guarded by e_lfanew like the fork: 0x40+17 must sit below the PE header, or the write
+# would corrupt it.
+python3 - "$STAGE/dll" <<'PYSTAMP'
+import struct, sys, pathlib
+SIG = b"Wine builtin DLL\0"          # 17 bytes, NUL included: sizeof(builtin_signature)
+for f in sorted(pathlib.Path(sys.argv[1]).glob("*.dll")):
+    b = bytearray(f.read_bytes())
+    e_lfanew = struct.unpack_from("<I", b, 0x3C)[0]
+    if e_lfanew < 0x40 + len(SIG) or e_lfanew >= len(b):
+        sys.exit(f"{f.name}: e_lfanew {e_lfanew:#x} leaves no room for the stamp")
+    b[0x40:0x40 + len(SIG)] = SIG
+    f.write_bytes(b)
+    print(f"  stamped {f.name}", file=sys.stderr)
+PYSTAMP
+
 find "$STAGE" -type f \( -name '*.so' -o -name '*.dll' \) -exec chmod 0755 {} +
 
 mkdir -p "$OUT_DIR"
 (
     cd "$STAGE"
     tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-        --format=gnu -cf - . | zstd -19 -T0 -q -o "$OUT_DIR/$NAME"
+        --format=gnu -cf - . | zstd -19 -T0 -q -f -o "$OUT_DIR/$NAME"
 )
 
 echo "$OUT_DIR/$NAME"
