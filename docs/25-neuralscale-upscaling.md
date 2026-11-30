@@ -549,9 +549,13 @@ The `1080/` and `v81/` sets are the FSR 4.0.2 NPU path, and the fork does not sh
 them either: that backend is the on-device-compiled one, and its graphs are the
 user's. `fsr411_full` and `fsr412_lite` are the two that run out of the box.
 
-What the app half still owes: live switching from the QuickMenu (rewrite the
-control file; the layer re-reads it every 200 ms) and the HUD row
-(`NeuralscaleSettings.readStatus` already parses the file the layer publishes).
+What the app half now covers: the Graphics tab's rows are the launch-time surface (backend,
+sync, sharpness, reported GPU, NPU power, Ultra Performance), and the QuickMenu's Upscaler tab
+is the in-session one — it rewrites `ctrl` on every change, so backend, sync and sharpness
+apply within 200 ms with no relaunch, and it renders the layer's status (backend tag,
+`render → output`, GPU/NPU milliseconds, dispatches, state) from `GN_FSR4_STATUS_FILE`. The
+three settings the layer reads once from the environment are marked as next-launch in the UI
+rather than pretended to be live.
 
 
 ## 7. Invariants
