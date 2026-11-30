@@ -93,6 +93,12 @@ bash "$ROOT/tools/check-elf-deps.sh" "$REL/gn-wsi-test" \
     "${BIONIC[@]}" "$DEPS/lib/libwayland-client.so" "$DEPS/lib/libvulkan.so"
 bash "$ROOT/tools/check-elf-deps.sh" "$REL/icd_probe" "${BIONIC[@]}"
 
+# The upscaler layer imports bionic only: libandroid (AHardwareBuffer for the NPU
+# handoff), liblog, libm and the libc/libdl pair. Same audit as the rest, so an
+# extern with no home fails here rather than as a dlopen failure inside the guest.
+bash "$ROOT/tools/check-elf-deps.sh" "$REL/libVkLayer_gamescope_npu.so" \
+    "${BIONIC[@]}" "$SYSROOT/liblog.so" "$SYSROOT/libandroid.so" "$SYSROOT/libm.so"
+
 # X11 window-tree probe (guest evidence client, ships in the gamescope payload
 # as bin/gn-xtree-probe). Same build/audit style as the other guest clients;
 # its own script keeps the NDK/clang wiring and the ELF dep audit.
@@ -108,6 +114,7 @@ bash "$ROOT/tools/build-scaling-mode.sh"
 file "$SO"
 echo "built:  $SO (NDK ${NDK##*/}, API 28)"
 echo "built:  $REL/libadrenotools_gamescope.so"
+echo "built:  $REL/libVkLayer_gamescope_npu.so"
 echo "built:  $REL/gn-dmabuf-test"
 echo "built:  $REL/gn-wsi-test"
 echo "built:  $REL/gn-xtree-probe"

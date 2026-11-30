@@ -3,27 +3,31 @@
 # upscaler layer the in-game bridges hand their frames to.
 #
 # Usage:
-#   ./tools/build-neuralscale.sh            # aarch64 Android, for the payload
-#   ./tools/build-neuralscale.sh host       # x86_64, for a syntax/link check
+#   ./tools/build-neuralscale.sh
+#
+# Android only, and deliberately: every translation unit includes
+# <android/log.h> and the layer's whole job is AHardwareBuffer/dma-buf handoff on
+# a device, so a host build would need a stub log header and a stubbed QNN to
+# compile into something that cannot run. build-lsfg.sh carries a host target
+# because its engine has a dlopen smoke test; this one has nothing to smoke.
 #
 # Why this is here rather than in the app: it is a guest-side native library with
 # a loader entry-point contract, which is lsfg/'s situation exactly. The ICD's
 # dynamic table is pinned to three Khronos ICD entry points and this layer needs
 # none of them, so it is a leaf library with its own allowlist
-# (neuralscale/neuralscale.map) and its own audit line in check-exports.sh.
+# (tools/exports/libVkLayer_gamescope_npu.map) and its own audit line in
+# check-exports.sh.
 #
 # What it does NOT need: libc++ (it is C), libvulkan (it resolves everything
 # through the loader's chain), or any part of the daemon. Its only Android
 # dependency is liblog.
 #
 # The shaders under neuralscale/shaders are sources, not inputs: the layer reads
-# .spv files from WINLATOR_FSR4_DIR at runtime, and those are staged by the app
-# beside the QNN assets.
+# .spv files from GN_FSR4_DIR at runtime, and those are staged by the app.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/neuralscale/src"
-OUT_KIND="${1:-android}"
 
 SOURCES=(
     fsr4_layer
@@ -35,25 +39,22 @@ SOURCES=(
     fsr4_qnn
 )
 
-if [ "$OUT_KIND" = "android" ]; then
-    NDK="${ANDROID_NDK_HOME:-}"
-    if [ -z "$NDK" ]; then
-        NDK="$(ls -d "$HOME"/Android/Sdk/ndk/* 2>/dev/null | sort -V | tail -1)"
-    fi
-    [ -n "$NDK" ] || { echo "error: no NDK found (set ANDROID_NDK_HOME)" >&2; exit 1; }
-    BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-    CC="$BIN/aarch64-linux-android28-clang"
-    OUT="$ROOT/target/aarch64-linux-android/release"
-    CFLAGS=(-fPIC -O3 -DNDEBUG)
-    DEFINES=(-DANDROID -DVK_USE_PLATFORM_ANDROID_KHR=1)
-    LINK_EXTRA=(-Wl,--strip-all -Wl,-z,max-page-size=16384 -llog)
-else
-    CC="${CC:-cc}"
-    OUT="$ROOT/target/neuralscale-host"
-    CFLAGS=(-fPIC -O2 -g)
-    DEFINES=(-DVK_USE_PLATFORM_ANDROID_KHR=1)
-    LINK_EXTRA=()
+NDK="${ANDROID_NDK_HOME:-}"
+if [ -z "$NDK" ]; then
+    NDK="$(ls -d "$HOME"/Android/Sdk/ndk/* 2>/dev/null | sort -V | tail -1)"
 fi
+[ -n "$NDK" ] || { echo "error: no NDK found (set ANDROID_NDK_HOME)" >&2; exit 1; }
+BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+CC="$BIN/aarch64-linux-android28-clang"
+OUT="$ROOT/target/aarch64-linux-android/release"
+CFLAGS=(-fPIC -O3 -DNDEBUG)
+DEFINES=(-DANDROID -DVK_USE_PLATFORM_ANDROID_KHR=1)
+# -landroid: AHardwareBuffer_* live in libandroid/libnativewindow, not libc, and
+# an unresolved import there fails dlopen of the whole layer in the guest.
+# -lm: log2 and friends. Both are in the upstream CMakeLists' link line
+# (`android log dl m`), and dropping either leaves dangling imports that a
+# host-side readelf spot-check does not show -- tools/check-elf-deps.sh does.
+LINK_EXTRA=(-Wl,--strip-all -Wl,-z,max-page-size=16384 -landroid -llog -lm)
 
 # -Wall -Wextra, and exactly the two exemptions the vendored code's own CMakeLists
 # takes: Vulkan structs are initialised positionally to their first members

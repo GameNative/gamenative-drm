@@ -390,10 +390,21 @@ Concretely, as adopted:
   `vkGetDeviceProcAddr` and `vkNegotiateLoaderLayerInterfaceVersion`. The
   enumerators are what `VK_INSTANCE_LAYERS` resolves against — a build that hides
   them installs and never activates — so they are pinned, not left local.
-- `tools/build-neuralscale.sh` — modelled on `build-lsfg.sh`: NDK host and
-  `android` targets, the version script, `--strip-all`,
-  `-z max-page-size=16384`. It is C, so no libc++ and no libvulkan: the artifact's
-  whole NEEDED set is `liblog`, `libdl`, `libc`.
+- `tools/build-neuralscale.sh` — modelled on `build-lsfg.sh`: the version script,
+  `--strip-all`, `-z max-page-size=16384`. Android only, because every
+  translation unit includes `<android/log.h>` and the layer's whole job is
+  AHardwareBuffer/dma-buf handoff on a device; `build-lsfg.sh` carries a host
+  target because its engine has a dlopen smoke test, and this one has nothing to
+  smoke. It is C, so no libc++ and no libvulkan.
+  Its NEEDED set is `libandroid`, `liblog`, `libm`, `libdl`, `libc` — the
+  upstream CMakeLists links `android log dl m`, and dropping either `android` or
+  `m` leaves the layer with imports that no linked library provides, which links
+  cleanly and then fails `dlopen` in the guest. `tools/check-elf-deps.sh` audits
+  it against those five providers for exactly that reason.
+  `libandroid` is the one dependency no other payload file has, and the payload's
+  `check-no-libandroid.sh` gate carries a named exemption for this soname: the
+  layer is loaded into the guest, which is an app process whose namespace has
+  libandroid, and never into gamescope — see §3.
   The vendored sources are otherwise `a0ab6b0f`'s, with one deliberate
   divergence: every environment variable is `GN_FSR4_*` rather than
   `WINLATOR_FSR4_*`, and the asset-dir fallback (dead code when the app sets

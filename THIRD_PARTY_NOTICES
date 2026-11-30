@@ -36,20 +36,20 @@ author's permission, given publicly in the project's announcement thread, on the
 condition that credit is given; the credit is here and in GameNative's
 `THIRD_PARTY_NOTICES`.
 
-The FSR 4 model weights, the compiled Qualcomm QNN graphs, the Hexagon skels,
-the QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, the arch stubs and `.cat`
-signatures) and the AMD FidelityFX SPIR-V are **not** distributed by this
-repository. The layer reads them at runtime from the directory the application
-stages them into (`GN_FSR4_DIR`), which is the user's own copy.
+None of the assets the layer reads at runtime are distributed **by this
+repository**; they are staged into `GN_FSR4_DIR` before a session, from two
+different places. The AMD side — the SPIR-V compute passes and the INT8 weight
+packs — is bundled by GameNative, the application this library is packaged into
+(`app/src/main/assets/neuralscale/`), so a session works without a manual copy.
+The Qualcomm side — the QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, the
+arch stubs and `.cat` signatures), the Hexagon HTP skels and the per-arch NPU
+graphs — is proprietary and remains the user's own copy. Without it the NPU
+backends are unavailable and the session runs the GPU class.
 
 `libVkLayer_gamescope_npu.so` is a separate artifact from
 `libadrenotools_gamescope.so` and is licensed GPL-3.0-or-later.
 
-GameNative (the application this library is packaged into) bundles the AMD-side
-assets — the SPIR-V compute passes and the INT8 weight packs — under
-`app/src/main/assets/neuralscale/`, and leaves the Qualcomm QNN userspace, the
-Hexagon skels and the per-arch NPU graphs to the user. See GameNative's
-`THIRD_PARTY_NOTICES` for the split.
+GameNative's `THIRD_PARTY_NOTICES` records the same split.
 
 ---
 
