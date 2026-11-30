@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
-#include "../fsr4npu/fsr4_seam_proto.h"
+#include "../src/fsr4_seam_proto.h"
 
 // Minimal Vulkan types for MinGW x86_64 (zero external Vulkan SDK dependency)
 typedef uint32_t VkFlags;

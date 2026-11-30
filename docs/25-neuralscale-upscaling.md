@@ -142,12 +142,16 @@ without a surprise:
 | **8 Gen 2 / 8s Gen 3, Adreno 740 — Nova, RP6** | **v73** | **falls back to GPU (needs a `V73` skel + stub)** | yes |
 | Adreno 730 / 6xx / Mali / Xclipse | v69 or none | falls back | needs DP4a + FP16 + INT8 |
 
-One unit we own is a first-class NPU target (Odin 3), two are GPU-only by design
+Read that table as **the fork's APK, not ours.** It is accurate for the fork, which
+ships the whole QNN userspace (*What the fork actually ships*, below); our APK ships none
+of it, so every row of the NPU column is closed to us until the payload in §6.3 is staged.
+One unit we
+own is otherwise a first-class NPU target (Odin 3), two are GPU-only by design
 (Nova and RP6 on Adreno 740 with Turnip), and the MTK/Mali unit is not in the
 table at all. `fsr4_qnn.c` hardcodes `vtcmSizeInMB = 8` and a `v81/` cache
-folder, which is exactly why v73/v75 fall back; the README's contributor guide
-turns closing that into a mechanical job — per-arch cache path, per-arch VTCM
-cap, matching `libQnnHtpV7{3,5}Stub.so` + skel.
+folder, which is exactly why v73/v75 fall back *even with the runtime present*;
+the contributor guide turns closing that into a mechanical job — per-arch cache
+path, per-arch VTCM cap, matching `libQnnHtpV7{3,5}Stub.so` + skel.
 
 ### What the NPU needs
 
@@ -159,12 +163,35 @@ user setting. Graphs land in `filesDir/fsr4/v81/` as `nf4_k1h.bin` (2×) and
 `nf4up_k1h.bin` (3×); the built-in path compiles its 103-op graph on a background
 thread and caches it.
 
-What ships in the tree is more than its own README admits: two HTP skels
-(`libQnnHtpV79Skel.so` 11.7 MB, `libQnnHtpV81Skel.so` 12.6 MB), both `.wpack`
-graphs, `weights.bin`, all the SPIR-V. What does *not* ship is the QNN userspace
-— `libQnnHtp.so`, `libQnnSystem.so`, the stubs, the `.cat` signatures — staged
-from the user's own copy into app-private storage and 0755'd, because FastRPC
-will not load a skel it cannot execute.
+### What the fork actually ships
+
+Its prose and its tree disagree, and the tree is what we read. Committed to git under
+`Winlator-NeuralScale`, eight files, **117.3 MB**:
+
+| file | bytes | role |
+|---|---|---|
+| `jniLibs/arm64-v8a/libQnnHtpPrepare.so` | 87 913 152 | on-device graph compiler |
+| `assets/fsr4/adsp/libQnnHtpV81Skel.so` | 12 606 648 | Hexagon skel, v81 |
+| `assets/fsr4/adsp/libQnnHtpV79Skel.so` | 11 702 104 | Hexagon skel, v79 |
+| `jniLibs/arm64-v8a/libQnnSystem.so` | 4 052 904 | QNN system |
+| `jniLibs/arm64-v8a/libQnnHtp.so` | 3 760 136 | QNN HTP runtime |
+| `jniLibs/arm64-v8a/libQnnHtpNetRunExtensions.so` | 1 383 928 | HTP net-run extensions |
+| `jniLibs/arm64-v8a/libQnnHtpV81Stub.so` | 777 848 | v81 arch stub |
+| `jniLibs/arm64-v8a/libQnnHtpV79Stub.so` | 754 480 | v79 arch stub |
+
+So the QNN userspace **does** ship — runtime, system library, both arch stubs, both
+skels, and the 84 MB compiler that lets v79/v81 build graphs on device instead of
+shipping a precompiled cache. What is absent is the `.cat` signature set: the `.cat`,
+`libQairtHtpV81*` and `adsp/libQnnHtpV81.so` entries in
+`Fsr4NpuManager.QNN_NPU_FILES` never resolve, and the fork's own availability check
+(`hasNpuPackInstalled`) asks only for the `.wpack`, three SPIR-V files and one skel.
+
+The redistribution posture is equally plain. The README carries no restriction — no
+"not redistributable", no "user must supply", no QNN licence text at all — only a
+credit line to the *Qualcomm AI Engine Direct SDK*, and its 55 KB
+`THIRD_PARTY_NOTICES.txt` has no Qualcomm entry. **Bundling the blobs with a credit is
+the fork's practice, not a permission it holds and we lack.** Our own earlier note said
+otherwise and was wrong; this section replaces it.
 
 ## 2. What this changes in our frame path: nothing
 
@@ -370,8 +397,7 @@ list.
 | `fsr4_seam_proto.h` | **gamenative-drm**, `neuralscale/` | it is the ABI between the DLLs and the layer; one copy, in the repo that ships the layer |
 | the layer's manifest | **app**, written at launch | its `library_path` is a device path, so it cannot be a build artefact |
 | `fsr4npu_win/*` (bridges) | **app**, prebuilt into the APK | MinGW/x86_64, loaded by the game; nothing in this repo can link it |
-| HTP skels, `.wpack` graphs, weights, SPIR-V | **app**, staged from the user's copy | not redistributable (the fork's own README says so) |
-| QNN userspace (`libQnnHtp.so`, stubs, `.cat`) | **app**, user-supplied | same |
+| HTP skels + QNN userspace (8 files, 117.3 MB, 34.8 MB at zstd -19) | **app**, payload (§6.3) | the fork bundles all of it; its README states no restriction and its notices carry no Qualcomm entry |
 | backend / sync / sharpness / control file | **app** | per-container settings, §8 |
 | the HUD's per-frame GPU/NPU milliseconds | **app**, read from the layer's status file | the layer already publishes it |
 
@@ -487,18 +513,13 @@ runs an upscaler.
   `amd_fidelityfx_{vk,dx12}`, `ffx_fsr3upscaler_x64`, `ffx_fsr2_api_x64`,
   `libxess`), each `n,b` so an absent bridge degrades to the game's own copy
   rather than failing to load.
-- **The AMD side of the asset tree ships in the APK.** Every backend reads its shaders from
-  `GN_FSR4_DIR` at create time — `wl_fsr3_gpu_create` returns NULL when
-  `fsr3_prepare.spv` is missing — so a tree without them initialises no backend at all,
-  on either class. The bridges, the SPIR-V for all four pipelines, the I8 weight packs and
-  `initializers.bin` set are therefore bundled under `assets/neuralscale/` and staged once
-  per installer version (marker `.bundled`), because a tree walk on every launch is real
-  work and an upgrade has to replace the set rather than merge it.
-- **The Qualcomm side does not.** The QNN userspace (`jni/arm64-v8a/libQnnHtp.so`, stubs,
-  `.cat`) and the Hexagon skels (`adsp/libQnnHtpV*Skel.so`, 24 MB) are proprietary and stay
-  the user's, staged from `getExternalFilesDir()/neuralscale` or
-  `/sdcard/Download/neuralscale` into the same tree. `npuReady` therefore requires the
-  runtime **and** an arch skel, and a missing pair costs the NPU class, not the session.
+- **Everything travels as one payload, nothing in the APK** (§6.3). The two halves are
+  useless apart: every backend reads its shaders from `GN_FSR4_DIR` at create time —
+  `wl_fsr3_gpu_create` returns NULL when `fsr3_prepare.spv` is missing — so a tree
+  without them initialises no backend at all, while a tree without the QNN runtime
+  silently costs the NPU class. One archive makes "installed" and "consistent" the same
+  condition. `npuReady` still requires the runtime **and** an arch skel, so a payload
+  built without the Qualcomm half degrades one class rather than the session.
 - **The class falls back.** `effectiveBackend` answers `GPU` when the stored class is `NPU`
   and that pair is absent.
 - **The control seed** is written in the layer's own grammar
@@ -532,22 +553,28 @@ The staged layout, which is the layer's own expectation and not ours:
 
 ```
 files/neuralscale/
-  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess     bundled
-  fsr3_{prepare,accumulate,rcas}.spv                                       bundled
-  fsr4_builtin_{pre,post_a,post_b}.spv   fsr4_v07_i8.wpack                 bundled
-  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_i8.wpack          bundled
-  fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin          bundled
-  jni/arm64-v8a/libQnnHtp.so + arch stub                                   user
-  adsp/libQnnHtpV*Skel.so + *.cat                                          user
-  v81/nf4_k1h.bin  nf4up_k1h.bin                                           user
-  1080/{performance,ultraperf}/*.spv  initializers.bin                     user
+  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess     payload
+  fsr3_{prepare,accumulate,rcas}.spv                                       payload
+  fsr4_builtin_{pre,post_a,post_b}.spv   fsr4_v07_i8.wpack                 payload
+  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_i8.wpack          payload
+  fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin          payload
+  libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so                     payload
+  libQnnHtpV{79,81}Stub.so                                                 payload
+  adsp/libQnnHtpV{79,81}Skel.so                                            payload
+  v81/nf4_k1h.bin  nf4up_k1h.bin                                           not shipped
+  1080/{performance,ultraperf}/*.spv  initializers.bin                     not shipped
   layer/VK_LAYER_GAMESCOPE_npu.json                                        written
+  .payload.version                                                         written
   ctrl                                                                     written
+  status                                                                   written
 ```
 
-The `1080/` and `v81/` sets are the FSR 4.0.2 NPU path, and the fork does not ship
-them either: that backend is the on-device-compiled one, and its graphs are the
-user's. `fsr411_full` and `fsr412_lite` are the two that run out of the box.
+The `1080/` and `v81/` sets are the FSR 4.0.2 NPU path. The fork does not ship them,
+and neither do we: that backend compiles its graphs on device, which is exactly what
+the 84 MB `libQnnHtpPrepare.so` in the NPU payload is for, and a prebuilt `v81/` cache
+only avoids the first compile. `fsr411_full` and `fsr412_lite` run out of the box on
+either class; the `fsr4_builtin` path (`fsr4_v07_i8.wpack`, which we do ship) needs
+one skel, and the payload supplies both.
 
 What the app half now covers: the Graphics tab's rows are the launch-time surface (backend,
 sync, sharpness, reported GPU, NPU power, Ultra Performance), and the QuickMenu's Upscaler tab
@@ -557,6 +584,115 @@ apply within 200 ms with no relaunch, and it renders the layer's status (backend
 three settings the layer reads once from the environment are marked as next-launch in the UI
 rather than pretended to be live.
 
+
+### 6.3 The payload: one archive, both display routes
+
+Everything the pinned commit `a0ab6b0f` added under `assets/` and `jniLibs/` is **one
+zstd -19 tzst**: 102 files, 198.4 MB extracted, 63.4 MB compressed, and it ships in the
+APK at `app/src/main/assets/` exactly like `gamescope-gamenative-*.tzst`. Verified by
+diffing the archive's members against
+`git diff --name-only --diff-filter=A a0ab6b0f^ a0ab6b0f -- app/src/main/assets app/src/main/jniLibs`,
+both directions: no extras, nothing missing.
+
+`tools/pack-neuralscale-payload.sh <version>` builds it. It takes no source arguments —
+every path is derived from the script's own location, the same convention
+`android/package-gamescope.sh` uses, with each root overridable by an env var:
+`$GNDRM_DIR` (this repo), `$NS_DIR` (`Winlator-NeuralScale`), `$GN_DIR` (`GameNative`).
+There is no staging directory in either repo: inputs are read in place, the tree is
+assembled in a `mktemp -d`, and the only output is the archive.
+
+```
+neuralscale-20261130.1.tzst     66 468 186 B
+sha256 dbea2206295ce8cac00b8931d838dfe0c2a55ba881a9160f5e75d0a825594a9c
+```
+
+**The twelve bridge DLLs are built by the packager, not copied.** The fork's
+`assets/fsr4_bridge/` holds its own builds of those names, compiled before the
+`WINLATOR_FSR4_*` → `GN_FSR4_*` rename, so a payload carrying them would ignore every
+setting the app exports. The packager compiles `neuralscale/win/` with mingw, deriving
+the same twelve names (six binaries plus six aliases). Diffed against the fork: 12 of 13
+differ, which is the point; the one that is identical is Intel's runtime, below.
+
+The largest member is `dll/wl_xess_official.dll`, Intel's official XeSS 3.0 runtime at
+77.8 MB — 29 MB of the archive on its own. It is not dead weight: our `libxess.dll`
+façade `LoadLibraryA("wl_xess_official.dll")` at `wl_xess3_direct.h:149` when the
+`xess3` backend is selected, so it is the implementation behind that seam. It carries
+the Intel name rather than `libxess.dll` so it can coexist with the façade that
+intercepts that name.
+
+**Why one archive and not assets-in-APK plus a second NPU download.** The two halves are
+useless apart: a tree with shaders but no QNN runtime runs the GPU class and silently
+drops the NPU class the user picked, while a tree with the runtime but no shaders
+initialises no backend at all. Versioning them together makes "installed" and
+"consistent" the same condition, and it keeps 198 MB out of the APK.
+
+Shape — the QNN runtime is **flat at the root**, because it is `dlopen`ed by path from
+the layer rather than loaded through `System.loadLibrary`. Nesting it under
+`jni/arm64-v8a/` would only mirror the fork's `jniLibs` layout, and we ship no APK assets
+for it to mirror:
+
+```
+neuralscale-<version>.tzst
+  dll/                                  the six façades (twelve names) + wl_xess_official.dll
+  fsr3_{prepare,accumulate,rcas}.spv
+  fsr4_builtin_{pre,post_a,post_b}.spv  fsr4_v07_i8.wpack
+  fsr411_full/{performance,quality}/    pass-NN.spv + initializers.bin
+  fsr412_lite/                          0000..0013.spv, weights.bin, wpack, npu pack/unpack
+  libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so
+  libQnnHtpV{79,81}Stub.so
+  adsp/libQnnHtpV{79,81}Skel.so
+```
+
+`adsp/` is the one subdirectory, and it is load-bearing: `ensure_adsp_path`
+(`fsr4_qnn.c:151`) prepends `<dir>/adsp` to `ADSP_LIBRARY_PATH`, and flattening the skels
+would hand FastRPC the whole asset tree — every SPIR-V and `.wpack` — to scan by name. The
+QNN libraries need no such treatment: `resolve_qnn_lib_path` (`fsr4_qnn.c:192`) tries
+`<dir>/jni/arm64-v8a/<soname>`, then `<dir>/<soname>`, then `GN_FSR4_NATIVELIB_DIR`, then
+`LD_LIBRARY_PATH`, so the flat tree lands on candidate 2.
+
+**App side: `NeuralScalePayload`** (`app/gamenative/neuralscale/`), the same shape as
+`GamescopePayload` — `VERSION`/`ARCHIVE`/`STAMP`, `directory()`, `isReady()`, `ensure()`,
+and an `installBlocking()` for the launch path, which sets the guest environment
+synchronously before exec. Resolution follows the gamescope order:
+
+1. **An APK asset of the same name**, if present — a local or CI build needs no network.
+2. **Download** through `SteamService.fetchFileWithFallback`, which already points at
+   `downloads.gamenative.app` with an R2 fallback; the archive name is the only thing to
+   upload.
+3. No third step. The old `getExternalFilesDir()/neuralscale` drop-in is gone: the tree is
+   one archive now, so a hand-assembled directory has nothing coherent to be.
+
+Staging is extract-to-temp then rename, so an interrupted install never leaves a half tree
+for the layer to initialise from, and `installBlocking()` answers `false` rather than
+throwing: a payload that cannot be staged costs the upscaler for that launch, never the
+launch. The caller only applies the environment when it answers true.
+
+With the archive in `assets/` the download branch is a fallback, not the normal path: the
+APK already carries the exact payload that was tested against this build. 63.4 MB in the
+APK, 198.4 MB once extracted, and the archive is deleted after a successful extract.
+
+**Why one archive, and not a staging tree in either repo.** The two halves are useless
+apart: a tree with shaders but no QNN runtime runs the GPU class and silently drops the
+NPU class the user picked, while a tree with the runtime but no shaders initialises no
+backend at all. A checked-in copy of either half would also be a second source of truth
+for the same bytes — the fork already tracks the shaders, and this repo already tracks
+the bridge sources that build the DLLs. The archive is the only artefact.
+
+**The payload is display-server agnostic, and that is why this decision is worth making
+now.** Nothing in it names gamescope: the files land under `GN_FSR4_DIR`, and the only
+variable that consumes them is `ADSP_LIBRARY_PATH` in the guest process environment. The
+same archive therefore serves the X11 route unchanged. What *is* per-route is the layer's
+implicit-layer manifest path and the `VK_ICD_FILENAMES` the session exports — both
+app-side already (§6.1.1), both write-once-per-launch, neither carrying a QNN binary.
+
+Two consequences worth stating in the code, not just here:
+
+- **Absent payload degrades the upscaler, not the session.** `installBlocking` false → the
+  launch proceeds with no NeuralScale environment at all.
+- **`.cat` signatures are payload content, not code.** The fork ships none and its own
+  availability check does not ask for one, so we do not invent a requirement. If a device
+  turns out to enforce ADSP signature checks, the signatures join the same archive under a
+  new version — a release, not an app change.
 
 ## 7. Invariants
 
@@ -592,9 +728,9 @@ rather than pretended to be live.
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here, packaged into the payload (§6.1) | GPL-3-or-later, same licence family as this repo |
 | Layer manifest | written by the app at launch | a device path, not a build artefact |
-| Bridge DLLs | built from `fsr4npu_win/` with MinGW, shipped in the APK | they are the feature, not glue |
-| HTP skels, `.wpack` graphs, weights, SPIR-V | staged from the user's copy | Qualcomm redistributables plus AMD MIT; all of it belongs in `THIRD_PARTY_NOTICES` |
-| QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, stubs, `.cat`) | **user-supplied**, staged into app-private storage | not redistributable |
+| Bridge DLLs | built from `fsr4npu_win/` with MinGW, shipped in the payload | they are the feature, not glue |
+| AMD `.wpack` graphs, weights, SPIR-V | the same payload, read from `Winlator-NeuralScale` at pack time | AMD MIT; recorded in `THIRD_PARTY_NOTICES` |
+| HTP skels + QNN userspace (8 files, 117.3 MB raw) | **payload** `neuralscale-<version>.tzst`, fetched and pinned (§6.3) | Qualcomm QAIRT redistributables; credit line only, the same posture the fork takes |
 
 Permission is settled. Asked in that thread whether GameNative could take it, the
 author answered "not at all! just add some credits and feel free to implement
