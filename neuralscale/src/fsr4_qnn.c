@@ -9,6 +9,7 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -245,6 +246,43 @@ static void *dlopen_cdsprpc(void) {
     if (!h) h = dlopen("/system/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
     if (!h) h = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
     return h;
+}
+
+/**
+ * Whether this process can reach a Hexagon compute PD at all.
+ *
+ * QNN's HTP backend opens one of these nodes itself, from inside
+ * libcdsprpc.so, in this process and under this uid. A device whose vendor
+ * withheld the non-secure node — Odin 3 / `sun` publishes only
+ * /dev/fastrpc-adsp-secure at 0644 system:system and no cdsp remoteproc at all
+ * — fails in createUnsignedPD with rc 0x36b1 before the skel is ever named, so
+ * the skel errors that follow say nothing about the payload. Probing the node
+ * here separates "this device offers no compute PD" from "QNN was built wrong",
+ * and avoids loading the 84 MB HTP prepare library to learn it.
+ *
+ * Cached: the answer cannot change while the process lives.
+ */
+static const char *const k_fastrpc_nodes[] = {
+    "/dev/fastrpc-cdsp",
+    "/dev/fastrpc-adsp",
+    "/dev/fastrpc-cdsp-secure",
+    "/dev/fastrpc-adsp-secure",
+};
+
+int wl_fsr4_qnn_npu_available(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+    for (size_t i = 0; i < sizeof k_fastrpc_nodes / sizeof k_fastrpc_nodes[0]; i++) {
+        int fd = open(k_fastrpc_nodes[i], O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        close(fd);
+        cached = 1;
+        break;
+    }
+    if (!cached)
+        F4_LOGW("no openable FastRPC node; the Hexagon compute path is closed on this device");
+    return cached;
 }
 
 static void request_unsigned_pd(qnn_rt *rt) {

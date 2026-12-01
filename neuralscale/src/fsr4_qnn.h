@@ -51,6 +51,7 @@ int          wl_fsr4_qnn_exec(wl_fsr4_qnn *q, int preset, int slot, double *out_
 int          wl_fsr4_qnn_exec_builtin(wl_fsr4_qnn *q, int slot, double *out_ms);
 int          wl_fsr4_qnn_exec_custom(wl_fsr4_qnn *q, int slot, uint32_t in_bytes, uint32_t out_bytes, double *out_ms);
 const char  *wl_fsr4_qnn_last_error(void);
+int          wl_fsr4_qnn_npu_available(void);
 void         wl_fsr4_qnn_free(wl_fsr4_qnn *q);
 
 // ---- Clean-room QNN C ABI definitions (QAIRT 2.47+ / HTP v81) ----

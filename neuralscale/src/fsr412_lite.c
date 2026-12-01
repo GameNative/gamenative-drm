@@ -983,9 +983,14 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         int st = __atomic_load_n(&c->npu_init_state, __ATOMIC_ACQUIRE);
         if (st == 0 && !c->npu_init_started) {
             c->npu_init_started = 1;
-            __atomic_store_n(&c->npu_init_state, 1, __ATOMIC_RELEASE);
-            if (pthread_create(&c->npu_init_thr, NULL, l4_npu_init_worker, c) != 0) {
+            if (!wl_fsr4_qnn_npu_available()) {
+                snprintf(c->npu_fail_reason, sizeof c->npu_fail_reason, "%s", "no_fastrpc_transport");
                 __atomic_store_n(&c->npu_init_state, -1, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&c->npu_init_state, 1, __ATOMIC_RELEASE);
+                if (pthread_create(&c->npu_init_thr, NULL, l4_npu_init_worker, c) != 0) {
+                    __atomic_store_n(&c->npu_init_state, -1, __ATOMIC_RELEASE);
+                }
             }
         } else if (st == 2) {
             if (l4_bind_npu_vk(c)) active_npu = 1;
@@ -1338,7 +1343,9 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
     if (out_htp_us) *out_htp_us = active_npu ? c->last_htp_us : 0u;
     if (out_dispatches) *out_dispatches = c->dispatches;
     if (out_reason) {
+        int npu_st = __atomic_load_n(&c->npu_init_state, __ATOMIC_ACQUIRE);
         if (active_npu) *out_reason = npu_sync ? "ok_fsr412_lite_npu_sync" : "ok_fsr412_lite_npu_async";
+        else if (use_npu && npu_st < 0) *out_reason = "npu_unavailable";
         else if (use_npu) *out_reason = "ok_fsr412_lite_gpu_while_npu_init";
         else *out_reason = "ok_fsr412_lite_gpu";
     }
