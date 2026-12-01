@@ -27,6 +27,10 @@
 # Normalised tar (sorted, fixed mtime, uid/gid 0) so identical inputs give a
 # byte-identical archive and the printed SHA-256 is stable across rebuilds.
 #
+# Only one archive is ever live (NeuralScalePayload.ARCHIVE names exactly one
+# version), so every neuralscale-*.tzst in the assets directory is dropped when a
+# new one is written, the way android/package-gamescope.sh prunes its own.
+#
 # Usage: tools/pack-neuralscale-payload.sh <version>
 #   e.g. tools/pack-neuralscale-payload.sh 20261130.1
 set -euo pipefail
@@ -39,6 +43,19 @@ NS_DIR="${NS_DIR:-$WS_DIR/Winlator-NeuralScale}"
 VERSION="${1:?usage: $0 <version>   e.g. 20261130.1}"
 NAME="neuralscale-${VERSION}.tzst"
 OUT_DIR="$GN_DIR/app/src/main/assets"
+
+# The app names exactly one version, and the prune below leaves exactly one archive
+# on disk — so a mismatch here does not fail the build, it makes every launch try to
+# download that version instead of reading the asset. Warn, do not refuse: bumping
+# the Kotlin constant is a separate edit in the other repo.
+KT="$GN_DIR/app/src/main/java/app/gamenative/neuralscale/NeuralScalePayload.kt"
+if [ -f "$KT" ]; then
+    KT_VER="$(sed -n 's/.*const val VERSION *= *"\([^"]*\)".*/\1/p' "$KT" | head -n1)"
+    if [ -n "$KT_VER" ] && [ "$KT_VER" != "$VERSION" ]; then
+        echo "warning: NeuralScalePayload.VERSION is $KT_VER, packing $VERSION" >&2
+        echo "warning: the asset is unreachable until that constant matches" >&2
+    fi
+fi
 
 WIN="$GD_DIR/neuralscale/win"
 NS_ASSETS="$NS_DIR/app/src/main/assets"
@@ -140,11 +157,22 @@ PYSTAMP
 find "$STAGE" -type f \( -name '*.so' -o -name '*.dll' \) -exec chmod 0755 {} +
 
 mkdir -p "$OUT_DIR"
+
+# Zip to a dotfile first so a failed or full-disk run cannot cost the archive that
+# is already there: the prune below runs only once a complete archive exists.
+PART="$OUT_DIR/.$NAME.part"
+# A run killed mid-zstd leaves a .part behind, and the asset merger would package it.
+rm -f "$OUT_DIR"/.neuralscale-*.tzst.part
 (
     cd "$STAGE"
     tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-        --format=gnu -cf - . | zstd -19 -T0 -q -f -o "$OUT_DIR/$NAME"
+        --format=gnu -cf - . | zstd -19 -T0 -q -f -o "$PART"
 )
+# Only one payload is ever live, so drop stale archives before this one lands.
+# Without this two builds a day apart both sit in the tree, and the APK carries
+# 66 MB nothing can reach.
+rm -f "$OUT_DIR"/neuralscale-*.tzst
+mv "$PART" "$OUT_DIR/$NAME"
 
 echo "$OUT_DIR/$NAME"
 printf '  bytes    %s\n' "$(stat -c%s "$OUT_DIR/$NAME")"
