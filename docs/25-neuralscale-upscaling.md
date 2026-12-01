@@ -584,12 +584,17 @@ files/neuralscale/
   status                                                                   written
 ```
 
-The `1080/` and `v81/` sets are the FSR 4.0.2 NPU path. The fork does not ship them,
-and neither do we: that backend compiles its graphs on device, which is exactly what
-the 84 MB `libQnnHtpPrepare.so` in the NPU payload is for, and a prebuilt `v81/` cache
-only avoids the first compile. `fsr411_full` and `fsr412_lite` run out of the box on
-either class; the `fsr4_builtin` path (`fsr4_v07_i8.wpack`, which we do ship) needs
-one skel, and the payload supplies both.
+The `1080/` and `v81/nf4*_k1h.bin` sets belong to **FSR 4.1 Full NPU** only, and are the
+BananaNative external pack: `has_external_banana_pack` (`fsr4_layer.c:171`) probes
+`1080/performance/pass-01-npu.spv`, and `wl_fsr4_qnn_init` loads `v81/nf4_k1h.bin` directly
+as a prebuilt graph. The fork does not ship them and neither do we; that branch falls back
+through FSR 4.1.2 Lite NPU → Lite GPU → FSR 3.1 GPU by design. Every other NPU backend
+compiles on device — `fsr4_v07_i8.wpack` for FSR 4.0.2, `fsr412_lite/fsr412_lite_i8.wpack`
+for 4.1.2 Lite — which is what the 84 MB `libQnnHtpPrepare.so` is for, writing its cache to
+a `v81/` directory that `compile_wpack_to_cache_locked` (`fsr4_qnn.c:1331`) creates itself.
+A prebuilt `v81/` cache only avoids the first compile. `fsr411_full` and `fsr412_lite` run
+out of the box on either class; the `fsr4_builtin` path needs one skel, and the payload
+supplies both.
 
 What the app half now covers: the Graphics tab's rows are the launch-time surface (backend,
 sync, sharpness, reported GPU, NPU power, Ultra Performance), and the QuickMenu's Upscaler tab
@@ -759,7 +764,7 @@ Two consequences worth stating in the code, not just here:
 
 | item | source | notes |
 |---|---|---|
-| Backend choice | per-container **seed**, live override in-session | the seven IDs are `WL_FSR_BACKEND_*`; expose three classes (off / GPU / NPU) and let the layer rank within a class |
+| Backend choice | per-container **seed**, live override in-session | eight values, each the layer's own ID verbatim (`fsr3_gpu`, `xess3_gpu`, `fsr4_0_npu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. The NPU entries are offered only where the device can reach a FastRPC node; `fsr4_1_full_npu` additionally needs the BananaNative pack |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |
