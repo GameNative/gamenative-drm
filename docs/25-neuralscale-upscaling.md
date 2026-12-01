@@ -112,8 +112,12 @@ Two properties decide most of what follows:
 - **Every FSR 4 path is 1920×1080 out, fixed.** `fsr4_builtin.c` hardcodes
   `BI_OS_W/BI_OS_H` (1920/1080); `fsr412_lite.c` is `L4_OUT_W/H = 1920/1080`
   with a 960×540 network and a 645×360 minimum render size; `fsr411_full_gpu.c`
-  is `F411_UW/UH = 1920/1080`. A smaller output pays one extra linear scale; a
-  *render* size below the model's minimum is not representable.
+  is `F411_UW/UH = 1920/1080`. Those numbers are the network's feature-map
+  dimensions, not a scaling parameter: `kL4TensorSizes` is AMD's 1080p capture,
+  the model dispatch is a flat `(960·540)/64` workgroups, and the weight blob's
+  length is checked against a constant. A different output size needs a graph
+  recorded at that size, which upstream ships as a resolution-named pack
+  (`1080/…`). A *render* size below the model's minimum is not representable.
 - **Only FSR 3.1 is size-agnostic**, and every other path degrades to it — so an
   unsupported device or a missing extension never crashes and never goes black,
   it silently gets the weakest upscaler. That fallback is why stage 1 is
@@ -125,9 +129,14 @@ upscaler for — `frame->render_w/h`, the resolution the game actually draws at,
 and the number the 645×360 minimum applies to. **Output** is `frame->output_w/h`,
 the image the game is about to present, which in this route is its swapchain
 image and therefore the size the shim can see. FSR 4 renders at a fixed 1920×1080
-internally and blits to whatever the output is, so a 720p output costs one extra
-linear scale and nothing else; a *render* size below the minimum is the case that
-cannot be served, and only the guest knows it.
+internally and blits to whatever the output is. When the output is strictly smaller
+than the render in both axes (`ow < rw && oh < rh`) the pipeline does not dispatch at
+all: it drops every backend's temporal history and blits straight to the output,
+reporting `no_upscale_needed`. Running the model there would cost the full 1080p
+dispatch to produce an image that is then sampled back down. Equality is excluded on
+purpose — a game asking for render == output is asking for native AA, and the
+temporal accumulation is the entire point. A *render* size below the minimum is the
+case that cannot be served, and only the guest knows it.
 
 ### Which devices get the NPU
 

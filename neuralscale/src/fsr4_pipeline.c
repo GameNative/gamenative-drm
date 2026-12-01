@@ -118,6 +118,7 @@ struct WlFsr4Pipeline {
     WlFsr3Gpu *fsr3_gpu;
     int fsr3_gpu_tried;
     int last_engine;
+    int no_upscale;      // 1 while the last frame needed no enlargement (history was reset)
     f4_buf zc_buf;
     f4_buf retire_buf;   // 16-byte HOST_VISIBLE|COHERENT buffer written by GPU after pass-01
 
@@ -1137,6 +1138,16 @@ static int run_fsr4_0_builtin_npu(WlFsr4Pipeline *p, VkCommandBuffer cb,
     return 0;
 }
 
+// Drop every backend's temporal history. Used whenever the frames a backend accumulated
+// can no longer be reprojected into the next one: a backend switch, and either side of a
+// stretch where nothing was enlarged.
+static void reset_backends(WlFsr4Pipeline *p) {
+    wl_fsr3_gpu_reset(p->fsr3_gpu);
+    wl_fsr4_builtin_reset(p->builtin);
+    wl_fsr412_lite_reset(p->fsr412_lite);
+    wl_fsr411_full_gpu_reset(p->fsr411_full);
+}
+
 int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
                           const WlFsr4FrameDesc *frame,
                           const WlFsrDispatchConfig *cfg,
@@ -1211,14 +1222,33 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         return 1;
     }
 
+    // Strictly smaller in both axes: the model would run at full 1920x1080 cost and the
+    // result would then be sampled straight back down. Equality is deliberately not
+    // skipped — a game asking for render == output is asking for native AA, where the
+    // temporal accumulation is the entire point and the 1:1 blit is lossless.
+    if (ow < rw && oh < rh) {
+        if (!p->no_upscale) {
+            p->no_upscale = 1;
+            reset_backends(p);
+        }
+        record_blit_fallback(p, cb, src_img, src_lay, rw, rh, dst_img, dst_lay, ow, oh);
+        res->rc = 1;
+        res->backend_tag = backend_display_name(backend);
+        res->reason = "no_upscale_needed";
+        return 1;
+    }
+    // Leaving the no-upscale state: whatever the backends last accumulated predates the
+    // bypass, so it must not be reprojected into the first enlarged frame.
+    if (p->no_upscale) {
+        p->no_upscale = 0;
+        reset_backends(p);
+    }
+
     // Handle live backend switching with clean history reset (no ghost frames on mode change)
     if (p->last_engine >= 0 && p->last_engine != backend) {
         F4_LOGI("Live backend switch: %s -> %s",
                 backend_display_name(p->last_engine), backend_display_name(backend));
-        wl_fsr3_gpu_reset(p->fsr3_gpu);
-        wl_fsr4_builtin_reset(p->builtin);
-        wl_fsr412_lite_reset(p->fsr412_lite);
-        wl_fsr411_full_gpu_reset(p->fsr411_full);
+        reset_backends(p);
     }
     p->last_engine = backend;
 
