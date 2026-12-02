@@ -711,7 +711,7 @@ impl Device {
             in_formats_blob,
             Blob {
                 id: in_formats_blob,
-                data: in_formats_blob_data(primary_formats()),
+                data: in_formats_blob_data(primary_formats(), primary_scanout_modifiers()),
             },
         );
         let cursor_in_formats_blob = stores
@@ -721,7 +721,7 @@ impl Device {
             cursor_in_formats_blob,
             Blob {
                 id: cursor_in_formats_blob,
-                data: in_formats_blob_data(CURSOR_FORMATS),
+                data: in_formats_blob_data(CURSOR_FORMATS, &[DRM_FORMAT_MOD_LINEAR]),
             },
         );
         // The EDID tells gamescope whether this display is HDR10. Built once
@@ -1178,8 +1178,15 @@ impl Device {
             // cap first; answering it the kernel's way keeps explicit sync off
             // without a spurious error.
             DRM_CAP_SYNCOBJ_TIMELINE => 0,
-            // Explicit modifiers accepted (LINEAR only; see IN_FORMATS).
+            // Explicit modifiers accepted (LINEAR, and the presenter's own
+            // compressed layout; see IN_FORMATS and `primary_scanout_modifiers`).
             DRM_CAP_ADDFB2_MODIFIERS => 1,
+            // Not supported, and a kernel reports that as value 0 with success
+            // rather than as an error. gamescope queries this at init and logs
+            // "Immediate flips are not supported by the KMS driver" on any
+            // non-zero return, so answering EINVAL put a line in every session's
+            // log for a capability we simply do not have.
+            DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => 0,
             _ => return DispatchResult::err(errno::EINVAL),
         };
         let mut body = Vec::new();
@@ -1935,9 +1942,10 @@ impl Device {
         }
         // Modifiers are recorded, not gated on: gamescope scans out the client
         // dma-bufs directly, and a compressed (UBWC) slot is one of them. The
-        // primary plane's `IN_FORMATS` blob advertises LINEAR, but a framebuffer
-        // registered with a modifier the plane did not advertise is still a
-        // buffer the presenter can publish — refusing it here is what kept the
+        // primary plane advertises LINEAR and, since `primary_scanout_modifiers`,
+        // the compressed layout too — but a framebuffer registered with any
+        // modifier is still a buffer the presenter can publish, so nothing is
+        // refused for its modifier alone. Refusing here is what once kept the
         // compressed image's real allocation length (4947968) out of the
         // geometry feed, so a later length-only scan-out request for it could
         // not resolve. Accepting it lets the note below register that length.
@@ -2353,29 +2361,60 @@ fn commit_worker_loop(
 
 /// `drm_format_modifier_blob` for a plane's `IN_FORMATS`: every format in
 /// `formats` (for the primary plane the SDR set, or the HDR set when HDR output
-/// is on) scanned out with `DRM_FORMAT_MOD_LINEAR`.
-fn in_formats_blob_data(formats: &[u32]) -> Vec<u8> {
+/// is on) paired with every layout in `modifiers`, each entry claiming the whole
+/// format list.
+fn in_formats_blob_data(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
     const HEADER: u32 = 24; // drm_format_modifier_blob header size
+    const ENTRY: u32 = 24; // drm_format_modifier size
     let count_formats = formats.len() as u32;
+    let count_modifiers = modifiers.len() as u32;
     let formats_offset = HEADER;
     let modifiers_offset = formats_offset + count_formats * 4;
-    let mut data = Vec::with_capacity(modifiers_offset as usize + 24);
+    let mut data =
+        Vec::with_capacity((modifiers_offset + count_modifiers * ENTRY) as usize);
     data.extend_from_slice(&1u32.to_le_bytes()); // version: FORMAT_BLOB_CURRENT
     data.extend_from_slice(&0u32.to_le_bytes()); // flags
     data.extend_from_slice(&count_formats.to_le_bytes());
     data.extend_from_slice(&formats_offset.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes()); // count_modifiers
+    data.extend_from_slice(&count_modifiers.to_le_bytes());
     data.extend_from_slice(&modifiers_offset.to_le_bytes());
     for &f in formats {
         data.extend_from_slice(&f.to_le_bytes());
     }
-    // drm_format_modifier { formats, offset, pad, modifier }
+    // drm_format_modifier { formats, offset, pad, modifier }, one entry per
+    // modifier. Every entry claims the whole format list: the plane accepts each
+    // advertised fourcc in each advertised layout, and a narrower mask would make
+    // a format silently unusable in the modifier it actually arrives in.
     let mask = (1u64 << count_formats) - 1;
-    data.extend_from_slice(&mask.to_le_bytes());
-    data.extend_from_slice(&0u32.to_le_bytes()); // offset
-    data.extend_from_slice(&0u32.to_le_bytes()); // pad
-    data.extend_from_slice(&DRM_FORMAT_MOD_LINEAR.to_le_bytes());
+    for m in modifiers {
+        data.extend_from_slice(&mask.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes()); // offset
+        data.extend_from_slice(&0u32.to_le_bytes()); // pad
+        data.extend_from_slice(&m.to_le_bytes());
+    }
     data
+}
+
+/// The modifiers the primary plane advertises.
+///
+/// `LINEAR` alone is what this used to say, and it was a promise the presenter
+/// did not keep: `ioctl_addfb2` accepts a framebuffer carrying a modifier the
+/// plane did not advertise, and that path exists precisely so gamescope can scan
+/// a compressed client dma-buf out directly. Advertising only `LINEAR` made
+/// libliftoff refuse that same buffer at plane assignment, so the design intent
+/// and the plane's own declaration disagreed and the composite path won.
+///
+/// Read once at init, when the blobs are created. `GNDRM_SCANOUT_LINEAR_ONLY=1`
+/// restores the old single-modifier blob, which is the escape hatch if a
+/// compressed buffer reaches the presenter that it cannot actually publish.
+fn primary_scanout_modifiers() -> &'static [u64] {
+    static LINEAR_ONLY: [u64; 1] = [DRM_FORMAT_MOD_LINEAR];
+    static LINEAR_AND_UBWC: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED];
+    if std::env::var_os("GNDRM_SCANOUT_LINEAR_ONLY").is_some_and(|v| v == "1") {
+        &LINEAR_ONLY
+    } else {
+        &LINEAR_AND_UBWC
+    }
 }
 
 /// Bits-per-pixel for the formats we accept (single-plane only in phase 1).

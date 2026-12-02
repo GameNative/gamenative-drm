@@ -342,6 +342,16 @@ pub const DRM_FORMAT_ABGR2101010: u32 = fourcc(b'A', b'B', b'3', b'0');
 /// `DRM_FORMAT_MOD_LINEAR`.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// `DRM_FORMAT_MOD_QCOM_COMPRESSED` — Qualcomm's UBWC (universal bandwidth
+/// compression) layout, `fourcc_mod_code(QCOM, 1)` with vendor `QCOM` = 0x05.
+///
+/// This is the modifier a Turnip/gralloc allocation reports, so it is the one a
+/// guest swapchain image arrives with. Advertising it on the primary plane is
+/// what lets libliftoff place that image there; without it the plane claims to
+/// accept only linear buffers and every compressed client buffer is refused at
+/// plane assignment, which drops the frame onto the composite path.
+pub const DRM_FORMAT_MOD_QCOM_COMPRESSED: u64 = 0x0500_0000_0000_0001;
+
 // ---------------------------------------------------------------------------
 // ioctl numbers
 // ---------------------------------------------------------------------------

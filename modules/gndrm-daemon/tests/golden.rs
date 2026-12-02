@@ -274,6 +274,9 @@ fn get_cap_table() {
     assert_eq!(cap(DRM_CAP_CURSOR_HEIGHT), (0, Some(64)));
     assert_eq!(cap(DRM_CAP_SYNCOBJ), (0, Some(1)));
     assert_eq!(cap(DRM_CAP_ADDFB2_MODIFIERS), (0, Some(1)));
+    // Unsupported, not unknown: a kernel answers value 0 with success here, and
+    // gamescope logs a hard error on anything else.
+    assert_eq!(cap(DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP), (0, Some(0)));
     assert_eq!(cap(0xDEAD).0, -errno::EINVAL);
 }
 
@@ -840,11 +843,19 @@ fn in_formats_blob_on_both_planes() {
 
 fn in_formats_blobs(layout: ScanoutLayout) {
     let mut d = dev();
-    for (plane, want) in [
-        (PLANE_PRIMARY_ID, primary_formats(layout)),
+    for (plane, want, want_mods) in [
+        (
+            PLANE_PRIMARY_ID,
+            primary_formats(layout),
+            &[
+                DRM_FORMAT_MOD_LINEAR,
+                DRM_FORMAT_MOD_QCOM_COMPRESSED,
+            ][..],
+        ),
         (
             PLANE_CURSOR_ID,
             &[DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888][..],
+            &[DRM_FORMAT_MOD_LINEAR][..],
         ),
     ] {
         let r = call(
@@ -902,20 +913,29 @@ fn in_formats_blobs(layout: ScanoutLayout) {
         let n = want.len();
         assert_eq!(u32at(2) as usize, n, "count_formats");
         assert_eq!(u32at(3), 24, "formats_offset");
-        assert_eq!(u32at(4), 1, "count_modifiers");
+        assert_eq!(
+            u32at(4) as usize,
+            want_mods.len(),
+            "plane {plane}: count_modifiers"
+        );
         assert_eq!(u32at(5) as usize, 24 + 4 * n, "modifiers_offset");
         let fmts: Vec<u32> = (0..n).map(|i| u32at(6 + i)).collect();
         assert_eq!(fmts, want, "plane {plane}: IN_FORMATS formats");
-        // Modifier entry: every format at DRM_FORMAT_MOD_LINEAR (0).
-        let m = 24 + 4 * n;
-        assert_eq!(
-            u64::from_le_bytes(blob[m..m + 8].try_into().unwrap()),
-            (1u64 << n) - 1
-        );
-        assert_eq!(
-            u64::from_le_bytes(blob[m + 16..m + 24].try_into().unwrap()),
-            DRM_FORMAT_MOD_LINEAR
-        );
+        // One drm_format_modifier entry per advertised layout, each claiming
+        // every format in the list.
+        for (i, want_mod) in want_mods.iter().enumerate() {
+            let m = 24 + 4 * n + 24 * i;
+            assert_eq!(
+                u64::from_le_bytes(blob[m..m + 8].try_into().unwrap()),
+                (1u64 << n) - 1,
+                "plane {plane}: modifier {i} format mask"
+            );
+            assert_eq!(
+                u64::from_le_bytes(blob[m + 16..m + 24].try_into().unwrap()),
+                *want_mod,
+                "plane {plane}: modifier {i}"
+            );
+        }
     }
 }
 

@@ -123,6 +123,10 @@ pub const DRM_CAP_SYNCOBJ: u64 = 0x13;
 /// answers it with 0 (unsupported) rather than an error, so the daemon does
 /// too; erroring here is not what a real device does.
 pub const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+/// `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` — gamescope's DRM backend reads it once at
+/// init to decide whether it may use `DRM_MODE_PAGE_FLIP_ASYNC`. Unsupported
+/// answers 0 with success; only an unknown capability is an error.
+pub const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15;
 
 /// `DRM_CAP_PRIME` value bits (import and export both supported).
 pub const DRM_PRIME_CAP_IMPORT: u64 = 0x1;
