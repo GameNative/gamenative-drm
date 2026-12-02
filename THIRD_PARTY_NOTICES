@@ -27,6 +27,36 @@ are distributed.
 License text: `lsfg/thirdparty/dxbc/LICENSE.md`. Also recorded in GameNative's
 `THIRD_PARTY_NOTICES`.
 
+## FSR 4 upscaler layer (`neuralscale/`)
+
+Adopted from **Winlator-NeuralScale** (`michaelisomer-cyber/Winlator-NeuralScale`,
+commit `a0ab6b0f`), whose upscaler layer and Windows bridges are
+**GPL-3.0-or-later** — the same license as this library. Adopted with the
+author's permission, given publicly in the project's announcement thread, on the
+condition that credit is given; the credit is here and in GameNative's
+`THIRD_PARTY_NOTICES`.
+
+None of the assets the layer reads at runtime are distributed **by this
+repository**; they are staged into `GN_FSR4_DIR` before a session, from two
+different places. The AMD side — the SPIR-V compute passes and the INT8 weight
+packs — is bundled by GameNative, the application this library is packaged into
+(`app/src/main/assets/neuralscale/`), so a session works without a manual copy.
+The Qualcomm side — the QNN userspace (`libQnnHtp.so`, `libQnnSystem.so`, the
+arch stubs and `.cat` signatures), the Hexagon HTP skels and the per-arch NPU
+graphs — is proprietary and remains the user's own copy. Without it the NPU
+backends are unavailable and the session runs the GPU class.
+
+`libVkLayer_gamescope_npu.so` is a separate artifact from
+`libadrenotools_gamescope.so` and is licensed GPL-3.0-or-later.
+
+The Windows bridge DLLs the application ships are built from sources vendored in
+`neuralscale/win/` (`wl_ffx_bridge.c`, `wl_fsr23_bridge.c`, `wl_ngx_bridge.c`,
+`wl_nvapi_shim.c`, `wl_xess_bridge.c`, their headers, the `.def` files and
+`build_win_dlls.ps1`), which is the corresponding source GPL-3 requires to travel
+with those binaries.
+
+GameNative's `THIRD_PARTY_NOTICES` records the same split.
+
 ---
 
 The `LICENSE` in this repository covers its own code — the daemon, the DRM UAPI

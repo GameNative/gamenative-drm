@@ -192,7 +192,7 @@ static mut DRIVER: DriverState = DriverState {
 };
 static INIT: Once = Once::new();
 
-fn is_gamescope_process() -> bool {
+pub(crate) fn is_gamescope_process() -> bool {
     let comm = std::fs::read_to_string("/proc/self/comm").unwrap_or_default();
     comm.contains("gamescope")
 }

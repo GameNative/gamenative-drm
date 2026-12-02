@@ -59,6 +59,11 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-args=-Wl,-z,max-pag
 cargo build $PROFILE --target aarch64-linux-android \
     -p gndrm-android -p adrenotools_gamescope -p gn-utils
 
+# The upscaler layer is C, not Rust, so it is a sibling of the cargo artifacts
+# rather than one of them; it lands in the same release directory so the payload
+# picks all three up from one place.
+bash "$ROOT/tools/build-neuralscale.sh"
+
 # Export drift guard: the dynamic export set of each shipped library must match
 # its allowlist (tools/exports/*.map), so a dropped JNI/ICD symbol or a newly
 # leaked internal one fails the build instead of the device.
@@ -88,6 +93,12 @@ bash "$ROOT/tools/check-elf-deps.sh" "$REL/gn-wsi-test" \
     "${BIONIC[@]}" "$DEPS/lib/libwayland-client.so" "$DEPS/lib/libvulkan.so"
 bash "$ROOT/tools/check-elf-deps.sh" "$REL/icd_probe" "${BIONIC[@]}"
 
+# The upscaler layer imports bionic only: libandroid (AHardwareBuffer for the NPU
+# handoff), liblog, libm and the libc/libdl pair. Same audit as the rest, so an
+# extern with no home fails here rather than as a dlopen failure inside the guest.
+bash "$ROOT/tools/check-elf-deps.sh" "$REL/libVkLayer_gamescope_npu.so" \
+    "${BIONIC[@]}" "$SYSROOT/liblog.so" "$SYSROOT/libandroid.so" "$SYSROOT/libm.so"
+
 # X11 window-tree probe (guest evidence client, ships in the gamescope payload
 # as bin/gn-xtree-probe). Same build/audit style as the other guest clients;
 # its own script keeps the NDK/clang wiring and the ELF dep audit.
@@ -103,6 +114,7 @@ bash "$ROOT/tools/build-scaling-mode.sh"
 file "$SO"
 echo "built:  $SO (NDK ${NDK##*/}, API 28)"
 echo "built:  $REL/libadrenotools_gamescope.so"
+echo "built:  $REL/libVkLayer_gamescope_npu.so"
 echo "built:  $REL/gn-dmabuf-test"
 echo "built:  $REL/gn-wsi-test"
 echo "built:  $REL/gn-xtree-probe"

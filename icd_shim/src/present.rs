@@ -99,10 +99,13 @@ static ANS_DISCARD: AtomicUsize = AtomicUsize::new(0);
 static ANS_UNARMED: AtomicUsize = AtomicUsize::new(0);
 static ANS_TIMEOUT: AtomicUsize = AtomicUsize::new(0);
 static NO_COMMIT: AtomicUsize = AtomicUsize::new(0);
+/// Waits answered because their frame was armed and never committed — the state
+/// no other answer can reach, and the one that used to park a per-frame waiter.
+static ANS_UNCOMMITTED: AtomicUsize = AtomicUsize::new(0);
 
 /// `(waits, at queue, at commit, feedback, daemon latch, grace, release,
-/// discarded, unarmed, timeout, no commit registered)`.
-pub(crate) fn wait_census() -> [usize; 11] {
+/// discarded, unarmed, timeout, no commit registered, uncommitted)`.
+pub(crate) fn wait_census() -> [usize; 12] {
     [
         WAIT_N.load(Ordering::Relaxed),
         ANS_QUEUE.load(Ordering::Relaxed),
@@ -115,6 +118,7 @@ pub(crate) fn wait_census() -> [usize; 11] {
         ANS_UNARMED.load(Ordering::Relaxed),
         ANS_TIMEOUT.load(Ordering::Relaxed),
         NO_COMMIT.load(Ordering::Relaxed),
+        ANS_UNCOMMITTED.load(Ordering::Relaxed),
     ]
 }
 
@@ -393,10 +397,31 @@ pub(crate) fn forget_swapchain(sc: usize) {
     }
 }
 
+/// Which grace answered a wait: the frame's own commit, or — for a frame that
+/// was armed and never committed — the wait that found no commit at all.
+#[derive(Clone, Copy)]
+enum GraceAnswer {
+    Latched,
+    Uncommitted,
+}
+
+impl GraceAnswer {
+    /// The name `note_outcome` logs it under.
+    fn name(self) -> &'static str {
+        match self {
+            GraceAnswer::Latched => "latched",
+            GraceAnswer::Uncommitted => "uncommitted",
+        }
+    }
+}
+
 /// `vkWaitForPresentKHR`: block until `id` has been presented, or `timeout_ns`
 /// elapses (`u64::MAX` waits forever). An id that was never armed cannot arrive
 /// and would hang the caller, so it is answered as presented — the guest cannot
-/// wait on a frame it never submitted.
+/// wait on a frame it never submitted. An id that was armed and never commits is
+/// answered the same way after one grace measured from the wait itself: it has
+/// no commit time for the grace to bound, and answering it with `VK_TIMEOUT`
+/// would park the guest one second per frame for the rest of the session.
 pub(crate) fn wait(id: u64, sc: usize, timeout_ns: u64) -> bool {
     // An infinite wait is the guest's default (`UINT64_MAX`), but the answer
     // comes from the daemon: a daemon too old to know the mark would never send
@@ -411,6 +436,16 @@ pub(crate) fn wait(id: u64, sc: usize, timeout_ns: u64) -> bool {
     };
     let deadline = Some(std::time::Instant::now() + Duration::from_nanos(bound));
     let t0 = std::time::Instant::now();
+    // A frame that is armed and never commits has no commit time for the grace
+    // to bound, so the loop would run out `deadline` and answer `VK_TIMEOUT` —
+    // once a second, for the rest of the session, with the guest parked behind
+    // every one. A guest that waits per frame (vkd3d's frame-latency worker under
+    // DX12) reads a timeout as "not presented" and waits again, so a present that
+    // never commits stops the session drawing rather than drawing late. The grace
+    // is anchored on the wait instead: a present that does commit reaches
+    // `committed` within microseconds of the wait starting, so this moves nothing
+    // for a healthy frame and bounds the broken one.
+    let uncommitted_by = t0.checked_add(Duration::from_nanos(commit_grace_ns()));
     WAIT_N.fetch_add(1, Ordering::Relaxed);
     // Counted once per wait, and only once a wait has to block: a wait answered
     // from `done` on the first pass never needed a commit time.
@@ -453,24 +488,34 @@ pub(crate) fn wait(id: u64, sc: usize, timeout_ns: u64) -> bool {
             counted_no_commit = true;
             NO_COMMIT.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(latch_ns) = latch_by {
-            let now_ns = crate::proxy::monotonic_ns();
-            if now_ns >= latch_ns {
-                drop(w);
-                FALLBACK_N.fetch_add(1, Ordering::Relaxed);
-                ANS_GRACE.fetch_add(1, Ordering::Relaxed);
-                record_for(id, sc, latch_ns);
-                let mut w2 = WAITS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(i) = w2
-                    .done
-                    .iter()
-                    .position(|&(done, s, _)| (done, s) == (id, sc))
-                {
-                    w2.done.remove(i);
-                }
-                note_outcome(id, "latched", t0);
-                return true;
+        // The grace answers the frame: two periods after its commit, or, for a
+        // frame that never committed, two periods after the wait that is asking.
+        let now_ns = crate::proxy::monotonic_ns();
+        let grace_answer = match latch_by {
+            Some(latch_ns) if now_ns >= latch_ns => Some(GraceAnswer::Latched),
+            None if uncommitted_by.is_some_and(|by| std::time::Instant::now() >= by) => {
+                Some(GraceAnswer::Uncommitted)
             }
+            _ => None,
+        };
+        if let Some(answer) = grace_answer {
+            drop(w);
+            FALLBACK_N.fetch_add(1, Ordering::Relaxed);
+            match answer {
+                GraceAnswer::Latched => ANS_GRACE.fetch_add(1, Ordering::Relaxed),
+                GraceAnswer::Uncommitted => ANS_UNCOMMITTED.fetch_add(1, Ordering::Relaxed),
+            };
+            record_for(id, sc, now_ns);
+            let mut w2 = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = w2
+                .done
+                .iter()
+                .position(|&(done, s, _)| (done, s) == (id, sc))
+            {
+                w2.done.remove(i);
+            }
+            note_outcome(id, answer.name(), t0);
+            return true;
         }
         w = match deadline {
             Some(d) => {
@@ -484,6 +529,13 @@ pub(crate) fn wait(id: u64, sc: usize, timeout_ns: u64) -> bool {
                 if let Some(latch_ns) = latch_by {
                     let left = latch_ns.saturating_sub(crate::proxy::monotonic_ns());
                     slice = slice.min(Duration::from_nanos(left.max(1)));
+                } else if let Some(by) = uncommitted_by {
+                    // Nothing will notify a frame that never commits: wake for
+                    // its bound instead of sleeping out the whole deadline.
+                    slice = slice.min(
+                        by.saturating_duration_since(std::time::Instant::now())
+                            .max(Duration::from_nanos(1)),
+                    );
                 }
                 WAIT_CV
                     .wait_timeout(w, slice)
@@ -493,6 +545,19 @@ pub(crate) fn wait(id: u64, sc: usize, timeout_ns: u64) -> bool {
             None => WAIT_CV.wait(w).unwrap_or_else(|e| e.into_inner()),
         };
     }
+}
+
+/// Whether `id` on `sc` is armed and whether a commit has been registered for
+/// it. The two facts that decide which answer a wait can still receive, for the
+/// stall trace: an id that is neither is answered at once, one with a commit is
+/// bounded by its grace, and one that is armed with no commit is the state a
+/// guest can be parked in.
+pub(crate) fn wait_state(id: u64, sc: usize) -> (bool, bool) {
+    let w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    (
+        w.armed.iter().any(|&(armed, owner)| armed == id && owner == sc),
+        w.committed.iter().any(|&(c, s, _)| c == id && s == sc),
+    )
 }
 
 /// `VkPresentInfoKHR`'s chain walk: the present id for swapchain `index`, or 0
@@ -651,6 +716,26 @@ mod tests {
         assert!(wait(102, 5, 0));
         record(101, 0);
         assert!(wait(101, 5, 0));
+    }
+
+    #[test]
+    fn a_frame_armed_and_never_committed_is_answered_instead_of_timing_out() {
+        arm(301, 11);
+        // The guest's own default wait is `UINT64_MAX`. A frame that is armed and
+        // never commits has no commit time for the grace to bound, so before the
+        // grace was anchored on the wait itself this ran out the one-second
+        // fallback and answered `VK_TIMEOUT`, once per frame, forever: vkd3d's
+        // frame-latency worker reads that as "not presented" and waits again, so a
+        // present that never commits stops the session drawing.
+        let t0 = std::time::Instant::now();
+        assert!(wait(301, 11, u64::MAX));
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        // A timeout the guest asked for still expires: the grace bounds an
+        // infinite wait, it does not overrule a finite one.
+        arm(302, 11);
+        assert!(!wait(302, 11, 0));
+        record(302, 0);
+        assert!(wait(302, 11, 0));
     }
 
     #[test]

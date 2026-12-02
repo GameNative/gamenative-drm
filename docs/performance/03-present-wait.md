@@ -107,10 +107,18 @@ unconsumed answers (`present.rs:339`–`:353`).
 There is none in the Vulkan sense. The waitable object is a process-global mutex+condvar
 pair, `static WAITS: Mutex<Waits>` (`present.rs:72`) and `static WAIT_CV: Condvar`
 (`present.rs:181`); every answer calls `WAIT_CV.notify_all()` (`present.rs:178`, `:291`).
-`wait()` (`present.rs:359`–`:443`) is a loop under that mutex with three exits: a `done`
+`wait()` (`present.rs:359`–`:443`) is a loop under that mutex with four exits: a `done`
 entry for `(id, sc)` (`:375`–`:383`), "not armed" ⇒ success (`:384`–`:391`, i.e. an id
-the shim never saw presented), or the grace deadline reached (`:405`–`:422`). Its
-`timeout == 0` case returns `VK_TIMEOUT` on the first pass (`:423`–`:429`), so a polling
+the shim never saw presented), the grace deadline reached (`:405`–`:422`), or — for a
+frame that is armed and never commits — a grace anchored on the wait itself
+(`uncommitted_by`, i.e. `t0 + commit_grace_ns()`), which also answers success. That last
+exit exists because the other three all require a commit: without it a frame whose
+present never reaches the shim runs out `MAX_WAIT_NS` and answers `VK_TIMEOUT`, which a
+per-frame waiter (vkd3d's frame-latency worker under `VK_KHR_present_wait`) reads as "not
+presented" and waits on again — a session that stops drawing rather than one that draws
+late. A present that does commit registers within microseconds of the wait starting, so
+the exit moves nothing for a healthy frame. Its `timeout == 0` case returns `VK_TIMEOUT`
+on the first pass (`:423`–`:429`), so a polling
 caller does not sleep — it *spins in the guest*, which is the one shape of "busy polling"
 this design does exist for, and it is a caller property, not a shim property.
 

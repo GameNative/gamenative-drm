@@ -438,6 +438,256 @@ fn wsi_hb() {
         HB_PRESENT.load(Ordering::Relaxed),);
 }
 const RATE_EVERY: Duration = Duration::from_secs(1);
+
+/// The shim's own clock for the stall watchdog: the last entry point the guest
+/// called into this process, and how long a swapchain has existed.
+///
+/// A guest that stops drawing calls nothing, so a heartbeat that rides the
+/// present path cannot report it — it dies exactly when presents stop. This one
+/// runs on its own thread and reads counters the entry points bump, so a session
+/// that presents once and then parks is legible from a log instead of having to
+/// be reconstructed from a census that only prints at exit.
+static WSI_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static WSI_LAST_CALL: Mutex<(&'static str, u32)> = Mutex::new(("", 0));
+static WSI_WATCH: std::sync::Once = std::sync::Once::new();
+
+/// One entry point, one line when a swapchain has gone quiet for this long.
+const WSI_IDLE_MS: u64 = 2000;
+
+/// A commit with no `wl_buffer.release` back after this is a compositor that is
+/// not releasing, not a frame still in flight. One second is far longer than any
+/// healthy pipeline depth — three slots at 3 fps still cycle inside it — so this
+/// cannot fire on a session that is merely slow.
+const REL_LINE_MS: u64 = 1000;
+
+/// This thread's kernel tid, resolved once per thread.
+///
+/// `gettid(2)` is a syscall, and `wsi_touch` runs on entry points that a guest may
+/// poll in a tight loop, so it is not a call to make per invocation.
+fn wsi_tid() -> u32 {
+    std::thread_local!(static TID: u32 = unsafe { libc::gettid() as u32 });
+    TID.with(|t| *t)
+}
+
+/// Record that the guest called into the shim. Cheap: one store and a lock whose
+/// contents never grow, so an entry point can afford it per call.
+fn wsi_touch(call: &'static str) {
+    WSI_LAST_MS.store(monotonic_ms(), Ordering::Relaxed);
+    if let Ok(mut g) = WSI_LAST_CALL.lock() {
+        *g = (call, wsi_tid());
+    }
+}
+
+/// The blocking entry point the guest is inside at this instant: the call, the
+/// object it is waiting on, and when it entered.
+///
+/// `wsi_touch` answers "which call did the guest last make"; this answers "which
+/// call is it *still* in". They are different questions, and a deadlock is only
+/// the second one: a `vkWaitForFences` that returns in microseconds and one that
+/// never returns both leave `last=waitfences` behind, so without this the two are
+/// indistinguishable from the watchdog's line.
+static WSI_BLOCKED: Mutex<Option<(&'static str, u64, u64)>> = Mutex::new(None);
+
+/// Marks the guest as inside a blocking call, and clears the mark on every way
+/// out — including an early return — so it can never describe a call that ended.
+struct BlockGuard;
+
+fn block_enter(call: &'static str, handle: u64) -> BlockGuard {
+    if let Ok(mut g) = WSI_BLOCKED.lock() {
+        *g = Some((call, handle, monotonic_ms()));
+    }
+    BlockGuard
+}
+
+impl Drop for BlockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = WSI_BLOCKED.lock() {
+            *g = None;
+        }
+    }
+}
+
+/// A `vkWaitForFences` (or a device/queue idle wait) that outlives this is no
+/// longer pacing a frame: at any cap the shim accepts, a healthy wait is one
+/// refresh period, and the slowest a session can run and still be a session is
+/// a few hundred milliseconds. A longer one is named with its handle and its
+/// timeout, because which fence is being waited on is the whole diagnosis.
+const BLOCK_LINE_MS: u128 = 500;
+
+/// One line per blocking wait that outlives [`BLOCK_LINE_MS`].
+fn block_line(call: &'static str, handle: u64, timeout: u64, waited: Duration, res: VkResult) {
+    static SAID: AtomicUsize = AtomicUsize::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed);
+    if n >= 8 && !n.is_multiple_of(120) {
+        return;
+    }
+    crate::logf!(
+        "blocked: {call} handle={handle:#x} timeout={timeout} took={}ms res={res} (n={n})",
+        waited.as_millis()
+    );
+}
+
+/// The age of the newest `wl_buffer.release`, which is what separates a
+/// compositor that has stopped from one that is simply a few frames ahead.
+/// `0` until the first release.
+static REL_LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// When the first frame was committed, mono ms; `0` before then. The fallback
+/// anchor: a compositor that never releases at all must still report an age, and
+/// that is the only instant there is to measure from.
+static FIRST_COMMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Called where a frame is committed to the compositor: only the first commit
+/// matters, as the anchor for a compositor that never releases.
+///
+/// Nothing else is needed here. A pipeline that always has frames in flight keeps
+/// `commits` ahead of `releases` by its own depth, so "how long has the outstanding
+/// set been non-empty" never resets and grows without bound on a healthy session:
+/// measured on Stellar Blade under gamescope, `present=725 rel=722` with releases
+/// tracking presents read as 30 s "old".
+fn note_commit_outstanding() {
+    let _ = FIRST_COMMIT_MS.compare_exchange(
+        0,
+        monotonic_ms(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+}
+
+/// Called where the compositor releases a buffer.
+fn note_release_cleared() {
+    REL_LAST_MS.store(monotonic_ms(), Ordering::Relaxed);
+}
+
+/// Commits the compositor has not released a buffer for, and how long since it
+/// released anything, or `None` when it is keeping up.
+///
+/// A compositor that has never released a buffer is the case this exists for, so
+/// the anchor falls back to the first commit rather than reporting nothing.
+fn release_behind() -> Option<(usize, u64)> {
+    let committed = N_COMMIT_OK.load(Ordering::Relaxed);
+    let released = REL_ALL_N.load(Ordering::Relaxed);
+    let outstanding = committed.saturating_sub(released);
+    if outstanding == 0 {
+        return None;
+    }
+    let last = REL_LAST_MS.load(Ordering::Relaxed);
+    let anchor = if last != 0 {
+        last
+    } else {
+        FIRST_COMMIT_MS.load(Ordering::Relaxed)
+    };
+    if anchor == 0 {
+        return None;
+    }
+    Some((outstanding, monotonic_ms().saturating_sub(anchor)))
+}
+
+/// Start the stall watchdog, once per process, when the first swapchain exists.
+fn wsi_watch_start() {
+    // The compositor drives its own output and has no guest to wait on, so the
+    // watchdog is a guest-side instrument only.
+    if crate::is_gamescope_process() {
+        return;
+    }
+    WSI_WATCH.call_once(|| {
+        std::thread::Builder::new()
+            .name("gn-wsi-watch".into())
+            .spawn(|| {
+                wsi_touch("swapchain");
+                let mut reported_quiet = 0u64;
+                let mut reported_release = 0u64;
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    // Releases are checked on every tick, not only when the guest
+                    // is quiet: a compositor that stops releasing does not stop the
+                    // guest at once — it can present into spare slots for a while
+                    // before its ring starves — and that window is the only one
+                    // where "committed, never released" is still the whole answer.
+                    if let Some((outstanding, ms)) = release_behind() {
+                        if ms >= REL_LINE_MS {
+                            let bucket = ms / 1000;
+                            if bucket != reported_release {
+                                reported_release = bucket;
+                                if bucket <= 2 || bucket.is_multiple_of(30) {
+                                    crate::logi!(
+                                        "release stall: {outstanding} commit(s) await wl_buffer.release, none for {ms}ms present={} rel={} allocated={}",
+                                        HB_PRESENT.load(Ordering::Relaxed),
+                                        REL_ALL_N.load(Ordering::Relaxed),
+                                        HB_IMAGES.load(Ordering::Relaxed),
+                                    );
+                                }
+                            }
+                        } else {
+                            reported_release = 0;
+                        }
+                    } else {
+                        reported_release = 0;
+                    }
+                    let last = WSI_LAST_MS.load(Ordering::Relaxed);
+                    if last == 0 {
+                        continue;
+                    }
+                    let idle = monotonic_ms().saturating_sub(last);
+                    if idle < WSI_IDLE_MS {
+                        reported_quiet = 0;
+                        continue;
+                    }
+                    // A loading screen is quiet too, so repeat on a widening
+                    // schedule: every second at first (a real stall names itself
+                    // immediately), then once every 30 s for as long as it lasts.
+                    let bucket = idle / 1000;
+                    if bucket == reported_quiet || (bucket > 3 && !bucket.is_multiple_of(30)) {
+                        continue;
+                    }
+                    reported_quiet = bucket;
+                    let (call, tid) = WSI_LAST_CALL
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(("", 0));
+                    // Which call the guest is *still* in, when it is in one: the
+                    // difference between a fence wait that is pacing a frame and
+                    // one that has deadlocked the session.
+                    let blocked = WSI_BLOCKED.lock().ok().and_then(|g| *g);
+                    let blocked_note = match blocked {
+                        Some((b, handle, at)) => format!(
+                            " in={b} handle={handle:#x} for={}ms",
+                            monotonic_ms().saturating_sub(at)
+                        ),
+                        None => String::new(),
+                    };
+                    let behind_note = match release_behind() {
+                        Some((n, ms)) => format!(" unreleased={n} oldest={ms}ms"),
+                        None => String::new(),
+                    };
+                    crate::logi!(
+                        "wsi stall: no guest call for {idle}ms last={call} tid={tid}{blocked_note}{behind_note} acq={} present={} submit={} wait={} images={}",
+                        HB_ACQ.load(Ordering::Relaxed),
+                        HB_PRESENT.load(Ordering::Relaxed),
+                        WSI_SUBMITS.load(Ordering::Relaxed),
+                        WSI_WAITS.load(Ordering::Relaxed),
+                        HB_IMAGES.load(Ordering::Relaxed),
+                    );
+                    // The last entry points, once, and only for a stall long
+                    // enough not to be a loading screen: a ring taken 2 s in
+                    // would be from before the interesting part.
+                    if idle >= 10_000 {
+                        ring_dump("no guest WSI call");
+                    }
+                }
+            })
+            .ok();
+    });
+}
+
+/// Submits and present waits since the process started, for the stall line.
+static WSI_SUBMITS: AtomicUsize = AtomicUsize::new(0);
+static WSI_WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Milliseconds since this process started, the watchdog's clock.
+fn monotonic_ms() -> u64 {
+    let epoch = *PROC_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
 const IDLE_EVERY: Duration = Duration::from_secs(2);
 
 fn rate_ok(slot: &'static Mutex<Option<Instant>>, every: Duration) -> bool {
@@ -2500,6 +2750,9 @@ unsafe fn commit_real(sc: *mut GnSwapchain, idx: i32, fence_ms: u128) {
         let commit_ms = t1.elapsed().as_millis();
         let n = LOG_COMMIT.fetch_add(1, Ordering::Relaxed);
         let done = N_COMMIT_OK.fetch_add(1, Ordering::Relaxed);
+        // Anchors the release watch for a compositor that never releases; only the
+        // first commit counts (see `note_commit_outstanding`).
+        note_commit_outstanding();
         if n < LOG_FIRST_N || n.is_multiple_of(120) || fence_ms >= 100 {
             crate::logf!("proxy commit: sc={sc:?} idx={idx} {}x{} flush_rc={flush_rc} dpy_err={} fence={fence_ms}ms commit={commit_ms}ms #{} {}",
                 (*sc).extent.width,
@@ -2664,6 +2917,9 @@ unsafe extern "C" fn gn_vkCreateSwapchainKHR(
             ci.minImageCount,
             ci.presentMode);
     }
+    // The guest now has a swapchain, so from here a silence means it stopped
+    // drawing rather than that it never started.
+    wsi_watch_start();
     let mut sc = Box::new(GnSwapchain {
         surf,
         dev: gd,
@@ -3324,6 +3580,7 @@ unsafe fn gn_acquire_common(
 ) -> VkResult {
     let gd = (*sc).dev;
     let acq_t0 = Instant::now();
+    wsi_touch("acquire");
     N_ACQ.fetch_add(1, Ordering::Relaxed);
     let _ = SHIM_T0_NS.compare_exchange(
         0,
@@ -3892,6 +4149,7 @@ unsafe extern "C" fn gn_vkReleaseSwapchainImagesKHR(
 }
 
 unsafe extern "C" fn gn_vkQueuePresentKHR(queue: VkQueue, pi: *const VkPresentInfoKHR) -> VkResult {
+    wsi_touch("present");
     // The present's own duration, the analogue of `acqus`: the acquire is
     // microseconds, so where a frame actually goes is this.
     if !crate::vkshim_enabled() {
@@ -4139,6 +4397,8 @@ unsafe extern "C" fn gn_vkQueueSubmit(
             0,
         ],
     );
+    wsi_touch("submit");
+    WSI_SUBMITS.fetch_add(1, Ordering::Relaxed);
     unsafe { submit_impl(queue, count, submits, fence) }
 }
 
@@ -4214,6 +4474,23 @@ unsafe extern "C" fn gn_vkWaitForPresentKHR(
     if sc.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    wsi_touch("wait");
+    WSI_WAITS.fetch_add(1, Ordering::Relaxed);
+    // A wait on a frame that was armed and never committed is the state that used
+    // to answer `VK_TIMEOUT` once a second for the rest of the session. `present`
+    // now answers it after one grace, and this line says it happened: the guest
+    // submitted a present id and no present carrying it ever reached the shim.
+    let (armed, has_commit) = crate::present::wait_state(present_id, sc as usize);
+    if armed && !has_commit {
+        static SAID: AtomicUsize = AtomicUsize::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed);
+        if n < 4 || n.is_multiple_of(600) {
+            crate::logf!(
+                "present wait on an uncommitted frame: sc={} id={present_id} timeout={timeout} (n={n})",
+                sc as usize
+            );
+        }
+    }
     if crate::present::wait(present_id, sc as usize, timeout) {
         VK_SUCCESS
     } else {
@@ -4233,6 +4510,30 @@ unsafe extern "C" fn gn_vkWaitSemaphores(
     let Some(f) = (unsafe { (*gd).f.wait_semaphores }) else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
+    // The last blocking entry point without a mark. vkd3d-proton waits here on its
+    // present timeline with `UINT64_MAX`, so a value the shim never signals parks the
+    // guest forever — and if the thread that is parked holds a critical section, the
+    // section is never released and every other thread wedges on it. That is what a
+    // Wine `RtlpWaitForCriticalSection` timeout two minutes into a session looks like
+    // from the outside, and until this call carries a mark the watchdog cannot tell it
+    // apart from a guest asleep in its own code.
+    let handle = if !wi.is_null() {
+        let info = unsafe { &*wi };
+        if info.semaphoreCount > 0 && !info.pSemaphores.is_null() {
+            unsafe { *info.pSemaphores }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    // A zero timeout polls and returns at once; it is neither activity nor a park.
+    if timeout == 0 {
+        return unsafe { f((*gd).real, wi, 0) };
+    }
+    wsi_touch("waitsemaphores");
+    let _b = block_enter("waitsemaphores", handle);
+    let t_enter = Instant::now();
     if rate_ok(&RATE_WAIT, RATE_EVERY) {
         let info = unsafe { &*wi };
         let n = info.semaphoreCount as usize;
@@ -4256,8 +4557,109 @@ unsafe extern "C" fn gn_vkWaitSemaphores(
     let t0 = Instant::now();
     let res = unsafe { f((*gd).real, wi, timeout) };
     let ms = t0.elapsed().as_millis();
+    if ms >= BLOCK_LINE_MS {
+        block_line("vkWaitSemaphores", handle, timeout, t_enter.elapsed(), res);
+    }
     if ms >= 1000 {
         crate::logf!("proxy wait done: res={res} after={ms}ms");
+    }
+    res
+}
+
+/// `vkWaitForFences`. The guest's fences are the driver's own — the shim never
+/// intercepts `vkCreateFence`, so a fence handle that reaches here is the real
+/// one — but the device and queue handles are the shim's wrappers, and the driver
+/// must be given the real device. That swap is what `serve_unlisted` does for
+/// every device-level name through a thunk; a handler installed here replaces the
+/// thunk, so it has to do the swap itself. Passing the wrapper through faulted
+/// the driver at a struct offset inside the wrapper, which is a crash in the
+/// client's process and looks like the client's fault.
+unsafe extern "C" fn gn_vkWaitForFences(
+    device: VkDevice,
+    count: u32,
+    fences: *const VkFence,
+    wait_all: VkBool32,
+    timeout: u64,
+) -> VkResult {
+    let gd = unsafe { find_device(device) };
+    if gd.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let Some(f) = (unsafe { (*gd).f.wait_fences }) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let real = unsafe { (*gd).real };
+    // A zero timeout polls: it returns at once whether or not the fence
+    // signalled, so it is neither activity that should keep the stall watchdog
+    // quiet nor a call the guest can be parked in. Treating it as either would
+    // let a guest spinning on a poll look like a live session.
+    if timeout == 0 {
+        return unsafe { f(real, count, fences, wait_all, 0) };
+    }
+    wsi_touch("waitfences");
+    let handle = if count > 0 && !fences.is_null() {
+        unsafe { *fences }
+    } else {
+        0
+    };
+    let _b = block_enter("waitfences", handle);
+    let t0 = Instant::now();
+    let res = unsafe { f(real, count, fences, wait_all, timeout) };
+    let waited = t0.elapsed();
+    if waited.as_millis() >= BLOCK_LINE_MS {
+        block_line("vkWaitForFences", handle, timeout, waited, res);
+    }
+    res
+}
+
+/// `vkDeviceWaitIdle`, wrapped for the same reason as `vkWaitForFences`: it is a
+/// call the guest can park in, and a park there looks exactly like a stalled
+/// frame from outside. The device is the shim's wrapper; the driver gets the real
+/// one.
+unsafe extern "C" fn gn_vkDeviceWaitIdle(device: VkDevice) -> VkResult {
+    let gd = unsafe { find_device(device) };
+    if gd.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let Some(f) = (unsafe { (*gd).f.wait_idle }) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    wsi_touch("deviceidle");
+    let _b = block_enter("deviceidle", device as u64);
+    let real = unsafe { (*gd).real };
+    let t0 = Instant::now();
+    let res = unsafe { f(real) };
+    let waited = t0.elapsed();
+    if waited.as_millis() >= BLOCK_LINE_MS {
+        block_line("vkDeviceWaitIdle", device as u64, u64::MAX, waited, res);
+    }
+    res
+}
+
+/// `vkQueueWaitIdle`, the third call a guest can park in. A guest waiting on the
+/// queue after a present never returns if the frame it is waiting for was never
+/// completed, so the handle named here is the queue whose work is stuck. The queue
+/// is the shim's wrapper; the driver gets the real one.
+unsafe extern "C" fn gn_vkQueueWaitIdle(queue: VkQueue) -> VkResult {
+    let gq = unsafe { find_queue(queue) };
+    if gq.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let gd = unsafe { (*gq).gd };
+    if gd.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let Some(f) = (unsafe { (*gd).f.queue_wait_idle }) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    wsi_touch("queueidle");
+    let _b = block_enter("queueidle", queue as u64);
+    let real = unsafe { (*gq).real };
+    let t0 = Instant::now();
+    let res = unsafe { f(real) };
+    let waited = t0.elapsed();
+    if waited.as_millis() >= BLOCK_LINE_MS {
+        block_line("vkQueueWaitIdle", queue as u64, u64::MAX, waited, res);
     }
     res
 }
@@ -5965,6 +6367,18 @@ static SHIM_HANDLERS: &[(&CStr, HandlerScope, PFN_vkVoidFunction)] = &[
             gn_vkWaitForPresentKHR
                 as unsafe extern "C" fn(VkDevice, VkSwapchainKHR, u64, u64) -> VkResult,
         )
+    }),
+    (c"vkWaitForFences", HandlerScope::Always, unsafe {
+        std::mem::transmute(
+            gn_vkWaitForFences
+                as unsafe extern "C" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> VkResult,
+        )
+    }),
+    (c"vkDeviceWaitIdle", HandlerScope::Always, unsafe {
+        std::mem::transmute(gn_vkDeviceWaitIdle as unsafe extern "C" fn(VkDevice) -> VkResult)
+    }),
+    (c"vkQueueWaitIdle", HandlerScope::Always, unsafe {
+        std::mem::transmute(gn_vkQueueWaitIdle as unsafe extern "C" fn(VkQueue) -> VkResult)
     }),
     (c"vkReleaseSwapchainImagesKHR", HandlerScope::Always, unsafe {
         std::mem::transmute(
@@ -8586,6 +9000,9 @@ extern "C" fn on_buffer_release(data: *mut c_void, _buf: *mut wl_proxy) {
         };
         drop(_g);
         REL_ALL_N.fetch_add(1, Ordering::Relaxed);
+        // Once the compositor has released as many buffers as there were commits
+        // nothing is outstanding, and the next commit starts the clock afresh.
+        note_release_cleared();
         if wait_id != 0 {
             crate::present::complete_on_release(wait_id, sc as usize, monotonic_ns());
         }
@@ -10940,7 +11357,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
     };
     // Since the last line, so each line reads one window's cadence.
     let gaps = COMMIT_GAPS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
-    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} commits={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{}]",
+    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} commits={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
         mode_name(line.declared),
         line.source,
         if route { "gamescope" } else { "x11" },
@@ -10999,7 +11416,8 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         wait_census[7],
         wait_census[8],
         wait_census[9],
-        wait_census[10],);
+        wait_census[10],
+        wait_census[11],);
 }
 
 /// The wire value for `gamescope_swapchain.set_present_mode` that declares

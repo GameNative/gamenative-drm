@@ -76,3 +76,26 @@ names every WSI-scoped extension in neither table. For each:
 The other tests pin that no name is in both tables, that the names appended to
 the guest's lists are the served `Shim` ones in their historical order, and that a
 hidden feature struct never shares an `sType` with a served one.
+
+## 4. A handler replaces the thunk, so it must swap the wrapper itself
+
+`serve_unlisted` is what makes an unlisted device-level name safe: it returns a
+thunk that rewrites the wrapper handle in the argument list into the driver's own
+before the call goes through. A name that gains an entry in `SHIM_HANDLERS`
+never reaches it — `gn_vkGetDeviceProcAddr` returns the handler first — so the
+handler inherits that job.
+
+Skip it and the driver receives a `GnDevice *` where it expects a `VkDevice`.
+Every wrapper begins with `GN_HANDLE_SCRATCH` zeroed words, so the driver's first
+read through the fake handle is through a **null** dispatch pointer; the fault
+surfaces in the *client* process (a `SIGSEGV` at a small offset, e.g. `0x18`,
+which is the address of a NULL base's field) and names no library of ours. Only
+device-level calls that are not already interceptors are at risk; anything that
+was already a `SHIM_HANDLERS` entry, like `vkQueueSubmit`, passes `(*gd).real`
+and `(*gq).real` for exactly this reason.
+
+The rule: a handler in `SHIM_HANDLERS` whose first argument is a wrapper handle
+must pass the real handle to the driver — `(*gd).real`, `(*gq).real` — and must
+translate any other wrapper argument it takes. Handles the shim does not
+intercept (fences, semaphores: there is no `vkCreateFence` hook) are already the
+driver's and pass through unchanged.

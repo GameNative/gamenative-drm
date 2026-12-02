@@ -279,6 +279,11 @@ lib/*.so           # recursive DT_NEEDED closure from termux prefix + NDK
                    # the shim's proxy connection); EXCLUDES bionic system libs
                    # and libvulkan (gamescope must share the imagefs loader +
                    # turnip ICD with wine)
+lib/libVkLayer_gamescope_npu.so
+                   # the in-game upscaler's Vulkan layer (25 §6.1). Not in a
+                   # layer directory on purpose: the app writes the manifest at
+                   # launch and names the layer in VK_INSTANCE_LAYERS, so it
+                   # reaches the guest's instance and never gamescope's (25 §3)
 share/vulkan/icd.d/{adrenotools_gamescope,freedreno_icd}.aarch64.json
                    # shim (api 1.3.0) + payload-freedreno (api 1.4.354) ICD
                    # manifests; bare-soname library_path

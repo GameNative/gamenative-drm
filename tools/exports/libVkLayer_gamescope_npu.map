@@ -1,0 +1,25 @@
+/* Export allowlist for libVkLayer_gamescope_npu.so.
+ *
+ * A Khronos loader layer is the opposite of an ICD in its export contract: the
+ * loader dlsyms these seven names by exact spelling, and everything else --
+ * the whole proxy chain, the QNN runtime manager, the FSR pipelines -- stays
+ * local. This is a different set from libadrenotools_gamescope.map's three, and
+ * deliberately so: the ICD is entered through vk_icd* and the layer is entered
+ * through vkEnumerate*LayerProperties plus the negotiate pair.
+ *
+ * The four enumerators are what VK_INSTANCE_LAYERS resolves against: the loader
+ * asks for the layer's name and extension list before it will start it, so a
+ * build that hides them installs but never activates. Audited by
+ * tools/check-exports.sh.
+ */
+{
+  global:
+    vkEnumerateInstanceLayerProperties;
+    vkEnumerateInstanceExtensionProperties;
+    vkEnumerateDeviceLayerProperties;
+    vkEnumerateDeviceExtensionProperties;
+    vkGetDeviceProcAddr;
+    vkGetInstanceProcAddr;
+    vkNegotiateLoaderLayerInterfaceVersion;
+  local: *;
+};
