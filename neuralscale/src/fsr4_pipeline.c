@@ -1036,6 +1036,8 @@ static int run_fsr412_lite(WlFsr4Pipeline *p, VkCommandBuffer cb,
                                      src_img, src_fmt, cw, ch,
                                      dep_img, dep_fmt,
                                      mv_img, mv_fmt,
+                                     (VkImage)(uintptr_t)frame->exposure.vk_image,
+                                     (VkFormat)frame->exposure.vk_format,
                                      dst_img, dst_fmt, dst_usage, ow, oh,
                                      use_npu, npu_sync, sharpness,
                                      &used_npu, &gpu_us, &htp_us, &dispatches, &reason);

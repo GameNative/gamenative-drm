@@ -55,16 +55,26 @@ by shape, not by name (`fsr4_seam_proto.h`):
 | mailbox | 8192 B (`WLFSR4_MAILBOX_BYTES`) | a mapped buffer whose first word is `WLFSR4_MAILBOX_MAGIC`, found at `vkCreateBuffer`/`vkMapMemory` |
 | doorbell | 720 B (`WLFSR4_MARKER_BYTES`) | a `vkCmdUpdateBuffer` of exactly 16 B at offset 0 whose payload is `DOORBELL`/`HELLO`/`TELEMETRY` |
 
-`WlFsr4Mailbox` carries four 256-byte `WlFsr4FrameDesc` slots (protocol version
-2, `WLFSR4_SLOTS` 4) and a live-control word the UI writes into. The frame
+`WlFsr4Mailbox` carries four 336-byte `WlFsr4FrameDesc` slots (protocol version
+3, `WLFSR4_SLOTS` 4) and a live-control word the UI writes into. The frame
 descriptor is what a temporal upscaler needs:
 
 ```
 frame     seq, flags, api_source, preset_hint, quality_mode
-images    color, depth, motion, output   (VkImage + view + format + layout + w/h + aspect)
+images    color, depth, motion, output, reactive, exposure
+          (VkImage + view + format + layout + w/h + aspect + subrect origin)
 geometry  render_w/h, output_w/h
 camera    jitter_x/y, mv_scale_x/y, pre_exposure, near/far/fov_y, frame_time_ms
 ```
+
+`reactive` and `exposure` are optional and zero when the game does not offer
+them: the first is DLSS's `BiasCurrentColorMask` (or an FFX reactive mask),
+which is what stops disoccluded geometry from trailing, and the second is a
+1x1 exposure texture, which lets a pipeline skip deriving one. `subrect_x/y`
+is the origin of the used region inside an image, because a game may pack the
+upscale into the corner of a larger texture. The descriptor is 336 bytes since
+protocol 3; it was 256 before, and the mailbox had to grow with it, which is
+why the two numbers are only ever changed together.
 
 The doorbell rides `vkCmdUpdateBuffer`, so it is recorded **inside the game's
 command buffer**: the upscale dispatch is written into the same stream right

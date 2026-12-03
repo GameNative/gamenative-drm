@@ -651,8 +651,22 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkComman
     if (!f.motion.vk_image) extract_ngx_vk_res(&f.motion, &x_mv, p, "__MVecInput", NULL, 0);
     extract_ngx_vk_res(&f.output, &x_out, p, "Output", "#\x22", 0);
     if (!f.output.vk_image) extract_ngx_vk_res(&f.output, &x_out, p, "__Output", NULL, 0);
+    extract_ngx_vk_res(&f.exposure, NULL, p, "ExposureTexture", NULL, 0);
+    extract_ngx_vk_res(&f.reactive, NULL, p, "DLSS.Input.Bias.Current.Color.Mask", NULL, 0);
+    if (!f.reactive.vk_image) extract_ngx_vk_res(&f.reactive, NULL, p, "FSR.reactive", NULL, 0);
 
     uint64_t u = 0;
+    if (kv_get_u(p, "DLSS.Input.Color.Subrect.Base.X", &u)) f.color.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Color.Subrect.Base.Y", &u)) f.color.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Depth.Subrect.Base.X", &u)) f.depth.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Depth.Subrect.Base.Y", &u)) f.depth.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.MV.Subrect.Base.X", &u)) f.motion.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.MV.Subrect.Base.Y", &u)) f.motion.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", &u)) f.reactive.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", &u)) f.reactive.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Output.Subrect.Base.X", &u)) f.output.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Output.Subrect.Base.Y", &u)) f.output.subrect_y = (uint16_t)u;
+
     f.render_w = kv_get_u(p, "DLSS.Render.Subrect.Dimensions.Width", &u) ? (uint32_t)u
                : (kv_get_u(p, "#\x2a", &u) ? (uint32_t)u : (f.color.width ? f.color.width : feat_rw));
     f.render_h = kv_get_u(p, "DLSS.Render.Subrect.Dimensions.Height", &u) ? (uint32_t)u
@@ -820,8 +834,22 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(void *cmd
     if (!f.motion.vk_image) res_mv = extract_ngx_dx12_res(interop, &f.motion, p, "__MVecInput", NULL, 0);
     void *res_out = extract_ngx_dx12_res(interop, &f.output, p, "Output", "#\x22", 0);
     if (!f.output.vk_image) res_out = extract_ngx_dx12_res(interop, &f.output, p, "__Output", NULL, 0);
+    extract_ngx_dx12_res(interop, &f.exposure, p, "ExposureTexture", NULL, 0);
+    extract_ngx_dx12_res(interop, &f.reactive, p, "DLSS.Input.Bias.Current.Color.Mask", NULL, 0);
+    if (!f.reactive.vk_image) extract_ngx_dx12_res(interop, &f.reactive, p, "FSR.reactive", NULL, 0);
 
     uint64_t u = 0;
+    if (kv_get_u(p, "DLSS.Input.Color.Subrect.Base.X", &u)) f.color.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Color.Subrect.Base.Y", &u)) f.color.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Depth.Subrect.Base.X", &u)) f.depth.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Depth.Subrect.Base.Y", &u)) f.depth.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.MV.Subrect.Base.X", &u)) f.motion.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.MV.Subrect.Base.Y", &u)) f.motion.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", &u)) f.reactive.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", &u)) f.reactive.subrect_y = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Output.Subrect.Base.X", &u)) f.output.subrect_x = (uint16_t)u;
+    if (kv_get_u(p, "DLSS.Output.Subrect.Base.Y", &u)) f.output.subrect_y = (uint16_t)u;
+
     f.render_w = kv_get_u(p, "DLSS.Render.Subrect.Dimensions.Width", &u) ? (uint32_t)u
                : (kv_get_u(p, "#\x2a", &u) ? (uint32_t)u : (feat_rw ? feat_rw : 960u));
     f.render_h = kv_get_u(p, "DLSS.Render.Subrect.Dimensions.Height", &u) ? (uint32_t)u
