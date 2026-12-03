@@ -55,16 +55,26 @@ by shape, not by name (`fsr4_seam_proto.h`):
 | mailbox | 8192 B (`WLFSR4_MAILBOX_BYTES`) | a mapped buffer whose first word is `WLFSR4_MAILBOX_MAGIC`, found at `vkCreateBuffer`/`vkMapMemory` |
 | doorbell | 720 B (`WLFSR4_MARKER_BYTES`) | a `vkCmdUpdateBuffer` of exactly 16 B at offset 0 whose payload is `DOORBELL`/`HELLO`/`TELEMETRY` |
 
-`WlFsr4Mailbox` carries four 256-byte `WlFsr4FrameDesc` slots (protocol version
-2, `WLFSR4_SLOTS` 4) and a live-control word the UI writes into. The frame
+`WlFsr4Mailbox` carries four 336-byte `WlFsr4FrameDesc` slots (protocol version
+3, `WLFSR4_SLOTS` 4) and a live-control word the UI writes into. The frame
 descriptor is what a temporal upscaler needs:
 
 ```
 frame     seq, flags, api_source, preset_hint, quality_mode
-images    color, depth, motion, output   (VkImage + view + format + layout + w/h + aspect)
+images    color, depth, motion, output, reactive, exposure
+          (VkImage + view + format + layout + w/h + aspect + subrect origin)
 geometry  render_w/h, output_w/h
 camera    jitter_x/y, mv_scale_x/y, pre_exposure, near/far/fov_y, frame_time_ms
 ```
+
+`reactive` and `exposure` are optional and zero when the game does not offer
+them: the first is DLSS's `BiasCurrentColorMask` (or an FFX reactive mask),
+which is what stops disoccluded geometry from trailing, and the second is a
+1x1 exposure texture, which lets a pipeline skip deriving one. `subrect_x/y`
+is the origin of the used region inside an image, because a game may pack the
+upscale into the corner of a larger texture. The descriptor is 336 bytes since
+protocol 3; it was 256 before, and the mailbox had to grow with it, which is
+why the two numbers are only ever changed together.
 
 The doorbell rides `vkCmdUpdateBuffer`, so it is recorded **inside the game's
 command buffer**: the upscale dispatch is written into the same stream right
@@ -89,7 +99,7 @@ NPU milliseconds. A per-container setting only ever *seeds* that word.
 
 ### The backends behind it
 
-One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between seven
+One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between eight
 backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 
 | # | backend | where it runs | shape |
@@ -100,12 +110,23 @@ backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 | 3 | FSR 4.1.2 Lite INT8 | HTP or Adreno | 11 passes around a 31-op network, 27 392 B weights, 25 027 392 B scratch |
 | 4 | FSR 4.1.1 Full INT8 | HTP or Adreno | 28 passes, 20 880 256 B scratch |
 | 5, 6 | 4.1.2 Lite / 4.1.1 Full | Adreno DP4a | as above on the GPU |
+| 7 | Snapdragon GSR 2 | Adreno, compute | 3 passes (`sgsr2_convert`, `sgsr2_activate`, `sgsr2_upscale`) + RCAS, size-agnostic |
 
 `FSR 4.1.1 Full (NPU)` is not a fourth model: without the external BananaNative
 v81 pack it runs 4.1.2 Lite on the NPU. The author's ranking, from his replies in
 the thread, puts 4.1.2 Lite NPU first for fidelity with no graphical issues, FSR
 3.1 second on cost/quality but still artifacty in some titles, XeSS third because
 it "tanks performance on some games", 4.1.1 Full GPU last.
+
+**SGSR 2 is the one backend with no fixed target.** Every FSR 4 path renders into
+1920×1080 internally and blits out, which is why a container of any other size
+cannot run them at all; `sgsr2_gpu.c` takes `renderSize`/`displaySize` as data,
+dispatches at `(dim + 7) / 8`, and rebuilds its targets in `s2_ensure_targets`
+whenever a dimension changes — including mid-session, so a game that moves its
+render size keeps working. It reads a reactive mask and the game's exposure
+texture, which is what the proto-3 frame descriptor added. Its three passes and
+the RCAS pass are 57 804 B of prebuilt SPIR-V, vendored under `neuralscale/assets/`
+with no build rule in either tree.
 
 Two properties decide most of what follows:
 
@@ -129,7 +150,10 @@ upscaler for — `frame->render_w/h`, the resolution the game actually draws at,
 and the number the 640×360 minimum applies to. **Output** is `frame->output_w/h`,
 the image the game is about to present, which in this route is its swapchain
 image and therefore the size the shim can see. FSR 4 renders at a fixed 1920×1080
-internally and blits to whatever the output is. When the output is strictly smaller
+internally and blits to whatever the output is — except that when the output is
+exactly 1920×1080, the image advertises `STORAGE` and its format is one the final pass
+can store directly, `fsr412_lite.c` points that last pass at the game's image and the
+blit disappears entirely. When the output is strictly smaller
 than the render in both axes (`ow < rw && oh < rh`) the pipeline does not dispatch at
 all: it drops every backend's temporal history and blits straight to the output,
 reporting `no_upscale_needed`. Running the model there would cost the full 1080p
@@ -424,9 +448,9 @@ own allowlist rather than inside `libadrenotools_gamescope.so`.
 
 Concretely, as adopted:
 
-- `neuralscale/src/` — the seven translation units and their headers
+- `neuralscale/src/` — the eight translation units and their headers
   (`fsr4_layer`, `fsr4_pipeline`, `fsr4_builtin`, `fsr412_lite`,
-  `fsr411_full_gpu`, `fsr3_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
+  `fsr411_full_gpu`, `fsr3_gpu`, `sgsr2_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
   `a0ab6b0f` with their licence headers intact — GPL-3-or-later, same family as
   this repo.
 - `neuralscale/shaders/` — the eight `.comp` sources, as sources: the layer reads
@@ -635,6 +659,23 @@ every path is derived from the script's own location, the same convention
 `$GNDRM_DIR` (this repo), `$NS_DIR` (`Winlator-NeuralScale`), `$GN_DIR` (`GameNative`).
 There is no staging directory in either repo: inputs are read in place, the tree is
 assembled in a `mktemp -d`, and the only output is the archive.
+
+**The passes and weight packs ship from this repo, not from the fork.** They live in
+`neuralscale/assets/` and `neuralscale/assets.manifest.json` records their sizes and
+SHA-256, so the set that goes into the payload is one we have reviewed and can diff
+rather than whatever a sibling checkout happens to hold. `tools/check-neuralscale-assets.sh`
+answers three questions: is the vendored tree still intact, has the fork changed anything
+we ship, and has it dropped a file we load. The last one is not hypothetical — r4 deleted
+`fsr412_lite_i8.wpack`, `lite_npu_pack.spv`, `lite_npu_unpack.spv`, `fsr4_v07_i8.wpack`
+and all three `fsr4_builtin_*.spv`, every one of which `fsr412_lite.c` and
+`fsr4_builtin.c` open by relative path. Packing from the fork alone would have produced a
+payload that loads and then cannot find its shaders.
+
+Two binaries stay outside git and are resolved before packing: Intel's
+`wl_xess_official.dll` (78 MB, r4 deleted it and left `wl_xess3_direct.h` calling
+`LoadLibraryA`, which is upstream's `xess3_load_err_126`) and Qualcomm's QNN userspace plus
+the Hexagon skels. They are read from `neuralscale/assets-external/` first and from the fork
+second, and the packager refuses to run when neither has them.
 
 ```
 neuralscale-20261130.1.tzst     66 536 201 B

@@ -206,6 +206,12 @@ struct WlFsr412Lite {
     uint64_t dispatches;
     WlGpuTimer timer;
 
+    // Tier 1.1/1.2 bookkeeping: log once each, and remember whether the exposure image
+    // currently holds an SPD result so a switch to the constant path clears it first.
+    int direct_out_logged;
+    int skip_spd_logged;
+    int spd_was_run;
+
     // Optional Hexagon HTP v81 NPU offload for passes 3..9 (initialized lazily when NPU mode selected)
     volatile int npu_init_state; // 0=not started, 1=compiling, 2=ready, -1=failed
     int npu_init_started;
@@ -756,12 +762,18 @@ WlFsr412Lite *wl_fsr412_lite_create(const WlVkDispatch *vk, const char *fsr4_dir
         if (vk->CreatePipelineLayout(vk->device, &plci, NULL, &c->pl[i]) != VK_SUCCESS) {
             free(wdata); snprintf(c->fail_reason, sizeof c->fail_reason, "lite_pl_%u", i); return c;
         }
-        c->pipe[i] = l4_load_pipe(vk, fsr4_dir, pd->spv_file, pd->entry, c->pl[i], c->sg32);
+        // 0001..0009 carry no subgroup ops at all, so forcing 32-wide on them only pins
+        // Adreno to a quarter of its native wave. Only 0010 (i==0) and 0000 (i==1) use
+        // quad subgroup ops and need the width they were compiled for.
+        int pass_sg32 = (i <= 1u) ? c->sg32 : 0;
+        c->pipe[i] = l4_load_pipe(vk, fsr4_dir, pd->spv_file, pd->entry, c->pl[i], pass_sg32);
         if (!c->pipe[i]) {
             free(wdata); snprintf(c->fail_reason, sizeof c->fail_reason, "lite_pipe_%u", i); return c;
         }
     }
-    c->pipe_k2 = l4_load_pipe(vk, fsr4_dir, "0013.spv", kL4Passes[10].entry, c->pl[10], c->sg32);
+    // 0013.spv uses only 4-lane OpGroupNonUniformQuadSwap, which is wave-width independent,
+    // so it runs at Adreno's native width as well.
+    c->pipe_k2 = l4_load_pipe(vk, fsr4_dir, "0013.spv", kL4Passes[10].entry, c->pl[10], 0);
     if (!c->pipe_k2) {
         free(wdata); snprintf(c->fail_reason, sizeof c->fail_reason, "lite_pipe_k2"); return c;
     }
@@ -931,9 +943,13 @@ static void l4_write_sets(WlFsr412Lite *c, uint32_t slot,
 }
 
 static void l4_run_pass(WlFsr412Lite *c, VkCommandBuffer cb, VkPipeline pipe,
-                        uint32_t pass, uint32_t slot, uint32_t rw, uint32_t rh) {
-    l4_mem_bar(&c->vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+                        uint32_t pass, uint32_t slot, uint32_t rw, uint32_t rh, int need_bar) {
+    // The frame's first pass is already ordered behind the ALL_COMMANDS -> COMPUTE barrier
+    // that l4_write_sets' callers record, so it does not pay a second one.
+    if (need_bar) {
+        l4_mem_bar(&c->vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT);
+    }
     c->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     c->vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pl[pass], 0u, 1u, &c->sets[slot][pass], 0u, NULL);
     if (pass == 0u) {
@@ -941,6 +957,23 @@ static void l4_run_pass(WlFsr412Lite *c, VkCommandBuffer cb, VkPipeline pipe,
     } else {
         const uint32_t *g = kL4Passes[pass].groups;
         c->vk.CmdDispatch(cb, g[0], g[1], g[2]);
+    }
+}
+
+// Formats the game's output image may have for 0013.spv to store into it directly. Anything
+// else keeps the blit path, which converts through the layer's RGBA16F internal target.
+static int l4_fmt_storage_ok(VkFormat fmt) {
+    switch (fmt) {
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+            return 1;
+        default:
+            return 0;
     }
 }
 
@@ -964,7 +997,9 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
                             VkImage color_img, VkFormat color_fmt, uint32_t cw, uint32_t ch,
                             VkImage depth_img, VkFormat depth_fmt,
                             VkImage motion_img, VkFormat motion_fmt,
-                            VkImage out_img, uint32_t ow, uint32_t oh,
+                            VkImage exp_img, VkFormat exp_fmt,
+                            VkImage out_img, VkFormat out_fmt, VkImageUsageFlags out_usage,
+                            uint32_t ow, uint32_t oh,
                             int use_npu, int npu_sync, float sharpness,
                             int *out_used_npu,
                             uint32_t *out_gpu_us,
@@ -1020,7 +1055,31 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
     VkImageLayout d_old = frame->depth.vk_layout  ? (VkImageLayout)frame->depth.vk_layout  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageLayout m_old = frame->motion.vk_layout ? (VkImageLayout)frame->motion.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout o_old = frame->output.vk_layout ? (VkImageLayout)frame->output.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout e_old = frame->exposure.vk_layout ? (VkImageLayout)frame->exposure.vk_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageAspectFlags dep_asp = l4_depth_aspect(depth_fmt);
+
+    // Tier 1.1: 0013.spv stores straight into the game's output image when it is already the
+    // size and a format it can write, which removes the whole final blit. Anything else keeps
+    // the blit path through the RGBA16F internal target, which also converts.
+    int direct_out = (!active_npu &&
+                      ow == L4_OUT_W && oh == L4_OUT_H &&
+                      (out_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
+                      l4_fmt_storage_ok(out_fmt) &&
+                      frame->output.subrect_x == 0u && frame->output.subrect_y == 0u);
+    VkImageView vout_target = c->imgs[L4_IMG_OUT].view;
+    if (direct_out) {
+        VkImageView vdir = frame->output.vk_view ? (VkImageView)(uintptr_t)frame->output.vk_view
+                                                 : l4_get_view(c, out_img, out_fmt, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (vdir) {
+            vout_target = vdir;
+            if (!c->direct_out_logged) {
+                c->direct_out_logged = 1;
+                L4_LOGI("Tier 1.1 active: direct 0013.spv output write (fmt=%d, 0 blit)", (int)out_fmt);
+            }
+        } else {
+            direct_out = 0;
+        }
+    }
 
     uint32_t tslot = wl_gpu_timer_begin(&c->timer, vk, cb);
 
@@ -1037,6 +1096,16 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             vk->CmdClearColorImage(cb, c->imgs[i].img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
         }
         vk->CmdFillBuffer(cb, c->scratch.buf, 0, VK_WHOLE_SIZE, 0u);
+        // The exposure image carries the SPD histogram result, and the constant path in the
+        // dispatch skips SPD entirely. Starting it at ones rather than the zero the loop above
+        // just wrote keeps an LDR-only session from multiplying by 0 on its first frames.
+        {
+            VkClearColorValue ones;
+            memset(&ones, 0, sizeof ones);
+            ones.float32[0] = 1.0f; ones.float32[1] = 1.0f; ones.float32[2] = 1.0f; ones.float32[3] = 1.0f;
+            VkImageSubresourceRange erng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vk->CmdClearColorImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, &ones, 1, &erng);
+        }
         VkBufferCopy cp = { 0, 0, L4_WEIGHTS_BYTES };
         vk->CmdCopyBuffer(cb, c->staging.buf, c->weights.buf, 1, &cp);
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1085,6 +1154,79 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
     float sh = sharpness;
     if (!isfinite(sh) || sh < 0.0f) sh = (isfinite(frame->sharpness) && frame->sharpness > 0.01f) ? frame->sharpness : 0.55f;
     if (sh > 1.0f) sh = 1.0f;
+
+    // Tier 1.2: 0010.spv computes an auto-exposure histogram that only an HDR input needs.
+    // An LDR frame, or one whose pre-exposure the game already supplies, would get a
+    // constant 1.0 either way, so the pass is skipped and the exposure image is parked at
+    // ones instead of being left holding the previous frame's histogram result. A game that
+    // hands over its own exposure texture wins either way: the image gets that value
+    // directly, so the histogram is not needed to derive it.
+    int have_ext_exp = (exp_img != VK_NULL_HANDLE && exp_fmt != VK_FORMAT_UNDEFINED);
+    int is_hdr = (frame->flags & WLFSR4_FLAG_HDR) != 0u;
+    int has_custom_pe = (isfinite(frame->pre_exposure) && frame->pre_exposure > 1e-4f &&
+                         fabsf(frame->pre_exposure - 1.0f) > 1e-3f);
+    int run_spd = !(have_ext_exp || !is_hdr || has_custom_pe);
+    if (have_ext_exp) {
+        // Slot 0 is the value this frame uses and slot 1 the previous one, so the old slot 0
+        // is shifted right before the game's 1x1 texture lands in slot 0.
+        l4_img_bar_asp(vk, cb, exp_img, VK_IMAGE_ASPECT_COLOR_BIT, e_old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        if (!do_reset) {
+            l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_ASPECT_COLOR_BIT,
+                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkImageCopy shift = {
+                .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .srcOffset = { 0, 0, 0 },
+                .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                .dstOffset = { 1, 0, 0 },
+                .extent = { 1, 1, 1 },
+            };
+            vk->CmdCopyImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL,
+                             c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, 1, &shift);
+        }
+        VkImageBlit eblit = {
+            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .srcOffsets = { {0, 0, 0}, {1, 1, 1} },
+            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .dstOffsets = { {0, 0, 0}, { do_reset ? 2 : 1, 1, 1} },
+        };
+        vk->CmdBlitImage(cb, exp_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, 1, &eblit, VK_FILTER_NEAREST);
+        l4_img_bar_asp(vk, cb, exp_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e_old,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        c->spd_was_run = 1;
+        if (!c->skip_spd_logged) {
+            c->skip_spd_logged = 1;
+            L4_LOGI("Tier 1.2 active: game ExposureTexture in use, 0010.spv SPD skipped");
+        }
+    } else if (!run_spd) {
+        if (c->spd_was_run) {
+            VkClearColorValue ones;
+            memset(&ones, 0, sizeof ones);
+            ones.float32[0] = 1.0f; ones.float32[1] = 1.0f; ones.float32[2] = 1.0f; ones.float32[3] = 1.0f;
+            VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vk->CmdClearColorImage(cb, c->imgs[L4_IMG_EXPOSURE].img, VK_IMAGE_LAYOUT_GENERAL, &ones, 1, &rng);
+            l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            c->spd_was_run = 0;
+        }
+        if (!c->skip_spd_logged) {
+            c->skip_spd_logged = 1;
+            L4_LOGI("Tier 1.2 active: skipping 0010.spv SPD (hdr=%d pre_exp=%.3f)", is_hdr, pe);
+        }
+    } else {
+        c->spd_was_run = 1;
+    }
 
     L4OptConsts k;
     memset(&k, 0, sizeof k);
@@ -1135,9 +1277,9 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
         // Prepass + pass0_post -> pack scratch+0 -> AHB in[ns]
-        l4_run_pass(c, cb, c->pipe[0], 0u, slot, rw, rh);
-        l4_run_pass(c, cb, c->pipe[1], 1u, slot, rw, rh);
-        l4_run_pass(c, cb, c->pipe[2], 2u, slot, rw, rh);
+        l4_run_pass(c, cb, c->pipe[0], 0u, slot, rw, rh, 0);
+        l4_run_pass(c, cb, c->pipe[1], 1u, slot, rw, rh, 1);
+        l4_run_pass(c, cb, c->pipe[2], 2u, slot, rw, rh, 1);
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
@@ -1164,10 +1306,13 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         pthread_cond_signal(&c->npu_cv);
         pthread_mutex_unlock(&c->npu_mu);
 
-        // GPU pauses briefly inside the SAME frame until HTP finishes and sets E2 (~1-2 ms)
+        // GPU pauses briefly inside the SAME frame until HTP finishes and sets E2 (~1-2 ms).
+        // The timer is split around it so gpu_us reports shader time and not the NPU wait.
         VkMemoryBarrier mb_e2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+        wl_gpu_timer_pause(&c->timer, vk, cb, tslot);
         vk->CmdWaitEvents(cb, 1u, &c->ev_e2[ns], VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           1u, &mb_e2, 0u, NULL, 0u, NULL);
+        wl_gpu_timer_resume(&c->timer, vk, cb, tslot);
 
         // Unpack AHB out[ns] -> scratch +16684928 -> K1 (0009) -> K2 RCAS (0013)
         uint32_t unp_pc[4] = { (2u * WL_FSR4_LITE_IN_BYTES + (uint32_t)ns * WL_FSR4_LITE_OUT_BYTES) / 16u, 0u, 0u, 0u };
@@ -1176,8 +1321,8 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         vk->CmdPushConstants(cb, c->npu_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 16u, unp_pc);
         vk->CmdDispatch(cb, (521404u + 63u) / 64u, 1u, 1u);
 
-        l4_run_pass(c, cb, c->pipe[10], 10u, slot, rw, rh);
-        l4_run_pass(c, cb, c->pipe_k2,  10u, slot, rw, rh);
+        l4_run_pass(c, cb, c->pipe[10], 10u, slot, rw, rh, 1);
+        l4_run_pass(c, cb, c->pipe_k2,  10u, slot, rw, rh, 1);
         wrote_out = 1;
         if (out_used_npu) *out_used_npu = 1;
     } else if (active_npu) {
@@ -1215,8 +1360,8 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             vk->CmdPushConstants(cb, c->npu_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0u, 16u, unp_pc);
             vk->CmdDispatch(cb, (521404u + 63u) / 64u, 1u, 1u);
 
-            l4_run_pass(c, cb, c->pipe[10], 10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev]);
-            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev]);
+            l4_run_pass(c, cb, c->pipe[10], 10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 1);
+            l4_run_pass(c, cb, c->pipe_k2,  10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 1);
             wrote_out = 1;
         }
 
@@ -1224,9 +1369,9 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         l4_write_sets(c, slot, vcol, vdep, vmv, c->imgs[L4_IMG_OUT].view, vcol, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        l4_run_pass(c, cb, c->pipe[0], 0u, slot, rw, rh);
-        l4_run_pass(c, cb, c->pipe[1], 1u, slot, rw, rh);
-        l4_run_pass(c, cb, c->pipe[2], 2u, slot, rw, rh);
+        l4_run_pass(c, cb, c->pipe[0], 0u, slot, rw, rh, 0);
+        l4_run_pass(c, cb, c->pipe[1], 1u, slot, rw, rh, 1);
+        l4_run_pass(c, cb, c->pipe[2], 2u, slot, rw, rh, 1);
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
@@ -1281,25 +1426,37 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
 
         if (!wrote_out) {
             // Warmup frame 0: finish passes 3..9 + K1 + K2 on GPU so frame 0 is sharp immediately!
-            for (uint32_t p = 3u; p <= 10u; p++) l4_run_pass(c, cb, c->pipe[p], p, slot, rw, rh);
-            l4_run_pass(c, cb, c->pipe_k2, 10u, slot, rw, rh);
+            for (uint32_t p = 3u; p <= 10u; p++) l4_run_pass(c, cb, c->pipe[p], p, slot, rw, rh, 1);
+            l4_run_pass(c, cb, c->pipe_k2, 10u, slot, rw, rh, 1);
             wrote_out = 1;
         }
         if (out_used_npu) *out_used_npu = 1;
     } else {
         // ---- FSR 4.1.2 Lite INT8 GPU (PURE ADRENO DP4a, 0 NPU HANDOFF/LATENCY) ----
-        l4_write_sets(c, slot, vcol, vdep, vmv, c->imgs[L4_IMG_OUT].view, vcol, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (direct_out) {
+            l4_img_bar_asp(vk, cb, out_img, VK_IMAGE_ASPECT_COLOR_BIT, o_old, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        l4_write_sets(c, slot, vcol, vdep, vmv, vout_target, vcol, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        for (uint32_t p = 0u; p < L4_PASSES; p++) {
-            l4_run_pass(c, cb, c->pipe[p], p, slot, rw, rh);
+        // Skipping 0010.spv means the chain starts at the prepass, and that first pass is
+        // already ordered by the ALL_COMMANDS barrier above.
+        uint32_t p0 = run_spd ? 0u : 1u;
+        for (uint32_t p = p0; p < L4_PASSES; p++) {
+            l4_run_pass(c, cb, c->pipe[p], p, slot, rw, rh, (p == p0) ? 0 : 1);
         }
-        l4_run_pass(c, cb, c->pipe_k2, 10u, slot, rw, rh);
+        l4_run_pass(c, cb, c->pipe_k2, 10u, slot, rw, rh, 1);
         wrote_out = 1;
     }
 
-    // Blit internal 1920x1080 RGBA16F output -> game output image (1:1 NEAREST at 1080p, LINEAR otherwise)
-    if (wrote_out) {
+    if (wrote_out && direct_out) {
+        // 0013.spv wrote the game's image itself; put it back where the caller expects it.
+        l4_img_bar_asp(vk, cb, out_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, o_old,
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    } else if (wrote_out) {
         l4_img_bar_asp(vk, cb, c->imgs[L4_IMG_OUT].img, VK_IMAGE_ASPECT_COLOR_BIT,
                        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1312,7 +1469,11 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             .srcOffsets = { {0, 0, 0}, {(int32_t)L4_OUT_W, (int32_t)L4_OUT_H, 1} },
             .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .dstOffsets = { {0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1} },
+            .dstOffsets = {
+                {(int32_t)frame->output.subrect_x, (int32_t)frame->output.subrect_y, 0},
+                {(int32_t)frame->output.subrect_x + (int32_t)ow,
+                 (int32_t)frame->output.subrect_y + (int32_t)oh, 1},
+            },
         };
         VkFilter filt = (ow == L4_OUT_W && oh == L4_OUT_H) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
         vk->CmdBlitImage(cb, c->imgs[L4_IMG_OUT].img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,

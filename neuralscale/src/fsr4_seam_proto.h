@@ -20,7 +20,7 @@ extern "C" {
 #define WLFSR4_DOORBELL_MAGIC       0x444246535234574CULL /* "LWR4SFBD" */
 #define WLFSR4_HELLO_MAGIC          0x48454C4F46535234ULL /* "4RSFOLEH" */
 #define WLFSR4_TELEMETRY_MAGIC      0x54454C4D46535234ULL /* "4RSFMLET" (XeSS 3.0 direct telemetry ping) */
-#define WLFSR4_PROTO_VERSION        2u
+#define WLFSR4_PROTO_VERSION        3u
 #define WLFSR4_SLOTS                4u
 
 // Multi-backend IDs shared across Android Vulkan layer, Windows bridge DLLs, and Java/Kotlin UI
@@ -32,6 +32,7 @@ enum {
     WL_FSR_BACKEND_FSR4_1_FULL_NPU = 4, /* FSR 4.1.1 Full INT8 (Hexagon HTP NPU) */
     WL_FSR_BACKEND_FSR4_1_LITE_GPU = 5, /* FSR 4.1.2 Lite INT8 (Adreno Vulkan DP4a GPU) */
     WL_FSR_BACKEND_FSR4_1_FULL_GPU = 6, /* FSR 4.1.1 Full INT8 (Adreno Vulkan DP4a GPU) */
+    WL_FSR_BACKEND_SGSR2_GPU       = 7, /* Qualcomm Snapdragon GSR 2 (3-pass Adreno compute) */
 };
 
 // Packed live control bits written by the Vulkan layer into mailbox->live_ctrl
@@ -98,7 +99,11 @@ typedef struct WlFsr4ImageRef {
     uint32_t width;
     uint32_t height;
     uint32_t aspect;        /* VkImageAspectFlags (0 = auto color/depth) */
-    uint32_t reserved;
+    // Origin of the used region inside the image. A game may pack the upscale into a
+    // corner of a larger texture, which both the direct output store and the blit have to
+    // respect. Occupies the u32 the struct used to reserve, so the size is unchanged.
+    uint16_t subrect_x;
+    uint16_t subrect_y;
 } WlFsr4ImageRef;           /* 40 bytes */
 
 typedef struct WlFsr4FrameDesc {
@@ -127,7 +132,14 @@ typedef struct WlFsr4FrameDesc {
     uint32_t preset_hint;
     uint32_t quality_mode;  /* WLFSR4_QUALITY_* */
     uint32_t pad[2];
-} WlFsr4FrameDesc;          /* 256 bytes */
+    // Optional inputs the temporal upscalers reconstruct from when the game offers them:
+    // a reactive/BiasCurrentColorMask plane, which is what keeps disoccluded moving objects
+    // from trailing, and a 1x1 exposure texture, which lets the FSR 4 pipelines skip their
+    // own auto-exposure pass. Both may be zero, and both are appended rather than fitted
+    // into pad, so the header grew from 256 to 336 bytes at proto 3.
+    WlFsr4ImageRef reactive;
+    WlFsr4ImageRef exposure;
+} WlFsr4FrameDesc;          /* 336 bytes */
 
 typedef struct WlFsr4Mailbox {
     volatile uint64_t magic;
@@ -152,7 +164,7 @@ typedef struct WlFsr4DoorbellPayload {
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(WlFsr4ImageRef) == 40, "WlFsr4ImageRef size");
-_Static_assert(sizeof(WlFsr4FrameDesc) == 256, "WlFsr4FrameDesc size");
+_Static_assert(sizeof(WlFsr4FrameDesc) == 336, "WlFsr4FrameDesc size");
 _Static_assert(sizeof(WlFsr4Mailbox) <= WLFSR4_MAILBOX_BYTES, "WlFsr4Mailbox fits in 8KB");
 _Static_assert(sizeof(WlFsr4DoorbellPayload) == 16, "WlFsr4DoorbellPayload size");
 #endif
