@@ -99,7 +99,7 @@ NPU milliseconds. A per-container setting only ever *seeds* that word.
 
 ### The backends behind it
 
-One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between seven
+One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between eight
 backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 
 | # | backend | where it runs | shape |
@@ -110,12 +110,23 @@ backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 | 3 | FSR 4.1.2 Lite INT8 | HTP or Adreno | 11 passes around a 31-op network, 27 392 B weights, 25 027 392 B scratch |
 | 4 | FSR 4.1.1 Full INT8 | HTP or Adreno | 28 passes, 20 880 256 B scratch |
 | 5, 6 | 4.1.2 Lite / 4.1.1 Full | Adreno DP4a | as above on the GPU |
+| 7 | Snapdragon GSR 2 | Adreno, compute | 3 passes (`sgsr2_convert`, `sgsr2_activate`, `sgsr2_upscale`) + RCAS, size-agnostic |
 
 `FSR 4.1.1 Full (NPU)` is not a fourth model: without the external BananaNative
 v81 pack it runs 4.1.2 Lite on the NPU. The author's ranking, from his replies in
 the thread, puts 4.1.2 Lite NPU first for fidelity with no graphical issues, FSR
 3.1 second on cost/quality but still artifacty in some titles, XeSS third because
 it "tanks performance on some games", 4.1.1 Full GPU last.
+
+**SGSR 2 is the one backend with no fixed target.** Every FSR 4 path renders into
+1920×1080 internally and blits out, which is why a container of any other size
+cannot run them at all; `sgsr2_gpu.c` takes `renderSize`/`displaySize` as data,
+dispatches at `(dim + 7) / 8`, and rebuilds its targets in `s2_ensure_targets`
+whenever a dimension changes — including mid-session, so a game that moves its
+render size keeps working. It reads a reactive mask and the game's exposure
+texture, which is what the proto-3 frame descriptor added. Its three passes and
+the RCAS pass are 57 804 B of prebuilt SPIR-V, vendored under `neuralscale/assets/`
+with no build rule in either tree.
 
 Two properties decide most of what follows:
 
@@ -437,9 +448,9 @@ own allowlist rather than inside `libadrenotools_gamescope.so`.
 
 Concretely, as adopted:
 
-- `neuralscale/src/` — the seven translation units and their headers
+- `neuralscale/src/` — the eight translation units and their headers
   (`fsr4_layer`, `fsr4_pipeline`, `fsr4_builtin`, `fsr412_lite`,
-  `fsr411_full_gpu`, `fsr3_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
+  `fsr411_full_gpu`, `fsr3_gpu`, `sgsr2_gpu`, `fsr4_qnn`) plus `fsr4_seam_proto.h`, taken from
   `a0ab6b0f` with their licence headers intact — GPL-3-or-later, same family as
   this repo.
 - `neuralscale/shaders/` — the eight `.comp` sources, as sources: the layer reads

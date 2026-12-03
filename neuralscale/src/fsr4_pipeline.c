@@ -10,6 +10,7 @@
 #include "fsr412_lite.h"
 #include "fsr411_full_gpu.h"
 #include "fsr3_gpu.h"
+#include "sgsr2_gpu.h"
 #include "fsr4_qnn.h"
 
 #include <android/log.h>
@@ -117,6 +118,8 @@ struct WlFsr4Pipeline {
     int fsr411_full_tried;
     WlFsr3Gpu *fsr3_gpu;
     int fsr3_gpu_tried;
+    WlSgsr2Gpu *sgsr2_gpu;
+    int sgsr2_gpu_tried;
     int last_engine;
     int no_upscale;      // 1 while the last frame needed no enlargement (history was reset)
     f4_buf zc_buf;
@@ -862,6 +865,7 @@ void wl_fsr4_pipe_destroy(WlFsr4Pipeline *p) {
     if (p->fsr412_lite) { wl_fsr412_lite_destroy(p->fsr412_lite); p->fsr412_lite = NULL; }
     if (p->fsr411_full) { wl_fsr411_full_gpu_destroy(p->fsr411_full); p->fsr411_full = NULL; }
     if (p->fsr3_gpu) { wl_fsr3_gpu_destroy(p->fsr3_gpu); p->fsr3_gpu = NULL; }
+    if (p->sgsr2_gpu) { wl_sgsr2_gpu_destroy(p->sgsr2_gpu); p->sgsr2_gpu = NULL; }
     f4_cleanup_npu(p);
     for (uint32_t i = 0; i < F4_VIEW_CACHE; i++) {
         if (p->view_cache[i].view) p->vk.DestroyImageView(p->vk.device, p->view_cache[i].view, NULL);
@@ -877,7 +881,8 @@ uint64_t wl_fsr4_pipe_caps(const WlFsr4Pipeline *p) {
               wl_fsr4_builtin_is_ready(p->builtin) ||
               wl_fsr412_lite_is_gpu_ready(p->fsr412_lite) ||
               wl_fsr411_full_gpu_is_ready(p->fsr411_full) ||
-              wl_fsr3_gpu_is_ready(p->fsr3_gpu)))
+              wl_fsr3_gpu_is_ready(p->fsr3_gpu) ||
+              wl_sgsr2_gpu_is_ready(p->sgsr2_gpu)))
         c |= (1u << 1) | (1u << 2);
     return c;
 }
@@ -894,6 +899,10 @@ void wl_fsr4_pipe_diag(const WlFsr4Pipeline *p, const char **out_ahb, const char
             case WL_FSR_BACKEND_XESS3_GPU:
                 ahb = "gpu_only";
                 npu = "xess3_dp4a";
+                break;
+            case WL_FSR_BACKEND_SGSR2_GPU:
+                ahb = "gpu_only";
+                npu = wl_sgsr2_gpu_is_ready(p->sgsr2_gpu) ? "sgsr2_gpu" : "standby";
                 break;
             case WL_FSR_BACKEND_FSR4_1_LITE_GPU:
                 ahb = "gpu_only";
@@ -998,6 +1007,54 @@ static int run_fsr3_gpu_safe(WlFsr4Pipeline *p, VkCommandBuffer cb,
     res->fallback_used = 1;
     res->backend_tag = "Blit (fallback)";
     return 1;
+}
+
+// SGSR 2 is the one backend whose cost does not depend on the output being 1920x1080: it
+// sizes its targets from the frame and rebuilds them when the size changes, so it also
+// serves the container sizes and the intermediate render sizes that every FSR 4 path
+// refuses. It needs a reactive mask to be useful (that is what the depth-clip history and
+// the variance clamp read), and takes the game's exposure texture when there is one.
+static int run_sgsr2_gpu(WlFsr4Pipeline *p, VkCommandBuffer cb,
+                         const WlFsr4FrameDesc *frame,
+                         VkImage src_img, VkFormat src_fmt,
+                         VkImage dep_img, VkFormat dep_fmt,
+                         VkImage mv_img, VkFormat mv_fmt,
+                         VkImage dst_img, uint32_t ow, uint32_t oh,
+                         float sharpness,
+                         int is_fallback, const char *fallback_tag,
+                         WlFsrDispatchResult *res) {
+    if (!p->sgsr2_gpu_tried) {
+        p->sgsr2_gpu_tried = 1;
+        p->sgsr2_gpu = wl_sgsr2_gpu_create(&p->vk, resolve_fsr4_dir());
+    }
+    if (!p->sgsr2_gpu) {
+        res->reason = "missing_sgsr2";
+        return 0;
+    }
+    const char *s2_reason = NULL;
+    uint32_t gpu_us = 0u;
+    uint64_t dispatches = 0u;
+    int rc = wl_sgsr2_gpu_dispatch(p->sgsr2_gpu, cb, frame,
+                                   src_img, src_fmt, 0u, 0u,
+                                   dep_img, dep_fmt,
+                                   mv_img, mv_fmt,
+                                   dst_img, ow, oh,
+                                   sharpness,
+                                   &gpu_us, &dispatches, &s2_reason);
+    if (rc == 2) {
+        res->rc = 2;
+        res->npu_used = 0;
+        res->fallback_used = is_fallback;
+        res->htp_us = 0u;
+        res->gpu_us = gpu_us;
+        res->dispatches = dispatches;
+        res->backend_tag = fallback_tag ? fallback_tag
+                                        : (is_fallback ? "SGSR2-GPU (fallback)" : "SGSR2-GPU");
+        res->reason = s2_reason ? s2_reason : "ok_sgsr2";
+        return 2;
+    }
+    res->reason = s2_reason ? s2_reason : "sgsr2_unavailable";
+    return 0;
 }
 
 static int run_fsr412_lite(WlFsr4Pipeline *p, VkCommandBuffer cb,
@@ -1156,6 +1213,7 @@ static int run_fsr4_0_builtin_npu(WlFsr4Pipeline *p, VkCommandBuffer cb,
 // stretch where nothing was enlarged.
 static void reset_backends(WlFsr4Pipeline *p) {
     wl_fsr3_gpu_reset(p->fsr3_gpu);
+    wl_sgsr2_gpu_reset(p->sgsr2_gpu);
     wl_fsr4_builtin_reset(p->builtin);
     wl_fsr412_lite_reset(p->fsr412_lite);
     wl_fsr411_full_gpu_reset(p->fsr411_full);
@@ -1297,6 +1355,22 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
                                  dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
                                  sharpness, 0, "FSR3.1-GPU", NULL, res);
+    }
+
+    // -------------------------------------------------------------------------
+    // Backend 7: Snapdragon GSR 2 (GPU) -> FSR 3.1 GPU
+    // The only backend here that accepts any output size, and the only one that needs no
+    // fixed 1920x1080 target, so it is what a container that is not 1080p can select.
+    // -------------------------------------------------------------------------
+    if (backend == WL_FSR_BACKEND_SGSR2_GPU) {
+        if (run_sgsr2_gpu(p, cb, frame, src_img, src_fmt,
+                          dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                          sharpness, 0, "SGSR2-GPU", res) == 2) {
+            return 2;
+        }
+        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                                 sharpness, 1, "FSR3.1-GPU (SGSR2 fallback)", res->reason, res);
     }
 
     // -------------------------------------------------------------------------

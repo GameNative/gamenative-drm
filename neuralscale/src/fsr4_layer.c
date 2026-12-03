@@ -412,6 +412,7 @@ static const char *backend_id_str(int backend) {
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "fsr4_1_full_npu";
         case WL_FSR_BACKEND_FSR4_1_LITE_GPU: return "fsr4_1_lite_gpu";
         case WL_FSR_BACKEND_FSR4_1_FULL_GPU: return "fsr4_1_full_gpu";
+        case WL_FSR_BACKEND_SGSR2_GPU:       return "sgsr2_gpu";
         default:                             return "fsr4_1_lite_gpu";
     }
 }
@@ -434,6 +435,8 @@ static int parse_backend_str(const char *v) {
     while (*v == ' ' || *v == '\t') v++;
     if (!strncmp(v, "xess3", 5) || !strncmp(v, "xess", 4)) return WL_FSR_BACKEND_XESS3_GPU;
     if (!strncmp(v, "fsr4_1_lite_gpu", 15) || !strncmp(v, "412_lite_gpu", 12)) return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+    if (!strncmp(v, "sgsr2", 5) || !strncmp(v, "snapdragon", 10) || !strncmp(v, "gsr2", 4))
+        return WL_FSR_BACKEND_SGSR2_GPU;
     if (!strncmp(v, "fsr4_1_full_gpu", 15) || !strncmp(v, "412_full_gpu", 12)) return WL_FSR_BACKEND_FSR4_1_FULL_GPU;
     if (!strncmp(v, "fsr4_1_lite_npu", 15) || !strncmp(v, "412_lite_npu", 12)) return WL_FSR_BACKEND_FSR4_1_LITE_NPU;
     if (!strncmp(v, "fsr4_1_full_npu", 15) || !strncmp(v, "412_full_npu", 12)) return WL_FSR_BACKEND_FSR4_1_FULL_NPU;

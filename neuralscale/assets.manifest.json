@@ -403,5 +403,20 @@
   "path": "fsr4_v07_i8.wpack",
   "bytes": 169624,
   "sha256": "a34d8b9fb5bb7dc8ff0fabf143f8cdc989ee412b3c80561107844ec768d90a58"
+ },
+ {
+  "path": "sgsr2_activate.spv",
+  "bytes": 13456,
+  "sha256": "45aabce377d4cc9522ea9d954d9f069e1618ac0c9656ef2be6fd317369ae3140"
+ },
+ {
+  "path": "sgsr2_convert.spv",
+  "bytes": 14600,
+  "sha256": "71afffb95978f0dc61d3f39f266eb61e5c803b17574a3595726e4c55bb581872"
+ },
+ {
+  "path": "sgsr2_upscale.spv",
+  "bytes": 29748,
+  "sha256": "bf7fe1247894919349fef91f8fa41ee256cb58dd7cf87f682db43108f9dcd1ec"
  }
 ]

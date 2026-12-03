@@ -36,6 +36,7 @@ SOURCES=(
     fsr412_lite
     fsr411_full_gpu
     fsr3_gpu
+    sgsr2_gpu
     fsr4_qnn
 )
 
