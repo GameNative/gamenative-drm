@@ -649,6 +649,23 @@ every path is derived from the script's own location, the same convention
 There is no staging directory in either repo: inputs are read in place, the tree is
 assembled in a `mktemp -d`, and the only output is the archive.
 
+**The passes and weight packs ship from this repo, not from the fork.** They live in
+`neuralscale/assets/` and `neuralscale/assets.manifest.json` records their sizes and
+SHA-256, so the set that goes into the payload is one we have reviewed and can diff
+rather than whatever a sibling checkout happens to hold. `tools/check-neuralscale-assets.sh`
+answers three questions: is the vendored tree still intact, has the fork changed anything
+we ship, and has it dropped a file we load. The last one is not hypothetical — r4 deleted
+`fsr412_lite_i8.wpack`, `lite_npu_pack.spv`, `lite_npu_unpack.spv`, `fsr4_v07_i8.wpack`
+and all three `fsr4_builtin_*.spv`, every one of which `fsr412_lite.c` and
+`fsr4_builtin.c` open by relative path. Packing from the fork alone would have produced a
+payload that loads and then cannot find its shaders.
+
+Two binaries stay outside git and are resolved before packing: Intel's
+`wl_xess_official.dll` (78 MB, r4 deleted it and left `wl_xess3_direct.h` calling
+`LoadLibraryA`, which is upstream's `xess3_load_err_126`) and Qualcomm's QNN userspace plus
+the Hexagon skels. They are read from `neuralscale/assets-external/` first and from the fork
+second, and the packager refuses to run when neither has them.
+
 ```
 neuralscale-20261130.1.tzst     66 536 201 B
 sha256 6b04a2d9e58354b20d13721021bfa209f5431c19af24ea42d071ff7321207b0a

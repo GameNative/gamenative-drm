@@ -10,7 +10,8 @@
 #
 # Inputs, and nothing else:
 #   $GNDRM_DIR/neuralscale/win/                     the twelve bridge DLLs, built here
-#   $NS_DIR/app/src/main/assets/fsr4/               passes, weight packs, adsp skels
+#   $GNDRM_DIR/neuralscale/assets/                  passes and weight packs, vendored here
+#   $NS_DIR/app/src/main/assets/fsr4/adsp/          the Hexagon skels (Qualcomm binaries)
 #   $NS_DIR/app/src/main/assets/fsr4_bridge/wl_xess_official.dll
 #   $NS_DIR/app/src/main/jniLibs/arm64-v8a/libQnn*.so
 #
@@ -61,7 +62,7 @@ WIN="$GD_DIR/neuralscale/win"
 NS_ASSETS="$NS_DIR/app/src/main/assets"
 NS_JNI="$NS_DIR/app/src/main/jniLibs/arm64-v8a"
 
-for d in "$WIN" "$NS_ASSETS/fsr4" "$NS_JNI"; do
+for d in "$WIN" "$GD_DIR/neuralscale/assets" "$NS_ASSETS/fsr4/adsp" "$NS_JNI"; do
     [ -d "$d" ] || { echo "missing input tree: $d" >&2; exit 1; }
 done
 
@@ -102,13 +103,50 @@ for a in _nvngx.dll nvngx_dlss.dll; do cp "$STAGE/dll/nvngx.dll" "$STAGE/dll/$a"
 # Intel's XeSS 3.0 runtime, taken as a binary: our libxess.dll LoadLibraryA's it when
 # the xess3 backend is selected (wl_xess3_direct.h:149), and it carries the Intel name
 # so it can coexist with the facade that intercepts libxess.dll.
-cp "$NS_ASSETS/fsr4_bridge/wl_xess_official.dll" "$STAGE/dll/"
+#
+# It cannot be built here and it is no longer in the fork — r4 removed all 78 MB of it in
+# cb3ae04 and left wl_xess3_direct.h still calling LoadLibraryA, which is why xess3 now
+# fails with xess3_load_err_126 upstream. Ours works, so the file has to survive somewhere:
+# assets-external/ holds it (gitignored), and a pre-r4 checkout still has it if that is all
+# that is on hand.
+XESS=""
+for cand in "$GD_DIR/neuralscale/assets-external/wl_xess_official.dll" \
+            "$NS_ASSETS/fsr4_bridge/wl_xess_official.dll"; do
+    if [ -f "$cand" ]; then XESS="$cand"; break; fi
+done
+if [ -z "$XESS" ]; then
+    cat >&2 <<EOF
+error: wl_xess_official.dll is missing.
+
+  Intel's XeSS 3.0 runtime is needed for the xess3 backend and cannot be built here.
+  Put it at $GD_DIR/neuralscale/assets-external/wl_xess_official.dll
+  or point NS_DIR at a Winlator-NeuralScale checkout older than r4, which still ships it.
+
+  Packing without it would produce a payload whose libxess.dll loads and then fails to
+  find its runtime, so this is a hard stop rather than a warning.
+EOF
+    exit 1
+fi
+# 77,795,704 B as shipped; a truncated copy is worse than a missing one because it looks
+# present until LoadLibraryA fails.
+XESS_BYTES="$(stat -c%s "$XESS")"
+if [ "$XESS_BYTES" -lt 70000000 ]; then
+    echo "error: $XESS is $XESS_BYTES B, expected ~77,795,704 B" >&2
+    exit 1
+fi
+cp "$XESS" "$STAGE/dll/"
 
 # ---- 2. Passes, weight packs, and the adsp skels -----------------------------
-# Copied wholesale: the layer walks GN_FSR4_DIR by name, so the tree must keep the
-# fork's exact relative paths (fsr411_full/<preset>/pass-NN.spv, fsr412_lite/...).
-# This also brings adsp/*Skel.so, which is why there is no separate skel step.
-cp -a "$NS_ASSETS/fsr4/." "$STAGE/"
+# The passes and weight packs are staged from THIS repo, not from the fork: the layer
+# loads them by relative path, so the set that ships has to be the set we have reviewed
+# and can diff. neuralscale/assets/ is that set, and tools/check-neuralscale-assets.sh
+# reports what has moved in the fork since it was taken.
+#
+# The adsp skels stay where they are, sourced from the fork: they are Qualcomm binaries
+# of 24 MB and putting them in git would buy nothing the fork does not already give us.
+cp -a "$GD_DIR/neuralscale/assets/." "$STAGE/"
+mkdir -p "$STAGE/adsp"
+cp -a "$NS_ASSETS/fsr4/adsp/." "$STAGE/adsp/"
 
 # ---- 3. The QNN userspace, flat at the root ----------------------------------
 for n in libQnnHtp.so libQnnHtpPrepare.so libQnnHtpNetRunExtensions.so \
