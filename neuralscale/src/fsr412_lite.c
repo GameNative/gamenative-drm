@@ -28,8 +28,16 @@ enum {
     L4_OUT_H         = 1080u,
     L4_NET_W         = 960u,
     L4_NET_H         = 540u,
-    L4_MIN_RENDER_W  = 645u,
-    L4_MIN_RENDER_H  = 360u,
+    // The passes sample straight into the fixed 960x540 net, so a render size only
+    // decides how far the input is stretched before the network sees it. 1.5x per
+    // axis is the limit, and both axes are derived from the net so they cannot drift
+    // apart the way the old 645x360 pair did: that width is 1920/2.99 + 2, the edge of
+    // the reference selector's ultra-performance band (fsr4vk resolution-plan.hpp),
+    // while the height is the stretch limit -- and the 5 px between the two readings
+    // is where 640x360, the render AMD's own ultra-perf capture uses, fell through to
+    // the FSR 3.1 fallback.
+    L4_MIN_RENDER_W  = L4_NET_W * 2u / 3u,
+    L4_MIN_RENDER_H  = L4_NET_H * 2u / 3u,
     L4_PASSES        = 11u,
     L4_SLOTS         = 4u,
     L4_SCRATCH_BYTES = 25027392u,

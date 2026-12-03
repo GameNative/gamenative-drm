@@ -111,7 +111,7 @@ Two properties decide most of what follows:
 
 - **Every FSR 4 path is 1920×1080 out, fixed.** `fsr4_builtin.c` hardcodes
   `BI_OS_W/BI_OS_H` (1920/1080); `fsr412_lite.c` is `L4_OUT_W/H = 1920/1080`
-  with a 960×540 network and a 645×360 minimum render size; `fsr411_full_gpu.c`
+  with a 960×540 network and a 640×360 minimum render size; `fsr411_full_gpu.c`
   is `F411_UW/UH = 1920/1080`. Those numbers are the network's feature-map
   dimensions, not a scaling parameter: `kL4TensorSizes` is AMD's 1080p capture,
   the model dispatch is a flat `(960·540)/64` workgroups, and the weight blob's
@@ -126,7 +126,7 @@ Two properties decide most of what follows:
 Those two sizes are not the same size, and confusing them is easy because the
 layer's own constants are unqualified. **Render** is what the game asks the
 upscaler for — `frame->render_w/h`, the resolution the game actually draws at,
-and the number the 645×360 minimum applies to. **Output** is `frame->output_w/h`,
+and the number the 640×360 minimum applies to. **Output** is `frame->output_w/h`,
 the image the game is about to present, which in this route is its swapchain
 image and therefore the size the shim can see. FSR 4 renders at a fixed 1920×1080
 internally and blits to whatever the output is. When the output is strictly smaller
