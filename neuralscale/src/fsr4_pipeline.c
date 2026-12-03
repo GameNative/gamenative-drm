@@ -1021,11 +1021,22 @@ static int run_fsr412_lite(WlFsr4Pipeline *p, VkCommandBuffer cb,
     uint32_t gpu_us = 0u, htp_us = 0u;
     uint64_t dispatches = 0u;
     const char *reason = NULL;
+    // The direct-out path needs the game image's format and usage; the registry the layer
+    // already keeps for every created image is the only place that knows them.
+    VkFormat dst_fmt = (VkFormat)frame->output.vk_format;
+    VkImageUsageFlags dst_usage = 0u;
+    {
+        VkFormat tf = VK_FORMAT_UNDEFINED;
+        if (wl_fsr4_lookup_image_info(p->vk.device, dst_img, &tf, NULL, NULL, &dst_usage) &&
+            dst_fmt == VK_FORMAT_UNDEFINED) {
+            dst_fmt = tf;
+        }
+    }
     int rc = wl_fsr412_lite_dispatch(p->fsr412_lite, cb, frame,
                                      src_img, src_fmt, cw, ch,
                                      dep_img, dep_fmt,
                                      mv_img, mv_fmt,
-                                     dst_img, ow, oh,
+                                     dst_img, dst_fmt, dst_usage, ow, oh,
                                      use_npu, npu_sync, sharpness,
                                      &used_npu, &gpu_us, &htp_us, &dispatches, &reason);
     if (rc == 2) {

@@ -129,7 +129,10 @@ upscaler for — `frame->render_w/h`, the resolution the game actually draws at,
 and the number the 640×360 minimum applies to. **Output** is `frame->output_w/h`,
 the image the game is about to present, which in this route is its swapchain
 image and therefore the size the shim can see. FSR 4 renders at a fixed 1920×1080
-internally and blits to whatever the output is. When the output is strictly smaller
+internally and blits to whatever the output is — except that when the output is
+exactly 1920×1080, the image advertises `STORAGE` and its format is one the final pass
+can store directly, `fsr412_lite.c` points that last pass at the game's image and the
+blit disappears entirely. When the output is strictly smaller
 than the render in both axes (`ow < rw && oh < rh`) the pipeline does not dispatch at
 all: it drops every backend's temporal history and blits straight to the output,
 reporting `no_upscale_needed`. Running the model there would cost the full 1080p
