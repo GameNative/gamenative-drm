@@ -369,6 +369,8 @@ static const char *api_source_name(uint32_t api) {
         case WLFSR4_API_FFX_DX12:  return "FSR 4 (DX12)";
         case WLFSR4_API_NGX_VK:    return "DLSS (Vulkan)";
         case WLFSR4_API_NGX_DX12:  return "DLSS (DX12)";
+        case WLFSR4_API_XESS_VK:   return "XeSS (Vulkan)";
+        case WLFSR4_API_XESS_DX12: return "XeSS (DX12)";
         case WLFSR4_API_FSR3_VK:   return "FSR 3 (Vulkan)";
         case WLFSR4_API_FSR3_DX12: return "FSR 3 (DX12)";
         case WLFSR4_API_FSR2_VK:   return "FSR 2 (Vulkan)";

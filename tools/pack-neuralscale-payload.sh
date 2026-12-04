@@ -86,11 +86,12 @@ build() { # <source> <def> <out> [extra ldflags]
     "$CC" $CF "$WIN/$src" "$WIN/$def" $extra -o "$STAGE/dll/$out"
 }
 build wl_ffx_bridge.c   wl_ffx_bridge.def        amd_fidelityfx_vk.dll     -lm
+build wl_xess_bridge.c  libxess.def              libxess.dll               -lm
 build wl_fsr23_bridge.c ffx_fsr3upscaler_x64.def ffx_fsr3upscaler_x64.dll  -lm
 build wl_fsr23_bridge.c ffx_fsr2_api_x64.def     ffx_fsr2_api_x64.dll      -lm
 build wl_ngx_bridge.c   nvngx.def                nvngx.dll                 -lm
 build wl_nvapi_shim.c   nvapi64.def              nvapi64.dll
-# The shipped aliases: byte-identical copies of the five binaries above.
+# The shipped aliases: byte-identical copies of the six binaries above.
 for a in amd_fidelityfx_dx12.dll amd_fidelityfx_upscaler_vk.dll \
          amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_loader_dx12.dll; do
     cp "$STAGE/dll/amd_fidelityfx_vk.dll" "$STAGE/dll/$a"

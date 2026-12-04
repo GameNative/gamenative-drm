@@ -66,7 +66,8 @@ enum {
     WLFSR4_API_FFX_DX12   = 2,
     WLFSR4_API_NGX_VK     = 3,
     WLFSR4_API_NGX_DX12   = 4,
-    // 5 and 6 are retired with the XeSS 3.0 bridge that produced them.
+    WLFSR4_API_XESS_VK    = 5,
+    WLFSR4_API_XESS_DX12  = 6,
     WLFSR4_API_FSR3_VK    = 7,
     WLFSR4_API_FSR3_DX12  = 8,
     WLFSR4_API_FSR2_VK    = 9,
