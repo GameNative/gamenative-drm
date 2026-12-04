@@ -13,10 +13,6 @@ foreach ($alias in @("amd_fidelityfx_dx12.dll", "amd_fidelityfx_upscaler_vk.dll"
     Copy-Item -Force $ffxOut (Join-Path $outDir $alias)
 }
 
-Write-Host "Building Intel XeSS (libxess.dll) DX12 + Vulkan -> FSR 4 NPU bridge..."
-$xessOut = Join-Path $outDir "libxess.dll"
-& $cc @cflags "$srcDir\wl_xess_bridge.c" "$srcDir\libxess.def" -lm -o $xessOut
-
 Write-Host "Building AMD FSR 3 (ffx_fsr3upscaler_x64.dll) DX12 + Vulkan -> FSR 4 NPU bridge..."
 $fsr3Out = Join-Path $outDir "ffx_fsr3upscaler_x64.dll"
 & $cc @cflags "$srcDir\wl_fsr23_bridge.c" "$srcDir\ffx_fsr3upscaler_x64.def" -lm -o $fsr3Out

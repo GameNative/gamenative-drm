@@ -19,14 +19,15 @@ extern "C" {
 #define WLFSR4_MAILBOX_MAGIC        0x345253464E4C5755ULL /* "UWLNFSR4" */
 #define WLFSR4_DOORBELL_MAGIC       0x444246535234574CULL /* "LWR4SFBD" */
 #define WLFSR4_HELLO_MAGIC          0x48454C4F46535234ULL /* "4RSFOLEH" */
-#define WLFSR4_TELEMETRY_MAGIC      0x54454C4D46535234ULL /* "4RSFMLET" (XeSS 3.0 direct telemetry ping) */
 #define WLFSR4_PROTO_VERSION        3u
 #define WLFSR4_SLOTS                4u
 
 // Multi-backend IDs shared across Android Vulkan layer, Windows bridge DLLs, and Java/Kotlin UI
 enum {
     WL_FSR_BACKEND_FSR3_GPU        = 0, /* FSR 3.1 (GPU) */
-    WL_FSR_BACKEND_XESS3_GPU       = 1, /* XeSS 3.0 DP4a (GPU, official libxess.dll) */
+    // 1 carries no backend: it was XeSS 3.0, removed because its runtime is a closed binary
+    // that no version of this tree can build or verify. The values on either side keep their
+    // numbers, because the app, the bridges and the layer exchange these as integers.
     WL_FSR_BACKEND_FSR4_0_NPU      = 2, /* FSR 4.0.2 INT8 (Hexagon HTP NPU) */
     WL_FSR_BACKEND_FSR4_1_LITE_NPU = 3, /* FSR 4.1.2 Lite INT8 (Hexagon HTP NPU) */
     WL_FSR_BACKEND_FSR4_1_FULL_NPU = 4, /* FSR 4.1.1 Full INT8 (Hexagon HTP NPU) */
@@ -56,7 +57,7 @@ enum {
 #define WLFSR4_FLAG_SHARPEN         (1u << 5)
 #define WLFSR4_FLAG_MV_JITTERED     (1u << 6)
 #define WLFSR4_FLAG_AUTO_EXPOSURE   (1u << 7)
-#define WLFSR4_FLAG_XESS_FALLBACK   (1u << 8) /* Bridge fell back from XeSS 3.0 -> request FSR 3.1 GPU */
+// (1u << 8) is retired: it asked for an FSR 3.1 rescue when the closed XeSS 3.0 runtime failed.
 
 // Source API tag (for logging & heuristics)
 enum {
@@ -65,8 +66,7 @@ enum {
     WLFSR4_API_FFX_DX12   = 2,
     WLFSR4_API_NGX_VK     = 3,
     WLFSR4_API_NGX_DX12   = 4,
-    WLFSR4_API_XESS_VK    = 5,
-    WLFSR4_API_XESS_DX12  = 6,
+    // 5 and 6 are retired with the XeSS 3.0 bridge that produced them.
     WLFSR4_API_FSR3_VK    = 7,
     WLFSR4_API_FSR3_DX12  = 8,
     WLFSR4_API_FSR2_VK    = 9,
@@ -152,7 +152,6 @@ typedef struct WlFsr4Mailbox {
     volatile uint32_t last_status;    /* 0=ok, 1=fallback-blit, 2=error */
     volatile uint64_t live_ctrl;      /* WLFSR4_CTRL_* packed live control synced from Android UI */
     volatile uint32_t last_gpu_us;    /* last GPU upscaler execution time in microseconds */
-    volatile uint32_t tele_gpu_us;    /* bridge-reported XeSS 3.0 GPU/CPU time (us) on TELEMETRY ping */
     uint64_t reserved[6];
     WlFsr4FrameDesc slots[WLFSR4_SLOTS];
 } WlFsr4Mailbox;

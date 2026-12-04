@@ -51,9 +51,8 @@ backends are unavailable and the session runs the GPU class.
 
 The Windows bridge DLLs the application ships are built from sources vendored in
 `neuralscale/win/` (`wl_ffx_bridge.c`, `wl_fsr23_bridge.c`, `wl_ngx_bridge.c`,
-`wl_nvapi_shim.c`, `wl_xess_bridge.c`, their headers, the `.def` files and
-`build_win_dlls.ps1`), which is the corresponding source GPL-3 requires to travel
-with those binaries.
+`wl_nvapi_shim.c`, their headers, the `.def` files and `build_win_dlls.ps1`), which
+is the corresponding source GPL-3 requires to travel with those binaries.
 
 GameNative's `THIRD_PARTY_NOTICES` records the same split.
 

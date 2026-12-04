@@ -14,7 +14,6 @@
 
 #include "wl_seam_client.h"
 #include "wl_vkd3d_interop.h"
-#include "wl_xess3_direct.h"
 
 typedef uint32_t NVSDK_NGX_Result;
 #define NVSDK_NGX_Result_Success                  0x00000001u
@@ -333,9 +332,6 @@ static int g_cs_ready = 0;
 static WlSeamClient g_vk_seam;
 static WlSeamClient g_dx12_seam;
 static WlID3D12DXVKInteropDevice1 *g_dx12_interop = NULL;
-static void *g_d3d12_dev = NULL;
-static WlXess3State g_vk_xess3;
-static WlXess3State g_dx12_xess3;
 static WlNgxParam *g_cap_param = NULL;
 static uint32_t g_next_handle_id = 1u;
 
@@ -489,7 +485,6 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_Init_ProjectID_Ext(const
 }
 __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_Shutdown(void) {
     ensure_cs(); EnterCriticalSection(&g_cs);
-    wl_xess3_destroy(&g_vk_xess3);
     wl_seam_destroy(&g_vk_seam);
     LeaveCriticalSection(&g_cs);
     return NVSDK_NGX_Result_Success;
@@ -589,9 +584,8 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX
     return NVSDK_NGX_Result_Success;
 }
 
-static void extract_ngx_vk_res(WlFsr4ImageRef *dst, wl_xess_vk_img_t *ximg, WlNgxParam *p, const char *k1, const char *k2, int is_depth) {
+static void extract_ngx_vk_res(WlFsr4ImageRef *dst, WlNgxParam *p, const char *k1, const char *k2, int is_depth) {
     memset(dst, 0, sizeof *dst);
-    if (ximg) memset(ximg, 0, sizeof *ximg);
     void *rp = NULL;
     if (!kv_get_p(p, k1, &rp) && k2) kv_get_p(p, k2, &rp);
     if (!rp) return;
@@ -604,18 +598,6 @@ static void extract_ngx_vk_res(WlFsr4ImageRef *dst, wl_xess_vk_img_t *ximg, WlNg
         dst->height = r->Resource.ImageViewInfo.Height;
         dst->vk_layout = r->ReadWrite ? 1u : (is_depth ? 4u : 5u); /* GENERAL or SHADER_READ_ONLY */
         dst->aspect = is_depth ? 2u : 1u;
-        if (ximg) {
-            ximg->imageView = r->Resource.ImageViewInfo.ImageView;
-            ximg->image     = r->Resource.ImageViewInfo.Image;
-            ximg->subresourceRange.aspectMask     = r->Resource.ImageViewInfo.SubresourceRange.aspectMask ? r->Resource.ImageViewInfo.SubresourceRange.aspectMask : (is_depth ? 2u : 1u);
-            ximg->subresourceRange.baseMipLevel   = r->Resource.ImageViewInfo.SubresourceRange.baseMipLevel;
-            ximg->subresourceRange.levelCount     = r->Resource.ImageViewInfo.SubresourceRange.levelCount ? r->Resource.ImageViewInfo.SubresourceRange.levelCount : 1u;
-            ximg->subresourceRange.baseArrayLayer = r->Resource.ImageViewInfo.SubresourceRange.baseArrayLayer;
-            ximg->subresourceRange.layerCount     = r->Resource.ImageViewInfo.SubresourceRange.layerCount ? r->Resource.ImageViewInfo.SubresourceRange.layerCount : 1u;
-            ximg->format    = r->Resource.ImageViewInfo.Format;
-            ximg->width     = r->Resource.ImageViewInfo.Width;
-            ximg->height    = r->Resource.ImageViewInfo.Height;
-        }
     }
 }
 
@@ -642,18 +624,17 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkComman
 
     WlFsr4FrameDesc f;
     memset(&f, 0, sizeof f);
-    wl_xess_vk_img_t x_col, x_dep, x_mv, x_out;
     f.api_source = WLFSR4_API_NGX_VK;
-    extract_ngx_vk_res(&f.color, &x_col, p, "Color", "#\x1e", 0);
-    if (!f.color.vk_image) extract_ngx_vk_res(&f.color, &x_col, p, "__ColorInput", NULL, 0);
-    extract_ngx_vk_res(&f.depth, &x_dep, p, "Depth", "#\x3d", 1);
-    extract_ngx_vk_res(&f.motion, &x_mv, p, "MotionVectors", "#\x27", 0);
-    if (!f.motion.vk_image) extract_ngx_vk_res(&f.motion, &x_mv, p, "__MVecInput", NULL, 0);
-    extract_ngx_vk_res(&f.output, &x_out, p, "Output", "#\x22", 0);
-    if (!f.output.vk_image) extract_ngx_vk_res(&f.output, &x_out, p, "__Output", NULL, 0);
-    extract_ngx_vk_res(&f.exposure, NULL, p, "ExposureTexture", NULL, 0);
-    extract_ngx_vk_res(&f.reactive, NULL, p, "DLSS.Input.Bias.Current.Color.Mask", NULL, 0);
-    if (!f.reactive.vk_image) extract_ngx_vk_res(&f.reactive, NULL, p, "FSR.reactive", NULL, 0);
+    extract_ngx_vk_res(&f.color, p, "Color", "#\x1e", 0);
+    if (!f.color.vk_image) extract_ngx_vk_res(&f.color, p, "__ColorInput", NULL, 0);
+    extract_ngx_vk_res(&f.depth, p, "Depth", "#\x3d", 1);
+    extract_ngx_vk_res(&f.motion, p, "MotionVectors", "#\x27", 0);
+    if (!f.motion.vk_image) extract_ngx_vk_res(&f.motion, p, "__MVecInput", NULL, 0);
+    extract_ngx_vk_res(&f.output, p, "Output", "#\x22", 0);
+    if (!f.output.vk_image) extract_ngx_vk_res(&f.output, p, "__Output", NULL, 0);
+    extract_ngx_vk_res(&f.exposure, p, "ExposureTexture", NULL, 0);
+    extract_ngx_vk_res(&f.reactive, p, "DLSS.Input.Bias.Current.Color.Mask", NULL, 0);
+    if (!f.reactive.vk_image) extract_ngx_vk_res(&f.reactive, p, "FSR.reactive", NULL, 0);
 
     uint64_t u = 0;
     if (kv_get_u(p, "DLSS.Input.Color.Subrect.Base.X", &u)) f.color.subrect_x = (uint16_t)u;
@@ -700,17 +681,6 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkComman
     f.quality_mode = qm;
     if (qm == WLFSR4_QUALITY_ULTRA_PERF) f.preset_hint = WLFSR4_PRESET_ULTRAPERF;
 
-    int live_en = 1;
-    int live_backend = wl_seam_live_backend(&g_vk_seam, &live_en);
-    if (live_en && live_backend == WL_FSR_BACKEND_XESS3_GPU) {
-        if (wl_xess3_eval_vk(&g_vk_xess3, &g_vk_seam, cb, &f, &x_col, &x_dep, &x_mv, &x_out)) {
-            return NVSDK_NGX_Result_Success;
-        }
-        wl_xess3_tag_fallback(&g_vk_xess3, &f);
-    } else {
-        wl_xess3_on_inactive(&g_vk_xess3);
-    }
-
     int ok = wl_seam_dispatch_or_blit(&g_vk_seam, cb, &f);
     return ok ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail;
 }
@@ -722,7 +692,6 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature_C(VkComm
 static void dx12_ngx_attach(void *d3d12_dev) {
     ensure_cs();
     EnterCriticalSection(&g_cs);
-    if (d3d12_dev) g_d3d12_dev = d3d12_dev;
     if (!g_dx12_seam.ready && d3d12_dev) {
         if (!g_dx12_interop) g_dx12_interop = wl_query_vkd3d_interop(d3d12_dev);
         if (g_dx12_interop) {
@@ -757,10 +726,8 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_with_ProjectID(const
 }
 __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D12_Shutdown(void) {
     ensure_cs(); EnterCriticalSection(&g_cs);
-    wl_xess3_destroy(&g_dx12_xess3);
     wl_seam_destroy(&g_dx12_seam);
     if (g_dx12_interop) { g_dx12_interop->lpVtbl->Release(g_dx12_interop); g_dx12_interop = NULL; }
-    g_d3d12_dev = NULL;
     LeaveCriticalSection(&g_cs);
     return NVSDK_NGX_Result_Success;
 }
@@ -808,7 +775,6 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(void *cmd
     EnterCriticalSection(&g_cs);
     WlNgxFeature *feat = find_feat(h);
     WlID3D12DXVKInteropDevice1 *interop = g_dx12_interop;
-    void *d3d12_dev = g_d3d12_dev;
     int ready = g_dx12_seam.ready;
     int do_reset = 0;
     uint32_t feat_cf = 0, feat_pq = 0;
@@ -834,6 +800,7 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(void *cmd
     if (!f.motion.vk_image) res_mv = extract_ngx_dx12_res(interop, &f.motion, p, "__MVecInput", NULL, 0);
     void *res_out = extract_ngx_dx12_res(interop, &f.output, p, "Output", "#\x22", 0);
     if (!f.output.vk_image) res_out = extract_ngx_dx12_res(interop, &f.output, p, "__Output", NULL, 0);
+    (void)res_col; (void)res_dep; (void)res_mv; (void)res_out;
     extract_ngx_dx12_res(interop, &f.exposure, p, "ExposureTexture", NULL, 0);
     extract_ngx_dx12_res(interop, &f.reactive, p, "DLSS.Input.Bias.Current.Color.Mask", NULL, 0);
     if (!f.reactive.vk_image) extract_ngx_dx12_res(interop, &f.reactive, p, "FSR.reactive", NULL, 0);
@@ -882,17 +849,6 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(void *cmd
     f.quality_mode = qm;
     if (qm == WLFSR4_QUALITY_ULTRA_PERF) f.preset_hint = WLFSR4_PRESET_ULTRAPERF;
 
-    int live_en = 1;
-    int live_backend = wl_seam_live_backend(&g_dx12_seam, &live_en);
-    if (live_en && live_backend == WL_FSR_BACKEND_XESS3_GPU && d3d12_dev) {
-        if (wl_xess3_eval_d3d12(&g_dx12_xess3, &g_dx12_seam, interop, d3d12_dev, cmdList,
-                                &f, res_col, res_dep, res_mv, res_out)) {
-            return NVSDK_NGX_Result_Success;
-        }
-        wl_xess3_tag_fallback(&g_dx12_xess3, &f);
-    } else {
-        wl_xess3_on_inactive(&g_dx12_xess3);
-    }
 
     void *vk_cb = NULL;
     int ok = 0;

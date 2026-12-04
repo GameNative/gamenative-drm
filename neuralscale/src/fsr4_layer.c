@@ -148,8 +148,6 @@ typedef struct {
 
     WlVkDispatch disp;
     WlFsr4Pipeline *pipe;
-    WlGpuTimer xess_timer;
-    uint32_t xess_timer_slot;
 
     SeamBufEnt bufs[MAX_TRACK_BUF];
     int nbufs;
@@ -371,8 +369,6 @@ static const char *api_source_name(uint32_t api) {
         case WLFSR4_API_FFX_DX12:  return "FSR 4 (DX12)";
         case WLFSR4_API_NGX_VK:    return "DLSS (Vulkan)";
         case WLFSR4_API_NGX_DX12:  return "DLSS (DX12)";
-        case WLFSR4_API_XESS_VK:   return "XeSS (Vulkan)";
-        case WLFSR4_API_XESS_DX12: return "XeSS (DX12)";
         case WLFSR4_API_FSR3_VK:   return "FSR 3 (Vulkan)";
         case WLFSR4_API_FSR3_DX12: return "FSR 3 (DX12)";
         case WLFSR4_API_FSR2_VK:   return "FSR 2 (Vulkan)";
@@ -406,7 +402,6 @@ static const char *quality_mode_name(uint32_t qm, uint32_t rw, uint32_t ow) {
 static const char *backend_id_str(int backend) {
     switch (backend) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "fsr3_gpu";
-        case WL_FSR_BACKEND_XESS3_GPU:       return "xess3_gpu";
         case WL_FSR_BACKEND_FSR4_0_NPU:      return "fsr4_0_npu";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "fsr4_1_lite_npu";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "fsr4_1_full_npu";
@@ -420,7 +415,6 @@ static const char *backend_id_str(int backend) {
 static const char *backend_default_tag(int backend) {
     switch (backend) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "FSR3.1-GPU";
-        case WL_FSR_BACKEND_XESS3_GPU:       return "XeSS3-DP4a";
         case WL_FSR_BACKEND_FSR4_0_NPU:      return "FSR4.0-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "FSR4.1-Lite-NPU";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "FSR4.1-Full-NPU";
@@ -433,7 +427,6 @@ static const char *backend_default_tag(int backend) {
 static int parse_backend_str(const char *v) {
     if (!v || !*v) return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
     while (*v == ' ' || *v == '\t') v++;
-    if (!strncmp(v, "xess3", 5) || !strncmp(v, "xess", 4)) return WL_FSR_BACKEND_XESS3_GPU;
     if (!strncmp(v, "fsr4_1_lite_gpu", 15) || !strncmp(v, "412_lite_gpu", 12)) return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
     if (!strncmp(v, "sgsr2", 5) || !strncmp(v, "snapdragon", 10) || !strncmp(v, "gsr2", 4))
         return WL_FSR_BACKEND_SGSR2_GPU;
@@ -1284,7 +1277,6 @@ static VkResult VKAPI_CALL hook_vkCreateDevice(VkPhysicalDevice pd,
     #undef LOAD_V
 
     d->pipe = wl_fsr4_pipe_create(v);
-    wl_gpu_timer_init(&d->xess_timer, v);
 
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < MAX_DEVICES; i++) {
@@ -1314,7 +1306,6 @@ static void VKAPI_CALL hook_vkDestroyDevice(VkDevice device, const VkAllocationC
     }
     pthread_mutex_unlock(&g_mu);
     if (d) {
-        wl_gpu_timer_destroy(&d->xess_timer, &d->disp);
         if (d->pipe) wl_fsr4_pipe_destroy(d->pipe);
         if (d->DestroyDevice) d->DestroyDevice(device, pAllocator);
         free(d);
@@ -1456,7 +1447,7 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
     int is_marker = 0;
     if (d && dstOffset == 0 && dataSize == sizeof(WlFsr4DoorbellPayload) && pData) {
         const WlFsr4DoorbellPayload *pay = (const WlFsr4DoorbellPayload *)pData;
-        if (pay->magic == WLFSR4_DOORBELL_MAGIC || pay->magic == WLFSR4_HELLO_MAGIC || pay->magic == WLFSR4_TELEMETRY_MAGIC) {
+        if (pay->magic == WLFSR4_DOORBELL_MAGIC || pay->magic == WLFSR4_HELLO_MAGIC) {
             for (int i = 0; i < d->nbufs; i++) {
                 if (d->bufs[i].buf == dstBuffer && d->bufs[i].kind == 2) is_marker = 1;
                 if (d->bufs[i].kind == 1 && d->bufs[i].mapped) {
@@ -1482,32 +1473,6 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
                     (unsigned long long)wl_fsr4_pipe_caps(d->pipe), backend_id_str(live_ctrl.backend));
             return;
         }
-        if (pay->magic == WLFSR4_TELEMETRY_MAGIC) {
-            // Direct XeSS 3.0 DP4a execution telemetry ping from Windows bridge.
-            // seq == 0: bracket start (record GPU timestamp begin before xess*Execute)
-            // seq >  0: bracket end (record GPU timestamp end + update live HUD status)
-            if (pay->seq == 0u) {
-                d->xess_timer_slot = wl_gpu_timer_begin(&d->xess_timer, &d->disp, cb);
-                return;
-            }
-            static uint64_t g_xess_dispatches = 0;
-            uint64_t seq = pay->seq;
-            WlFsr4FrameDesc frame = mbox->slots[seq % WLFSR4_SLOTS];
-            wl_gpu_timer_end(&d->xess_timer, &d->disp, cb, d->xess_timer_slot);
-            uint32_t gpu_us = d->xess_timer.last_us;
-            if (gpu_us == 0u) gpu_us = __atomic_load_n(&mbox->tele_gpu_us, __ATOMIC_RELAXED);
-            g_xess_dispatches++;
-            __atomic_store_n(&mbox->last_gpu_us, gpu_us, __ATOMIC_RELAXED);
-            __atomic_store_n(&mbox->last_htp_us, 0u, __ATOMIC_RELAXED);
-            __atomic_store_n(&mbox->last_status, 0u, __ATOMIC_RELAXED);
-            __atomic_store_n(&mbox->ack, (seq & WLFSR4_ACK_SEQ_MASK) | WLFSR4_ACK_WORK_BIT, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&mbox->ack_count, 1u, __ATOMIC_RELAXED);
-            write_live_status(d->pipe, &live_ctrl, 1, 0, "XeSS3-DP4a",
-                              frame.api_source, frame.quality_mode,
-                              frame.render_w, frame.render_h, frame.output_w, frame.output_h,
-                              0, gpu_us, 0u, g_xess_dispatches, "ok_xess3_dp4a", 0);
-            return;
-        }
         uint64_t seq = pay->seq;
         WlFsr4FrameDesc frame = mbox->slots[seq % WLFSR4_SLOTS];
         WlFsrDispatchConfig dcfg;
@@ -1515,9 +1480,6 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
         dcfg.backend = live_ctrl.backend;
         dcfg.npu_sync = live_ctrl.npu_sync;
         dcfg.sharpness = live_ctrl.sharpness;
-        if (frame.flags & WLFSR4_FLAG_XESS_FALLBACK) {
-            dcfg.backend = WL_FSR_BACKEND_FSR3_GPU;
-        }
         WlFsrDispatchResult dres;
         memset(&dres, 0, sizeof dres);
         int rc = wl_fsr4_pipe_dispatch(d->pipe, cb, &frame, &dcfg, &dres);
@@ -1532,30 +1494,7 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
         __atomic_store_n(&mbox->ack, ack_val, __ATOMIC_RELEASE);
         __atomic_add_fetch(&mbox->ack_count, 1u, __ATOMIC_RELAXED);
         const char *tag = dres.backend_tag;
-        char xess_reason_buf[64];
         const char *reason_out = dres.reason ? dres.reason : "ok";
-        if (frame.flags & WLFSR4_FLAG_XESS_FALLBACK) {
-            tag = "FSR3.1-GPU (XeSS fallback)";
-            uint32_t stg = frame.pad[0];
-            int32_t  xrc = (int32_t)frame.pad[1];
-            static uint32_t g_last_xess_stg = 0u;
-            static int32_t  g_last_xess_rc  = 0;
-            switch (stg) {
-                case 1u: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_load_err_%d", xrc); break;
-                case 2u: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_proc_missing_%d", xrc); break;
-                case 3u: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_ctx_rc_%d", xrc); break;
-                case 4u: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_init_rc_%d", xrc); break;
-                case 5u: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_exec_rc_%d", xrc); break;
-                case 6u: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_handles_%d", xrc); break;
-                default: snprintf(xess_reason_buf, sizeof xess_reason_buf, "xess3_fallback_%u_%d", stg, xrc); break;
-            }
-            reason_out = xess_reason_buf;
-            if (stg != g_last_xess_stg || xrc != g_last_xess_rc) {
-                g_last_xess_stg = stg;
-                g_last_xess_rc = xrc;
-                F4_LOGW("XeSS 3.0 fallback -> FSR 3.1 GPU (%s)", xess_reason_buf);
-            }
-        }
         write_live_status(d->pipe, &live_ctrl, rc >= 1 ? 1 : 0, (rc == 2 && dres.npu_used) ? 1 : 0,
                           tag, frame.api_source, frame.quality_mode,
                           frame.render_w, frame.render_h, frame.output_w, frame.output_h,

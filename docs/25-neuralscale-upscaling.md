@@ -6,7 +6,7 @@ named debts in §5 rather than as gates.
 
 This is an **in-game DLL integration**, not an upscaler of ours and not
 gamescope's built-in one. The game keeps doing exactly what it does today — it
-asks for DLSS, FSR or XeSS at a render percentage it chose — and the DLLs
+asks for DLSS or FSR at a render percentage it chose — and the DLLs
 **substitute the algorithm behind that call**, running FSR 4 on the GPU or the
 Qualcomm NPU and writing into the image the game is about to present. It is not
 `-F fsr|nis|sgsr`, which resamples a finished composite after compositing and
@@ -26,7 +26,7 @@ halves have different portability:
 
 - `app/src/main/cpp/fsr4npu_win/` builds the Windows DLLs that do the
   intercepting: `amd_fidelityfx_vk.dll`, `amd_fidelityfx_dx12.dll`, `nvngx.dll`,
-  `nvapi64.dll`, the FSR 2/3 upscaler stubs and a XeSS bridge — all x86_64 PE,
+  `nvapi64.dll` and the FSR 2/3 upscaler stubs — all x86_64 PE,
   all loaded into the game's process through `WINEDLLPATH` + (as Wine builtins — §6.2)
   `WINEDLLOVERRIDES`. Guest-side; our stack cannot reach in and does not need to.
 - `app/src/main/cpp/fsr4npu/` builds **one** Android library,
@@ -87,8 +87,8 @@ the guest issues anyway, which is why it survives Wine, DXVK and vkd3d without
 any of them knowing it exists.
 
 The target image is the game's, not ours. `f.output` is filled from the FFX
-call's output resource (`wl_ffx_bridge.c:531`), from NGX's `"Output"`
-(`wl_ngx_bridge.c:652`), from XeSS's `pOutputTexture` (`wl_xess_bridge.c:799`).
+call's output resource (`wl_ffx_bridge.c:531`) or from NGX's `"Output"`
+(`wl_ngx_bridge.c:652`).
 That single fact is what §2 turns into.
 
 Because the layer reads the mailbox's control word at every doorbell, the backend
@@ -105,7 +105,6 @@ backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 | # | backend | where it runs | shape |
 |---|---|---|---|
 | 0 | FSR 3.1 | Adreno, compute | 3 passes (`fsr3_prepare`, `fsr3_accumulate`, `fsr3_rcas`), size-agnostic |
-| 1 | XeSS 3.0 DP4a | guest's own `libxess.dll` | passthrough, telemetry only |
 | 2 | FSR 4.0.2 INT8 | Hexagon HTP | 103-op U-Net, compiled on device by `libQnnHtpPrepare.so`, cached |
 | 3 | FSR 4.1.2 Lite INT8 | HTP or Adreno | 11 passes around a 31-op network, 27 392 B weights, 25 027 392 B scratch |
 | 4 | FSR 4.1.1 Full INT8 | HTP or Adreno | 28 passes, 20 880 256 B scratch |
@@ -115,8 +114,8 @@ backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 `FSR 4.1.1 Full (NPU)` is not a fourth model: without the external BananaNative
 v81 pack it runs 4.1.2 Lite on the NPU. The author's ranking, from his replies in
 the thread, puts 4.1.2 Lite NPU first for fidelity with no graphical issues, FSR
-3.1 second on cost/quality but still artifacty in some titles, XeSS third because
-it "tanks performance on some games", 4.1.1 Full GPU last.
+3.1 second on cost/quality but still artifacty in some titles, 4.1.1 Full GPU
+last.
 
 **SGSR 2 is the one backend with no fixed target.** Every FSR 4 path renders into
 1920×1080 internally and blits out, which is why a container of any other size
@@ -314,7 +313,7 @@ The two are at different stages and take different inputs:
 
 The seam does not add upscaling to a game. It **substitutes the algorithm behind
 the upscaler the game already calls**: the game still picks its render percentage
-and still asks for DLSS, FSR or XeSS, and what runs is FSR 4 on the GPU or the
+and still asks for DLSS or FSR, and what runs is FSR 4 on the GPU or the
 NPU. `-F` answers a different question — how to show a window that is not the
 panel's size — and would do its job identically whether the game upscaled well,
 upscaled badly, or never upscaled at all.
@@ -362,7 +361,7 @@ it badly.
 
 The corollary for scope: a title that calls no upscaler API gets nothing from
 this, and that boundary is hard. Titles on FSR 2 get MVs of insufficient quality.
-Titles on DLSS, FSR 3+ or XeSS are the target set.
+Titles on DLSS or FSR 3+ are the target set.
 
 ## 5. What can be settled without a device
 
@@ -457,8 +456,8 @@ Concretely, as adopted:
   compiled `.spv` at runtime from the staged directory, which the application
   populates from its own assets (§6.2).
 - `neuralscale/win/` — the Windows bridge DLLs' **sources** (`wl_ffx_bridge.c`,
-  `wl_fsr23_bridge.c`, `wl_ngx_bridge.c`, `wl_nvapi_shim.c`, `wl_xess_bridge.c`,
-  their headers, the five `.def` files and `build_win_dlls.ps1`), which the app
+  `wl_fsr23_bridge.c`, `wl_ngx_bridge.c`, `wl_nvapi_shim.c`, their headers, the
+  four `.def` files and `build_win_dlls.ps1`), which the app
   ships as prebuilt PEs. They are here because GPL-3 distributes a binary only
   alongside its corresponding source: the app carries the DLLs, and this is where
   they come from. Nothing in this repo compiles them — that is Windows, MinGW and
@@ -587,8 +586,8 @@ runs an upscaler.
   first, then `videoMemorySize` when it is off its default, else nothing, which
   leaves the driver's real heap sizes standing.
 - **The spoof tier is one axis with three settings**, not the fork's six modes:
-  `off` reports the device honestly (what a title that already calls FSR 2/3 or
-  XeSS needs — the bridge substitutes the algorithm, so a false vendor only risks
+  `off` reports the device honestly (what a title that already calls FSR 2/3
+  needs — the bridge substitutes the algorithm, so a false vendor only risks
   tripping a real NVIDIA or AMD path), `rtx` spoofs an RTX 2060 with
   `PROTON_ENABLE_NVAPI`/`DXVK_ENABLE_NVAPI` for a DLSS-only menu, and `rdna4`
   spoofs an RX 9070 XT plus `VKD3D_SHADER_MODEL=6_8` for a title that gates
@@ -601,7 +600,7 @@ The staged layout, which is the layer's own expectation and not ours:
 
 ```
 files/neuralscale/
-  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess     payload
+  dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*             payload
   fsr3_{prepare,accumulate,rcas}.spv                                       payload
   fsr4_builtin_{pre,post_a,post_b}.spv   fsr4_v07_i8.wpack                 payload
   fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_i8.wpack          payload
@@ -671,11 +670,9 @@ and all three `fsr4_builtin_*.spv`, every one of which `fsr412_lite.c` and
 `fsr4_builtin.c` open by relative path. Packing from the fork alone would have produced a
 payload that loads and then cannot find its shaders.
 
-Two binaries stay outside git and are resolved before packing: Intel's
-`wl_xess_official.dll` (78 MB, r4 deleted it and left `wl_xess3_direct.h` calling
-`LoadLibraryA`, which is upstream's `xess3_load_err_126`) and Qualcomm's QNN userspace plus
-the Hexagon skels. They are read from `neuralscale/assets-external/` first and from the fork
-second, and the packager refuses to run when neither has them.
+One set of binaries stays outside git and is resolved before packing: Qualcomm's QNN
+userspace and the Hexagon skels. They are read from `neuralscale/assets-external/` first and
+from the fork second, and the packager refuses to run when neither has them.
 
 ```
 neuralscale-20261130.1.tzst     66 536 201 B
@@ -689,19 +686,11 @@ without it would leave the feature silently off while looking configured. Reachi
 under `filesDir/gamescope/lib/`, as an earlier draft did, tied an in-game upscaler to an
 unrelated payload that the X11 route never installs.
 
-**The twelve bridge DLLs are built by the packager, not copied.** The fork's
+**The eleven bridge DLLs are built by the packager, not copied.** The fork's
 `assets/fsr4_bridge/` holds its own builds of those names, compiled before the
 `WINLATOR_FSR4_*` → `GN_FSR4_*` rename, so a payload carrying them would ignore every
 setting the app exports. The packager compiles `neuralscale/win/` with mingw, deriving
-the same twelve names (six binaries plus six aliases). Diffed against the fork: 12 of 13
-differ, which is the point; the one that is identical is Intel's runtime, below.
-
-The largest member is `dll/wl_xess_official.dll`, Intel's official XeSS 3.0 runtime at
-77.8 MB — 29 MB of the archive on its own. It is not dead weight: our `libxess.dll`
-façade `LoadLibraryA("wl_xess_official.dll")` at `wl_xess3_direct.h:149` when the
-`xess3` backend is selected, so it is the implementation behind that seam. It carries
-the Intel name rather than `libxess.dll` so it can coexist with the façade that
-intercepts that name.
+the same eleven names (five binaries plus six aliases).
 
 **Why one archive and not assets-in-APK plus a second NPU download.** The two halves are
 useless apart: a tree with shaders but no QNN runtime runs the GPU class and silently
@@ -716,7 +705,7 @@ for it to mirror:
 
 ```
 neuralscale-<version>.tzst
-  dll/                                  the six façades (twelve names) + wl_xess_official.dll
+  dll/                                  the five façades (eleven names)
   fsr3_{prepare,accumulate,rcas}.spv
   fsr4_builtin_{pre,post_a,post_b}.spv  fsr4_v07_i8.wpack
   fsr411_full/{performance,quality}/    pass-NN.spv + initializers.bin
@@ -814,7 +803,7 @@ Two consequences worth stating in the code, not just here:
 
 | item | source | notes |
 |---|---|---|
-| Backend choice | per-container **seed**, live override in-session | eight values, each the layer's own ID verbatim (`fsr3_gpu`, `xess3_gpu`, `fsr4_0_npu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. The NPU entries are offered only where the device can reach a FastRPC node; `fsr4_1_full_npu` additionally needs the BananaNative pack |
+| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`fsr3_gpu`, `fsr4_0_npu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. The NPU entries are offered only where the device can reach a FastRPC node; `fsr4_1_full_npu` additionally needs the BananaNative pack |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |
@@ -838,9 +827,9 @@ flipped back to off.
   game keeps the upscaler it ships, and nothing else in the session changes.
 - **D1 fails on Odin 3** — the only NPU-capable unit we own. Then this is a
   GPU-only feature, and its case rests on beating **the upscaler the game already
-  calls** (DLSS, FSR 2/3, XeSS) rather than on anything about gamescope: FSR 4
-  Lite on Adreno against a title's own XeSS is a much narrower win than against
-  nothing, and on some titles it is no win at all.
+  calls** (DLSS, FSR 2/3) rather than on anything about gamescope: FSR 4 Lite on
+  Adreno against a title's own FSR is a much narrower win than against nothing,
+  and on some titles it is no win at all.
 - **D3 and D5 both fail**: the seam never reaches the layer under our ICD and the
   explicit-layer route does not work either. That combination leaves no placement
   that is both functional and safe, and the feature stops at "installed, inert".
@@ -867,9 +856,6 @@ flipped back to off.
   exception, and only as a contingency.
 - An upscaler in the daemon. It has no Vulkan device and sees the composite after
   gamescope has scaled it.
-- XeSS 3.0 passthrough: a telemetry-only path in the studied commit — the guest's
-  own `libxess.dll` does the work, and the author's testing has it costing more
-  than it returns in some titles.
 - Driving the seam from DXVK or vkd3d. Neither exposes MVs, depth or jitter to
   anything below them.
 - Changing the present model, the ring, or the limiter to accommodate an

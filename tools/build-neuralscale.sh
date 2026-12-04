@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-neuralscale.sh — build libVkLayer_gamescope_npu.so: the FSR 4 / XeSS
+# build-neuralscale.sh — build libVkLayer_gamescope_npu.so: the FSR 4
 # upscaler layer the in-game bridges hand their frames to.
 #
 # Usage:

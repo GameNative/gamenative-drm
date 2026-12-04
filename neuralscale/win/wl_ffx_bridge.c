@@ -14,7 +14,6 @@
 
 #include "wl_seam_client.h"
 #include "wl_vkd3d_interop.h"
-#include "wl_xess3_direct.h"
 
 // ---- Official AMD FidelityFX API 2.0 ABI (verified from GPUOpen FidelityFX-SDK) ----
 typedef void    *ffxContext;
@@ -222,9 +221,7 @@ typedef struct WlFfxUpscaleCtx {
     int needs_reset;
     uint32_t create_flags;
     uint32_t max_rw, max_rh, max_ow, max_oh;
-    void *d3d12_dev;
     WlSeamClient seam;
-    WlXess3State xess3;
     WlID3D12DXVKInteropDevice1 *dx12_interop;
 } WlFfxUpscaleCtx;
 
@@ -333,7 +330,6 @@ __declspec(dllexport) ffxReturnCode_t ffxCreateContext(ffxContext *context, ffxA
                      bvk->deviceContext.vkDevice, bvk->deviceContext.vkDeviceProcAddr);
     } else if (bdx && bdx->device) {
         ctx->is_dx12 = 1;
-        ctx->d3d12_dev = bdx->device;
         ctx->dx12_interop = wl_query_vkd3d_interop(bdx->device);
         if (ctx->dx12_interop) {
             void *vk_inst = NULL, *vk_phys = NULL, *vk_dev = NULL;
@@ -351,7 +347,6 @@ __declspec(dllexport) ffxReturnCode_t ffxDestroyContext(ffxContext *context, con
     (void)memCb;
     if (!context || !*context) return FFX_API_RETURN_OK;
     WlFfxUpscaleCtx *ctx = (WlFfxUpscaleCtx *)(*context);
-    wl_xess3_destroy(&ctx->xess3);
     wl_seam_destroy(&ctx->seam);
     if (ctx->dx12_interop) {
         ctx->dx12_interop->lpVtbl->Release(ctx->dx12_interop);
@@ -541,20 +536,6 @@ __declspec(dllexport) ffxReturnCode_t ffxDispatch(ffxContext *context, const ffx
             fill_dx12_img_ref(ctx->dx12_interop, &f.output, &d->output, 0);
             fill_dx12_img_ref(ctx->dx12_interop, &f.reactive, &d->reactive, 0);
             fill_dx12_img_ref(ctx->dx12_interop, &f.exposure, &d->exposure, 0);
-
-            int live_en = 1;
-            int live_backend = wl_seam_live_backend(&ctx->seam, &live_en);
-            if (live_en && live_backend == WL_FSR_BACKEND_XESS3_GPU && ctx->d3d12_dev) {
-                if (wl_xess3_eval_d3d12(&ctx->xess3, &ctx->seam, ctx->dx12_interop,
-                                        ctx->d3d12_dev, d->commandList, &f,
-                                        d->color.resource, d->depth.resource,
-                                        d->motionVectors.resource, d->output.resource)) {
-                    continue;
-                }
-                wl_xess3_tag_fallback(&ctx->xess3, &f);
-            } else {
-                wl_xess3_on_inactive(&ctx->xess3);
-            }
 
             void *vk_cb = NULL;
             int ok = 0;

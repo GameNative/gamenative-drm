@@ -12,13 +12,11 @@
 #   $GNDRM_DIR/neuralscale/win/                     the twelve bridge DLLs, built here
 #   $GNDRM_DIR/neuralscale/assets/                  passes and weight packs, vendored here
 #   $NS_DIR/app/src/main/assets/fsr4/adsp/          the Hexagon skels (Qualcomm binaries)
-#   $NS_DIR/app/src/main/assets/fsr4_bridge/wl_xess_official.dll
 #   $NS_DIR/app/src/main/jniLibs/arm64-v8a/libQnn*.so
 #
 # The bridge DLLs are **built, not copied**. The fork ships its own builds of those
-# twelve names with the pre-rename `WINLATOR_FSR4_*` environment names, so a payload
-# carrying them would ignore every setting the app exports. Only Intel's runtime is
-# taken as a binary, because it is Intel's and cannot be rebuilt here.
+# names with the pre-rename `WINLATOR_FSR4_*` environment names, so a payload carrying
+# them would ignore every setting the app exports.
 #
 # Layout is flat at the root for the QNN runtime (it is dlopen'ed by path from the
 # layer, never through System.loadLibrary) with `adsp/` the one subdirectory kept:
@@ -88,53 +86,16 @@ build() { # <source> <def> <out> [extra ldflags]
     "$CC" $CF "$WIN/$src" "$WIN/$def" $extra -o "$STAGE/dll/$out"
 }
 build wl_ffx_bridge.c   wl_ffx_bridge.def        amd_fidelityfx_vk.dll     -lm
-build wl_xess_bridge.c  libxess.def              libxess.dll               -lm
 build wl_fsr23_bridge.c ffx_fsr3upscaler_x64.def ffx_fsr3upscaler_x64.dll  -lm
 build wl_fsr23_bridge.c ffx_fsr2_api_x64.def     ffx_fsr2_api_x64.dll      -lm
 build wl_ngx_bridge.c   nvngx.def                nvngx.dll                 -lm
 build wl_nvapi_shim.c   nvapi64.def              nvapi64.dll
-# The shipped aliases: byte-identical copies of the six binaries above.
+# The shipped aliases: byte-identical copies of the five binaries above.
 for a in amd_fidelityfx_dx12.dll amd_fidelityfx_upscaler_vk.dll \
          amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_loader_dx12.dll; do
     cp "$STAGE/dll/amd_fidelityfx_vk.dll" "$STAGE/dll/$a"
 done
 for a in _nvngx.dll nvngx_dlss.dll; do cp "$STAGE/dll/nvngx.dll" "$STAGE/dll/$a"; done
-
-# Intel's XeSS 3.0 runtime, taken as a binary: our libxess.dll LoadLibraryA's it when
-# the xess3 backend is selected (wl_xess3_direct.h:149), and it carries the Intel name
-# so it can coexist with the facade that intercepts libxess.dll.
-#
-# It cannot be built here and it is no longer in the fork — r4 removed all 78 MB of it in
-# cb3ae04 and left wl_xess3_direct.h still calling LoadLibraryA, which is why xess3 now
-# fails with xess3_load_err_126 upstream. Ours works, so the file has to survive somewhere:
-# assets-external/ holds it (gitignored), and a pre-r4 checkout still has it if that is all
-# that is on hand.
-XESS=""
-for cand in "$GD_DIR/neuralscale/assets-external/wl_xess_official.dll" \
-            "$NS_ASSETS/fsr4_bridge/wl_xess_official.dll"; do
-    if [ -f "$cand" ]; then XESS="$cand"; break; fi
-done
-if [ -z "$XESS" ]; then
-    cat >&2 <<EOF
-error: wl_xess_official.dll is missing.
-
-  Intel's XeSS 3.0 runtime is needed for the xess3 backend and cannot be built here.
-  Put it at $GD_DIR/neuralscale/assets-external/wl_xess_official.dll
-  or point NS_DIR at a Winlator-NeuralScale checkout older than r4, which still ships it.
-
-  Packing without it would produce a payload whose libxess.dll loads and then fails to
-  find its runtime, so this is a hard stop rather than a warning.
-EOF
-    exit 1
-fi
-# 77,795,704 B as shipped; a truncated copy is worse than a missing one because it looks
-# present until LoadLibraryA fails.
-XESS_BYTES="$(stat -c%s "$XESS")"
-if [ "$XESS_BYTES" -lt 70000000 ]; then
-    echo "error: $XESS is $XESS_BYTES B, expected ~77,795,704 B" >&2
-    exit 1
-fi
-cp "$XESS" "$STAGE/dll/"
 
 # ---- 2. Passes, weight packs, and the adsp skels -----------------------------
 # The passes and weight packs are staged from THIS repo, not from the fork: the layer

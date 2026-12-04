@@ -841,7 +841,6 @@ static const char *resolve_power_mode(void) {
 static const char *backend_display_name(int b) {
     switch (b) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "FSR3.1-GPU";
-        case WL_FSR_BACKEND_XESS3_GPU:       return "XeSS3-DP4a";
         case WL_FSR_BACKEND_FSR4_0_NPU:      return "FSR4.0-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "FSR4.1-Lite-NPU";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "FSR4.1-Full-NPU";
@@ -895,10 +894,6 @@ void wl_fsr4_pipe_diag(const WlFsr4Pipeline *p, const char **out_ahb, const char
             case WL_FSR_BACKEND_FSR3_GPU:
                 ahb = "gpu_only";
                 npu = wl_fsr3_gpu_is_ready(p->fsr3_gpu) ? "fsr3_gpu" : "standby";
-                break;
-            case WL_FSR_BACKEND_XESS3_GPU:
-                ahb = "gpu_only";
-                npu = "xess3_dp4a";
                 break;
             case WL_FSR_BACKEND_SGSR2_GPU:
                 ahb = "gpu_only";
@@ -1371,22 +1366,6 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
                                  dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
                                  sharpness, 1, "FSR3.1-GPU (SGSR2 fallback)", res->reason, res);
-    }
-
-    // -------------------------------------------------------------------------
-    // Backend 1: XeSS 3.0 DP4a (GPU)
-    // Direct XeSS 3.0 runs inside the Windows bridge via official wl_xess_official.dll
-    // and only sends a TELEMETRY ping to the layer. If a frame reaches here, either
-    // XeSS 3.0 failed to init (WLFSR4_FLAG_XESS_FALLBACK) or the game is using an API
-    // path that routes via the layer — fall back safely to FSR 3.1 GPU!
-    // -------------------------------------------------------------------------
-    if (backend == WL_FSR_BACKEND_XESS3_GPU || (frame->flags & WLFSR4_FLAG_XESS_FALLBACK)) {
-        const char *x_reason = (frame->flags & WLFSR4_FLAG_XESS_FALLBACK)
-                               ? "xess3_init_fallback_fsr3"
-                               : "xess3_layer_fallback_fsr3";
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (XeSS fallback)", x_reason, res);
     }
 
     // -------------------------------------------------------------------------
