@@ -36,6 +36,15 @@ enum {
     WL_FSR4_LITE_OUT_OFFSET    = 16687104u,
     WL_FSR4_LITE_SLOT_STRIDE   = 25030656u,
     WL_FSR4_LITE_AHB_BYTES     = 2u * WL_FSR4_LITE_SLOT_STRIDE,
+
+    // AMD FSR 4.1.1 Full INT8 zero-copy AHB layout (4096-byte page-aligned):
+    //   slot 0: in at +0 (8342464 B), out at +8343552
+    //   slot 1: in at +16687104,       out at +25030656
+    WL_FSR411_FULL_IN_BYTES    = 8342464u,
+    WL_FSR411_FULL_OUT_BYTES   = 8342464u,
+    WL_FSR411_FULL_OUT_OFFSET  = 8343552u,
+    WL_FSR411_FULL_SLOT_STRIDE = 16687104u,
+    WL_FSR411_FULL_AHB_BYTES   = 2u * WL_FSR411_FULL_SLOT_STRIDE,
 };
 
 typedef struct wl_fsr4_qnn wl_fsr4_qnn;

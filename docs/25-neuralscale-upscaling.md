@@ -604,6 +604,7 @@ files/neuralscale/
   fsr3_{prepare,accumulate,rcas}.spv                                       payload
   fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_zc_{s8,i8}.wpack   payload
   fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin          payload
+  fsr411_full/performance/fsr411_full_zc_{s8,i8}.wpack                     payload
   libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so                     payload
   libQnnHtpV{79,81}Stub.so                                                 payload
   adsp/libQnnHtpV{79,81}Skel.so                                            payload
@@ -706,9 +707,9 @@ for it to mirror:
 neuralscale-<version>.tzst
   dll/                                  the six façades (twelve names)
   fsr3_{prepare,accumulate,rcas}.spv
-  fsr4_builtin_{pre,post_a,post_b}.spv  fsr4_v07_i8.wpack
   fsr411_full/{performance,quality}/    pass-NN.spv + initializers.bin
-  fsr412_lite/                          0000..0013.spv, weights.bin, wpack, npu pack/unpack
+  fsr411_full/performance/              fsr411_full_zc_{s8,i8}.wpack
+  fsr412_lite/                          0000..0013.spv, weights.bin, fsr412_lite_zc_{s8,i8}.wpack
   libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so
   libQnnHtpV{79,81}Stub.so
   adsp/libQnnHtpV{79,81}Skel.so

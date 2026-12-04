@@ -1291,6 +1291,7 @@ static void auto_note_result(WlFsr4Pipeline *p, int attempted_backend, int has_s
 
 void wl_fsr4_pipe_release_sync_events(WlFsr4Pipeline *p) {
     if (!p) return;
+    if (p->fsr411_full) wl_fsr411_full_gpu_release_sync_events(p->fsr411_full);
     if (p->fsr412_lite) wl_fsr412_lite_release_sync_events(p->fsr412_lite);
 }
 
@@ -1348,31 +1349,12 @@ void wl_fsr4_pipe_diag(const WlFsr4Pipeline *p, const char **out_ahb, const char
                 npu = p->fsr412_lite ? wl_fsr412_lite_npu_state(p->fsr412_lite) : "standby";
                 break;
             case WL_FSR_BACKEND_FSR4_1_FULL_NPU:
-                if (p->state > 0) {
-                    ahb = "zc";
-                    npu = "ready";
-                } else if (p->fsr412_lite) {
-                    ahb = p->vk.has_ext_ahb ? "zc" : "staging";
-                    npu = wl_fsr412_lite_npu_state(p->fsr412_lite);
-                } else {
-                    ahb = p->vk.has_ext_ahb ? "zc_avail" : "staging_avail";
-                    npu = "standby";
-                }
+                ahb = p->vk.has_ext_ahb ? "zc" : "staging";
+                npu = p->fsr411_full ? wl_fsr411_full_gpu_npu_state(p->fsr411_full) : "standby";
                 break;
             default:
-                if (p->state > 0) {
-                    ahb = "zc";
-                    npu = "ready";
-                } else {
-                    ahb = p->vk.has_ext_ahb ? "zc_avail" : "staging_avail";
-                    const char *dir = resolve_fsr4_dir();
-                    char cache_p[640], wpk_p[640];
-                    snprintf(cache_p, sizeof cache_p, "%s/v81/fsr4_v07_i8_cache.bin", dir);
-                    snprintf(wpk_p, sizeof wpk_p, "%s/fsr4_v07_i8.wpack", dir);
-                    if (access(cache_p, R_OK) == 0) npu = "cached";
-                    else if (access(wpk_p, R_OK) == 0) npu = "ready_to_compile";
-                    else npu = "no_pack";
-                }
+                ahb = p->vk.has_ext_ahb ? "zc" : "staging";
+                npu = p->fsr412_lite ? wl_fsr412_lite_npu_state(p->fsr412_lite) : "standby";
                 break;
         }
     }
@@ -1540,44 +1522,62 @@ static int run_fsr412_lite(WlFsr4Pipeline *p, VkCommandBuffer cb,
     return 0;
 }
 
-static int run_fsr411_full_gpu(WlFsr4Pipeline *p, VkCommandBuffer cb,
-                               const WlFsr4FrameDesc *frame,
-                               VkImage src_img, VkFormat src_fmt,
-                               VkImage dep_img, VkFormat dep_fmt,
-                               VkImage mv_img, VkFormat mv_fmt,
-                               VkImage dst_img, uint32_t ow, uint32_t oh,
-                               float sharpness,
-                               WlFsrDispatchResult *res) {
+static int run_fsr411_full(WlFsr4Pipeline *p, VkCommandBuffer cb,
+                           const WlFsr4FrameDesc *frame,
+                           VkImage src_img, VkFormat src_fmt,
+                           VkImage dep_img, VkFormat dep_fmt,
+                           VkImage mv_img, VkFormat mv_fmt,
+                           VkImage dst_img, uint32_t ow, uint32_t oh,
+                           int use_npu, int npu_sync, float sharpness,
+                           WlFsrDispatchResult *res) {
     if (!p->fsr411_full_tried) {
         p->fsr411_full_tried = 1;
-        p->fsr411_full = wl_fsr411_full_gpu_create(&p->vk, resolve_fsr4_dir());
+        p->fsr411_full = wl_fsr411_full_gpu_create(&p->vk, resolve_fsr4_dir(), resolve_power_mode());
     }
     if (!p->fsr411_full) {
-        res->reason = "missing_fsr411_full_gpu";
+        res->reason = "missing_fsr411_full";
         return 0;
     }
-    uint32_t gpu_us = 0u;
+    VkFormat dst_fmt = (VkFormat)frame->output.vk_format;
+    VkImageUsageFlags dst_usage = 0u;
+    {
+        VkFormat tf = VK_FORMAT_UNDEFINED;
+        if (wl_fsr4_lookup_image_info(p->vk.device, dst_img, &tf, NULL, NULL, &dst_usage) &&
+            dst_fmt == VK_FORMAT_UNDEFINED) {
+            dst_fmt = tf;
+        }
+    }
+    int used_npu = 0;
+    uint32_t gpu_us = 0u, htp_us = 0u;
     uint64_t dispatches = 0u;
     const char *reason = NULL;
     int rc = wl_fsr411_full_gpu_dispatch(p->fsr411_full, cb, frame,
                                          src_img, src_fmt,
                                          dep_img, dep_fmt,
                                          mv_img, mv_fmt,
-                                         dst_img, ow, oh,
-                                         sharpness,
-                                         &gpu_us, &dispatches, &reason);
+                                         (VkImage)(uintptr_t)frame->exposure.vk_image,
+                                         (VkFormat)frame->exposure.vk_format,
+                                         dst_img, dst_fmt, dst_usage, ow, oh,
+                                         use_npu, npu_sync, sharpness,
+                                         &used_npu, &gpu_us, &htp_us, &dispatches, &reason);
     if (rc == 2) {
         res->rc = 2;
-        res->npu_used = 0;
-        res->fallback_used = 0;
+        res->npu_used = used_npu;
+        res->fallback_used = (use_npu && !used_npu);
         res->gpu_us = gpu_us;
-        res->htp_us = 0u;
+        res->htp_us = htp_us;
         res->dispatches = dispatches;
-        res->backend_tag = "FSR4.1-Full-GPU";
-        res->reason = reason ? reason : "ok_fsr411_full_gpu";
+        if (used_npu) {
+            res->backend_tag = "FSR4.1-Full-NPU";
+        } else if (use_npu) {
+            res->backend_tag = "FSR4.1-Full-GPU (NPU warmup)";
+        } else {
+            res->backend_tag = "FSR4.1-Full-GPU";
+        }
+        res->reason = reason ? reason : (used_npu ? "ok_fsr411_full_npu" : "ok_fsr411_full_gpu");
         return 2;
     }
-    res->reason = reason ? reason : "fsr411_full_gpu_unavailable";
+    res->reason = reason ? reason : "fsr411_full_unavailable";
     return 0;
 }
 
@@ -1644,8 +1644,6 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
     if (!rw || !rh || !ow || !oh) return 0;
 
     VkImageLayout src_lay = frame->color.vk_layout ? (VkImageLayout)frame->color.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
-    VkImageLayout dep_lay = frame->depth.vk_layout ? (VkImageLayout)frame->depth.vk_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkImageLayout mv_lay  = frame->motion.vk_layout ? (VkImageLayout)frame->motion.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout dst_lay = frame->output.vk_layout ? (VkImageLayout)frame->output.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
 
     int force_bypass = cfg ? cfg->force_bypass : 0;
@@ -1806,9 +1804,9 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
     // Backend 6: FSR 4.1.1 Full INT8 (GPU DP4a) -> fallback Lite GPU -> FSR 3.1 GPU
     // -------------------------------------------------------------------------
     if (backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
-        if (run_fsr411_full_gpu(p, cb, frame, src_img, src_fmt,
-                                dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
-                                sharpness, res) == 2) {
+        if (run_fsr411_full(p, cb, frame, src_img, src_fmt,
+                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                            0 /* GPU */, 0, sharpness, res) == 2) {
             rc = 2;
             goto done;
         }
@@ -1827,6 +1825,33 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
     }
 
     // -------------------------------------------------------------------------
+    // Backend 4: FSR 4.1.1 Full INT8 (Hexagon HTP NPU) -> Lite NPU -> FSR 3.1 GPU
+    // Compiled only while WL_ENABLE_DEPRECATED_FSR411_FULL is 1: the retirement rewrites this id
+    // to Lite NPU at the top of the dispatch, so this arm is dead in a shipped build and exists
+    // so a future verification has the whole path rather than a hole.
+    // -------------------------------------------------------------------------
+    if (backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
+        if (run_fsr411_full(p, cb, frame, src_img, src_fmt,
+                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                            1 /* NPU */, npu_sync, sharpness, res) == 2) {
+            rc = 2;
+            goto done;
+        }
+        const char *full_npu_err = res->reason;
+        if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
+                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                            1 /* NPU */, npu_sync, sharpness, 1, "FSR4.1-Lite-NPU (fallback)", res) == 2) {
+            res->reason = full_npu_err;
+            rc = 2;
+            goto done;
+        }
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 1, "FSR3.1-GPU (fallback)", full_npu_err, res);
+        goto done;
+    }
+
+    // -------------------------------------------------------------------------
     // Backend 3: FSR 4.1.2 Lite INT8 (Hexagon HTP NPU) -> Lite GPU -> FSR 3.1 GPU
     // -------------------------------------------------------------------------
     if (backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU) {
@@ -1841,276 +1866,6 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
                                sharpness, 1, "FSR3.1-GPU (fallback)", res->reason, res);
         goto done;
     }
-
-    // -------------------------------------------------------------------------
-    // Backend 4: FSR 4.1.1 Full INT8 (Hexagon HTP NPU via optional BananaNative v81 pack)
-    // If external v81/nf4_k1h.bin is not installed on device, transparently falls back to:
-    //   FSR 4.1.2 Lite NPU -> FSR 4.1.2 Lite GPU -> FSR 3.1 GPU
-    // -------------------------------------------------------------------------
-    int banana_inputs_ok = (ow >= 640u && oh >= 360u && dep_img && mv_img &&
-                            rw >= 320u && rh >= 180u && rw <= F4_UW && rh <= F4_UH &&
-                            src_fmt != VK_FORMAT_UNDEFINED && dep_fmt != VK_FORMAT_UNDEFINED && mv_fmt != VK_FORMAT_UNDEFINED);
-    if (!banana_inputs_ok || !f4_ensure_ready(p, preset)) {
-        if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
-                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
-                            1 /* NPU */, npu_sync, sharpness, 1, NULL, res) == 2) {
-            rc = 2;
-            goto done;
-        }
-        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                               sharpness, 1, "FSR3.1-GPU (fallback)",
-                               !banana_inputs_ok ? "res_out_of_range" : (p->last_fail_reason[0] ? p->last_fail_reason : "missing_full_npu_pack"),
-                               res);
-        goto done;
-    }
-
-    VkImageView vcol = frame->color.vk_view ? (VkImageView)(uintptr_t)frame->color.vk_view
-                                            : get_cached_view(p, src_img, src_fmt, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView vdep = frame->depth.vk_view ? (VkImageView)(uintptr_t)frame->depth.vk_view
-                                            : get_cached_view(p, dep_img, dep_fmt, VK_IMAGE_ASPECT_DEPTH_BIT);
-    VkImageView vmv  = frame->motion.vk_view ? (VkImageView)(uintptr_t)frame->motion.vk_view
-                                             : get_cached_view(p, mv_img, mv_fmt, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!vcol || !vdep || !vmv) {
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (fallback)", "view_fail", res);
-    }
-    VkImageAspectFlags dep_bar_asp = depth_barrier_aspect(dep_fmt);
-
-    f4_preset *pr = &p->presets[preset];
-    int slot = (int)(p->frame_idx & 1u);
-    if (p->last_preset_slot[slot] != preset) {
-        write_buf_desc(p, slot, 30u, &pr->init_buf);
-        p->last_preset_slot[slot] = preset;
-    }
-
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    float dt_ms = p->last_ts.tv_sec ? (float)((now.tv_sec - p->last_ts.tv_sec) * 1e3 + (now.tv_nsec - p->last_ts.tv_nsec) / 1e6) : 1000.f / 30.f;
-    p->last_ts = now;
-    int first_imgs = !p->imgs_inited;
-    int reset = first_imgs || (frame->flags & WLFSR4_FLAG_RESET) || (p->last_preset >= 0 && p->last_preset != preset) || dt_ms > 250.f;
-    float pe = (isfinite(frame->pre_exposure) && frame->pre_exposure > 0.f) ? frame->pre_exposure : 1.f;
-    float jx = frame->jitter_x * env_float("GN_FSR4_JX", 1.0f);
-    float jy = frame->jitter_y * env_float("GN_FSR4_JY", 1.0f);
-    float mx = frame->mv_scale_x * env_float("GN_FSR4_MX", 1.0f) / (float)rw;
-    float my = frame->mv_scale_y * env_float("GN_FSR4_MY", 1.0f) / (float)rh;
-
-    f4_consts k;
-    memset(&k, 0, sizeof k);
-    k.inv_size[0] = 1.f / F4_UW; k.inv_size[1] = 1.f / F4_UH;
-    k.scale[0] = (float)F4_UW / (float)rw; k.scale[1] = (float)F4_UH / (float)rh;
-    k.inv_scale[0] = 1.f / k.scale[0]; k.inv_scale[1] = 1.f / k.scale[1];
-    k.jitter[0] = jx; k.jitter[1] = jy;
-    k.mv_scale[0] = mx; k.mv_scale[1] = my;
-    k.tex_size[0] = (float)F4_UW; k.tex_size[1] = (float)F4_UH;
-    k.max_render_size[0] = (float)rw; k.max_render_size[1] = (float)rh;
-    k.width = F4_UW; k.height = F4_UH;
-    k.reset = reset ? 1u : 0u;
-    k.width_lr = rw; k.height_lr = rh;
-    k.pre_exposure = pe;
-    k.previous_pre_exposure = (first_imgs || reset || p->prev_pre_exp <= 0.f) ? pe : p->prev_pre_exp;
-    // pass-28.spv skips inverse Mu-Law de-log if rcas_enabled != 0 (leaving grey log-space output)
-    k.rcas_enabled = 0u;
-    k.rcas_sharpness = 0.0f;
-    p->prev_pre_exp = pe;
-
-    uint32_t mips = 0;
-    for (uint32_t sz = rw > rh ? rw : rh; sz > 1u; sz >>= 1u) mips++;
-    if (mips > 12u) mips = 12u;
-    f4_spd spd = {mips, div_up(rw, 64u) * div_up(rh, 64u), {0, 0}, {1.f / (float)rw, 1.f / (float)rh}, pe, 0.f};
-
-    static const uint32_t k_div[17] = {2, 1, 2, 2, 4, 4, 4, 8, 8, 8, 4, 4, 2, 2, 1, 1, 1};
-    uint32_t tensors[17][4];
-    memset(tensors, 0, sizeof tensors);
-    for (int i = 0; i < 17; i++) {
-        tensors[i][0] = round_up(F4_UW, 8u) / k_div[i];
-        tensors[i][1] = round_up(F4_UH, 8u) / k_div[i];
-    }
-
-    uint8_t *cm = (uint8_t *)p->const_buf[slot].mapped;
-    memset(cm, 0, F4_CONST_BYTES);
-    memcpy(cm, &k, sizeof k);
-    memcpy(cm + 512, &spd, sizeof spd);
-    memcpy(cm + 1024, tensors, sizeof tensors);
-
-    write_img_desc(p, slot, 12u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_hist.view);
-    write_img_desc(p, slot, 13u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vmv);
-    write_img_desc(p, slot, 14u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vdep);
-    write_img_desc(p, slot, 15u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vcol);
-    write_img_desc(p, slot, 16u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_recurrent.view);
-    write_img_desc(p, slot, 29u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_exp_out.view);
-    write_img_desc(p, slot, 3u,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_reproj.view);
-
-    write_img_desc(p, slot, 66u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vcol);
-    write_img_desc(p, slot, 72u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_reproj.view);
-    write_img_desc(p, slot, 80u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_exp_out.view);
-    write_img_desc(p, slot, 52u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_hist.view);
-    write_img_desc(p, slot, 53u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_out.view);
-    write_img_desc(p, slot, 57u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_recurrent.view);
-
-    write_img_desc(p, slot, 90u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_exp_at.view);
-    write_img_desc(p, slot, 91u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_exp_mip.view);
-    write_img_desc(p, slot, 92u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_exp_out.view);
-    write_img_desc(p, slot, 93u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vcol);
-
-    if (first_imgs) {
-        VkClearColorValue zclr;
-        memset(&zclr, 0, sizeof zclr);
-        VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImage all_clr[7] = {p->img_hist.img, p->img_reproj.img, p->img_recurrent.img, p->img_out.img,
-                              p->img_exp_out.img, p->img_exp_at.img, p->img_exp_mip.img};
-        for (int i = 0; i < 7; i++) {
-            img_bar2(p, cb, all_clr[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            p->vk.CmdClearColorImage(cb, all_clr[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zclr, 1, &rng);
-        }
-        img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_exp_at.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_exp_mip.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        p->vk.CmdFillBuffer(cb, p->scratch_buf.buf, 0, VK_WHOLE_SIZE, 0u);
-        mem_bar2(p, cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-        p->imgs_inited = 1;
-    } else {
-        img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    }
-
-    img_bar2(p, cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, src_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    img_bar2(p, cb, dep_img, dep_bar_asp, dep_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    img_bar2(p, cb, mv_img, VK_IMAGE_ASPECT_COLOR_BIT, mv_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    bind_descs(p, cb, slot);
-
-    // Stage 0: Auto-exposure SPD
-    VkDeviceAddress spd_addr = p->const_buf[slot].addr + 512u;
-    uint32_t push_exp[4] = {(uint32_t)spd_addr, (uint32_t)(spd_addr >> 32), 90u, 93u};
-    p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->p_exp);
-    p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_exp);
-    p->vk.CmdDispatch(cb, div_up(rw, 64u), div_up(rh, 64u), 1u);
-    img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    // Stage 1: Preprocess / Reprojection -> writes INT8 tensor directly into zero-copy AHB slot
-    VkDeviceAddress const_addr = p->const_buf[slot].addr;
-    int busy = __atomic_load_n(&p->npu_busy_slot, __ATOMIC_ACQUIRE);
-    int feed_slot = (busy == slot) ? (slot ^ 1) : slot;
-    VkDeviceAddress in_addr = p->zc_buf.addr + (VkDeviceSize)feed_slot * WL_FSR4_TENSOR_BYTES;
-    uint32_t push_pre[6] = {(uint32_t)const_addr, (uint32_t)(const_addr >> 32), 0u, 12u, (uint32_t)in_addr, (uint32_t)(in_addr >> 32)};
-    p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->p_pre);
-    p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, push_pre);
-    p->vk.CmdDispatch(cb, div_up(F4_UW, 16u), div_up(F4_UH, 16u), 1u);
-
-    uint32_t seq32 = (uint32_t)(p->frame_idx + 1u);
-    mem_bar2(p, cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    if (p->vk.has_qf_foreign) {
-        buf_foreign_bar2(p, cb, p->zc_buf.buf, WL_FSR4_AHB_BYTES, p->vk.graphics_qf, VK_QUEUE_FAMILY_FOREIGN_EXT,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
-    }
-    p->vk.CmdFillBuffer(cb, p->retire_buf.buf, 0, 4u, seq32);
-    mem_bar2(p, cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-             VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-
-    // Wake HTP NPU worker asynchronously
-    pthread_mutex_lock(&p->work_mu);
-    p->pending_seq = seq32;
-    p->pending_slot = feed_slot;
-    p->pending_preset = preset;
-    pthread_cond_signal(&p->work_cv);
-    pthread_mutex_unlock(&p->work_mu);
-
-    // Stage 2: Postprocess + temporal accumulation from the freshest completed HTP output slot
-    int ready_slot = __atomic_load_n(&p->npu_ready_slot, __ATOMIC_ACQUIRE);
-    img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    int used_npu_output = 0;
-    if (ready_slot >= 0) {
-        if (p->vk.has_qf_foreign) {
-            buf_foreign_bar2(p, cb, p->zc_buf.buf, WL_FSR4_AHB_BYTES, VK_QUEUE_FAMILY_FOREIGN_EXT, p->vk.graphics_qf,
-                             VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        } else {
-            mem_bar2(p, cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        }
-
-        bind_descs(p, cb, slot);
-        VkDeviceAddress out_addr = p->zc_buf.addr + (VkDeviceSize)(2 + ready_slot) * WL_FSR4_TENSOR_BYTES;
-        uint32_t push_k2[6] = {(uint32_t)const_addr, (uint32_t)(const_addr >> 32), 51u, 63u, (uint32_t)out_addr, (uint32_t)(out_addr >> 32)};
-        p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->p_k2);
-        p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, push_k2);
-        p->vk.CmdDispatch(cb, div_up(F4_UW, 32u), div_up(F4_UH, 32u), 1u);
-
-        img_bar2(p, cb, p->img_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        img_bar2(p, cb, dst_img, VK_IMAGE_ASPECT_COLOR_BIT, dst_lay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-
-        VkImageBlit blit = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{0, 0, 0}, {(int32_t)F4_UW, (int32_t)F4_UH, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}},
-        };
-        VkFilter filt = (ow == F4_UW && oh == F4_UH) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-        p->vk.CmdBlitImage(cb, p->img_out.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filt);
-
-        img_bar2(p, cb, p->img_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, dst_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_lay,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-        used_npu_output = 1;
-    }
-
-    // Restore game input layouts
-    img_bar2(p, cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, src_lay,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    img_bar2(p, cb, dep_img, dep_bar_asp, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dep_lay,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    img_bar2(p, cb, mv_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mv_lay,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-
-    if (!used_npu_output) {
-        record_blit_fallback(p, cb, src_img, src_lay, rw, rh, dst_img, dst_lay, ow, oh);
-    }
-
-    p->last_preset = preset;
-    p->frame_idx++;
-    res->rc = used_npu_output ? 2 : 1;
-    res->npu_used = used_npu_output;
-    res->fallback_used = !used_npu_output;
-    res->htp_us = __atomic_load_n(&p->last_htp_us, __ATOMIC_RELAXED);
-    res->dispatches = __atomic_load_n(&p->npu_dispatches, __ATOMIC_RELAXED);
-    res->backend_tag = used_npu_output ? "FSR4.1-Full-NPU" : "FSR4.1-Full-NPU (warmup)";
-    res->reason = used_npu_output ? "ok" : "warmup";
-    rc = res->rc;
 
 done:
     // Automatic mode reports which backend it landed on, not just that it acted, so the HUD

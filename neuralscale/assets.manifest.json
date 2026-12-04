@@ -15,6 +15,16 @@
   "sha256": "13e276049ecc18eb7b53f6de1f76f58eb1a60c6f4251870f3647b20478b05710"
  },
  {
+  "path": "fsr411_full/performance/fsr411_full_zc_i8.wpack",
+  "bytes": 137424,
+  "sha256": "8d36bb959d23ede5bb409959736c0d0b718bae58b363779126c0235b0fd10f7c"
+ },
+ {
+  "path": "fsr411_full/performance/fsr411_full_zc_s8.wpack",
+  "bytes": 137256,
+  "sha256": "ef445437e3d48c64f993a60407183f675d05aadd82c7c29b93e61c53308ab28e"
+ },
+ {
   "path": "fsr411_full/performance/initializers.bin",
   "bytes": 131072,
   "sha256": "a54e552ff69a3f7199861417f7ae461d1f67f636ab532c6ec9d8ea5d2963735a"
