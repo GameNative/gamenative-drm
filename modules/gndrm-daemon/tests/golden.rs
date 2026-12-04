@@ -1527,6 +1527,36 @@ fn import_fb(d: &mut Device) -> (u32, u32, RawFd) {
     (handle, fb_id, fd)
 }
 
+/// `import_fb` with the framebuffer's modifier fields spelled out: the same
+/// geometry and format, registered as carrying `modifier` when `flags` says so.
+fn import_fb_with(d: &mut Device, flags: u32, modifier: [u64; 4]) -> (u32, u32, RawFd) {
+    let fd = memfd(1280 * 720 * 4);
+    let r = call_fd(
+        d,
+        DRM_IOCTL_PRIME_FD_TO_HANDLE,
+        &pod(&DrmPrimeHandle::default()),
+        fd,
+    );
+    let handle = pod_read::<DrmPrimeHandle>(&r.body).unwrap().handle;
+    let r = call(
+        d,
+        DRM_IOCTL_MODE_ADDFB2,
+        &pod(&DrmModeFbCmd2 {
+            width: 1280,
+            height: 720,
+            pixel_format: DRM_FORMAT_XBGR8888,
+            flags,
+            handles: [handle, 0, 0, 0],
+            pitches: [1280 * 4, 0, 0, 0],
+            offsets: [0; 4],
+            modifier,
+            ..Default::default()
+        }),
+    );
+    let fb_id = pod_read::<DrmModeFbCmd2>(&r.body).unwrap().fb_id;
+    (handle, fb_id, fd)
+}
+
 /// The full gamescope modeset commit (connector+CRTC+plane in one req).
 fn modeset_sets(d: &Device, blob: u32, fb: u32) -> Vec<(u32, u32, u64)> {
     let _ = d;
@@ -1762,6 +1792,51 @@ fn cursor_plane_rejects_a_full_size_rectangle() {
     // A cursor-sized rectangle goes through.
     let req = atomic_req(&cursor_sets(64, 64, 64, 64), DRM_MODE_ATOMIC_ALLOW_MODESET, 0);
     ok(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &req));
+
+    // SAFETY: caller's fds.
+    unsafe {
+        libc::close(fd1);
+        libc::close(fd2);
+    }
+}
+
+#[test]
+fn compressed_fb_is_refused_at_the_atomic_check() {
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_h1, linear_fb, fd1) = import_fb(&mut d);
+    // ADDFB2 keeps accepting a compressed framebuffer: its real allocation
+    // length is what the pool's length index needs to answer a later length-only
+    // scan-out request for the same image.
+    let (_h2, ubwc_fb, fd2) = import_fb_with(
+        &mut d,
+        DRM_MODE_FB_MODIFIERS,
+        [DRM_FORMAT_MOD_QCOM_COMPRESSED, 0, 0, 0],
+    );
+    assert_ne!(ubwc_fb, 0, "ADDFB2 refused a compressed framebuffer");
+
+    // The plane's IN_FORMATS names the layout, so libliftoff assigns the layer
+    // to it; the test is where that assignment has to die, so the frame takes
+    // the composite path that can publish it.
+    for flags in [
+        DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+        DRM_MODE_ATOMIC_ALLOW_MODESET,
+    ] {
+        let sets = modeset_sets(&d, blob, ubwc_fb);
+        is_err(
+            &call(&mut d, DRM_IOCTL_MODE_ATOMIC, &atomic_req(&sets, flags, 0)),
+            errno::EINVAL,
+        );
+    }
+
+    // The refusal is per framebuffer, not a poisoned plane: the LINEAR one
+    // still modesets and flips afterwards.
+    let sets = modeset_sets(&d, blob, linear_fb);
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(&sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+    ));
 
     // SAFETY: caller's fds.
     unsafe {
