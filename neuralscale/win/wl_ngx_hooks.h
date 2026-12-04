@@ -87,6 +87,9 @@ static PFN_RegCloseKey         o_RegCloseKey = NULL;
 
 static void wl_hook_log(const char *msg) {
     if (!msg) return;
+    OutputDebugStringA("[nvapi] ");
+    OutputDebugStringA(msg);
+    OutputDebugStringA("\n");
     HANDLE hf = CreateFileA("C:\\windows\\temp\\wl_fsr4_bridge.log",
                             FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -98,14 +101,36 @@ static void wl_hook_log(const char *msg) {
     }
 }
 
+// The guard is a depth, not a flag: a loader call made from a DllMain legitimately nests,
+// and a flag cannot tell nesting from a loop. Past the cap the hooks stop intercepting and
+// pass straight through, so a mistake costs a log line instead of the whole process.
+#define WL_HOOK_MAX_DEPTH 16
+
+static int wl_hook_depth(void) {
+    if (g_wl_tls_reent == TLS_OUT_OF_INDEXES) return 0;
+    return (int)(uintptr_t)TlsGetValue(g_wl_tls_reent);
+}
 static int wl_in_hook(void) {
-    return (g_wl_tls_reent != TLS_OUT_OF_INDEXES) && (TlsGetValue(g_wl_tls_reent) != NULL);
+    return wl_hook_depth() != 0;
 }
 static void wl_enter_hook(void) {
-    if (g_wl_tls_reent != TLS_OUT_OF_INDEXES) TlsSetValue(g_wl_tls_reent, (LPVOID)1);
+    if (g_wl_tls_reent == TLS_OUT_OF_INDEXES) return;
+    uintptr_t d = (uintptr_t)TlsGetValue(g_wl_tls_reent);
+    if (d < WL_HOOK_MAX_DEPTH) d++;
+    TlsSetValue(g_wl_tls_reent, (LPVOID)d);
 }
 static void wl_leave_hook(void) {
-    if (g_wl_tls_reent != TLS_OUT_OF_INDEXES) TlsSetValue(g_wl_tls_reent, NULL);
+    if (g_wl_tls_reent == TLS_OUT_OF_INDEXES) return;
+    uintptr_t d = (uintptr_t)TlsGetValue(g_wl_tls_reent);
+    if (d) d--;
+    TlsSetValue(g_wl_tls_reent, (LPVOID)d);
+}
+// Called only on the overflow path, where the file logger may be unsafe: OutputDebugString
+// takes no loader lock, and a static flag keeps the message to one line per process.
+static void wl_hook_log_depth(void) {
+    static volatile LONG once;
+    if (InterlockedExchange(&once, 1)) return;
+    OutputDebugStringA("[nvapi] hook depth cap reached; passing through\n");
 }
 
 static const WCHAR *wl_basename_w(const WCHAR *path) {
@@ -199,11 +224,17 @@ static void wl_patch_module_iat(HMODULE mod);
 
 // ---- Hook implementations ----
 static HMODULE WINAPI hk_LoadLibraryW(LPCWSTR lpName) {
+    if (wl_hook_depth() >= WL_HOOK_MAX_DEPTH) {
+        wl_hook_log_depth();
+        return o_LoadLibraryW ? o_LoadLibraryW(lpName) : NULL;
+    }
     if (!wl_in_hook() && lpName && wl_is_nvngx_core_w(lpName)) {
         wl_hook_log("[nvapi] hk_LoadLibraryW intercepted nvngx -> _nvngx.dll");
         return wl_load_our_nvngx();
     }
+    wl_enter_hook();
     HMODULE h = o_LoadLibraryW ? o_LoadLibraryW(lpName) : NULL;
+    wl_leave_hook();
     if (h && !wl_in_hook()) {
         wl_enter_hook();
         wl_patch_module_iat(h);
@@ -213,11 +244,17 @@ static HMODULE WINAPI hk_LoadLibraryW(LPCWSTR lpName) {
 }
 
 static HMODULE WINAPI hk_LoadLibraryA(LPCSTR lpName) {
+    if (wl_hook_depth() >= WL_HOOK_MAX_DEPTH) {
+        wl_hook_log_depth();
+        return o_LoadLibraryA ? o_LoadLibraryA(lpName) : NULL;
+    }
     if (!wl_in_hook() && lpName && wl_is_nvngx_core_a(lpName)) {
         wl_hook_log("[nvapi] hk_LoadLibraryA intercepted nvngx -> _nvngx.dll");
         return wl_load_our_nvngx();
     }
+    wl_enter_hook();
     HMODULE h = o_LoadLibraryA ? o_LoadLibraryA(lpName) : NULL;
+    wl_leave_hook();
     if (h && !wl_in_hook()) {
         wl_enter_hook();
         wl_patch_module_iat(h);
@@ -227,12 +264,18 @@ static HMODULE WINAPI hk_LoadLibraryA(LPCSTR lpName) {
 }
 
 static HMODULE WINAPI hk_LoadLibraryExW(LPCWSTR lpName, HANDLE hFile, DWORD dwFlags) {
+    if (wl_hook_depth() >= WL_HOOK_MAX_DEPTH) {
+        wl_hook_log_depth();
+        return o_LoadLibraryExW ? o_LoadLibraryExW(lpName, hFile, dwFlags) : NULL;
+    }
     if (!wl_in_hook() && lpName && wl_is_nvngx_core_w(lpName) &&
         !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
         wl_hook_log("[nvapi] hk_LoadLibraryExW intercepted nvngx -> _nvngx.dll");
         return wl_load_our_nvngx();
     }
+    wl_enter_hook();
     HMODULE h = o_LoadLibraryExW ? o_LoadLibraryExW(lpName, hFile, dwFlags) : NULL;
+    wl_leave_hook();
     if (h && !wl_in_hook() &&
         !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
         wl_enter_hook();
@@ -243,12 +286,18 @@ static HMODULE WINAPI hk_LoadLibraryExW(LPCWSTR lpName, HANDLE hFile, DWORD dwFl
 }
 
 static HMODULE WINAPI hk_LoadLibraryExA(LPCSTR lpName, HANDLE hFile, DWORD dwFlags) {
+    if (wl_hook_depth() >= WL_HOOK_MAX_DEPTH) {
+        wl_hook_log_depth();
+        return o_LoadLibraryExA ? o_LoadLibraryExA(lpName, hFile, dwFlags) : NULL;
+    }
     if (!wl_in_hook() && lpName && wl_is_nvngx_core_a(lpName) &&
         !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
         wl_hook_log("[nvapi] hk_LoadLibraryExA intercepted nvngx -> _nvngx.dll");
         return wl_load_our_nvngx();
     }
+    wl_enter_hook();
     HMODULE h = o_LoadLibraryExA ? o_LoadLibraryExA(lpName, hFile, dwFlags) : NULL;
+    wl_leave_hook();
     if (h && !wl_in_hook() &&
         !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
         wl_enter_hook();
@@ -440,6 +489,10 @@ static int wl_should_skip_module(HMODULE mod) {
         _wcsicmp(base, L"nvapi64.dll") == 0 ||
         _wcsicmp(base, L"_nvngx.dll") == 0 ||
         _wcsicmp(base, L"nvngx.dll") == 0 ||
+        _wcsicmp(base, L"nvngx_dlss.dll") == 0 ||
+        _wcsicmp(base, L"nvngx_dlssg.dll") == 0 ||
+        _wcsicmp(base, L"nvngx_dlssd.dll") == 0 ||
+        _wcsicmp(base, L"nvngx_deepdvc.dll") == 0 ||
         _wcsicmp(base, L"dxgi.dll") == 0 ||
         _wcsicmp(base, L"d3d12.dll") == 0 ||
         _wcsicmp(base, L"d3d12core.dll") == 0 ||
@@ -519,6 +572,16 @@ static void wl_install_ngx_hooks_once(void) {
     // RDR2 uses Arxan anti-tamper which terminates the game right after the loading screen
     // if its executable .text or IAT is modified. Rely cleanly on NGXCore registry keys +
     // EnableSignatureOverride ({41FCC608-...}=01) without touching RDR2.exe memory!
+    {
+        WCHAR seen[MAX_PATH] = {0};
+        GetModuleFileNameW(NULL, seen, MAX_PATH);
+        char seenA[MAX_PATH * 3];
+        WideCharToMultiByte(CP_UTF8, 0, seen, -1, seenA, sizeof seenA, NULL, NULL);
+        char line[sizeof seenA + 96];
+        snprintf(line, sizeof line, "[nvapi] install probe: exe=\"%s\" arxan=%d",
+                 seenA[0] ? seenA : "(none)", wl_is_arxan_protected_exe());
+        wl_hook_log(line);
+    }
     if (wl_is_arxan_protected_exe()) {
         wl_hook_log("[nvapi] Arxan-protected game detected (RDR2) — skipping IAT/.text patching");
         return;
