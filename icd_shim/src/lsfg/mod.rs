@@ -229,6 +229,9 @@ struct Live {
     vsync_anchor_ns: std::sync::atomic::AtomicU64,
     vsync_period_ns: std::sync::atomic::AtomicU32,
     vsync_lead_ns: std::sync::atomic::AtomicU32,
+    /// The period last written to the log, so the line is announced once per
+    /// change rather than once per note, and never while generation is off.
+    vsync_logged_ns: std::sync::atomic::AtomicU32,
 }
 
 static LIVE: Live = Live {
@@ -241,6 +244,7 @@ static LIVE: Live = Live {
     vsync_anchor_ns: std::sync::atomic::AtomicU64::new(0),
     vsync_period_ns: std::sync::atomic::AtomicU32::new(0),
     vsync_lead_ns: std::sync::atomic::AtomicU32::new(0),
+    vsync_logged_ns: std::sync::atomic::AtomicU32::new(0),
 };
 
 /// The last settings applied to this process, kept because a session opened
@@ -341,11 +345,16 @@ pub fn refresh_hz() -> u32 {
 /// Adopt the panel's latch grid from the daemon.
 pub fn apply_vsync(note: gndrm_uapi::wire::VsyncNote) {
     use std::sync::atomic::Ordering::Relaxed;
-    let had = LIVE.vsync_period_ns.load(Relaxed);
     LIVE.vsync_anchor_ns.store(note.anchor_ns, Relaxed);
     LIVE.vsync_period_ns.store(note.period_ns, Relaxed);
     LIVE.vsync_lead_ns.store(note.lead_ns, Relaxed);
-    if had != note.period_ns {
+    // The grid is adopted whether or not generation is on — the present path
+    // reads it either way — but the line describing it belongs to generation.
+    // Comparing against the period last logged rather than the last adopted
+    // keeps it while the setting is off and still prints once when the app
+    // turns generation on mid-session.
+    if LIVE.enabled.load(Relaxed) != 0 && LIVE.vsync_logged_ns.load(Relaxed) != note.period_ns {
+        LIVE.vsync_logged_ns.store(note.period_ns, Relaxed);
         crate::logf!("lsfg: panel grid period={}us lead={}us",
             note.period_ns / 1000,
             note.lead_ns / 1000);
