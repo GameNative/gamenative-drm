@@ -34,6 +34,7 @@ enum {
     WL_FSR_BACKEND_FSR4_1_LITE_GPU = 5, /* FSR 4.1.2 Lite INT8 (Adreno Vulkan DP4a GPU) */
     WL_FSR_BACKEND_FSR4_1_FULL_GPU = 6, /* FSR 4.1.1 Full INT8 (Adreno Vulkan DP4a GPU) */
     WL_FSR_BACKEND_SGSR2_GPU       = 7, /* Qualcomm Snapdragon GSR 2 (3-pass Adreno compute) */
+    WL_FSR_BACKEND_AUTO            = 8, /* Smart Automatic (30 s FPS/power/cap-aware + fault blacklist) */
 };
 
 // Packed live control bits written by the Vulkan layer into mailbox->live_ctrl

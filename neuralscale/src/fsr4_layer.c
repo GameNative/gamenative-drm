@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/system_properties.h>
 
 #include "fsr4_seam_proto.h"
 #include "fsr4_pipeline.h"
@@ -173,6 +174,56 @@ static int has_external_banana_pack(void) {
     char p[640];
     snprintf(p, sizeof p, "%s/1080/performance/pass-01-npu.spv", dir);
     return access(p, R_OK) == 0;
+}
+
+static int npu_pack_present(void) {
+    const char *dir = getenv("GN_FSR4_DIR");
+    if (!dir || !*dir) dir = getenv("DM_FSR4_DIR");
+    if (!dir || !*dir) dir = "/data/user/0/app.gamenative/files/neuralscale";
+    char p_skel81[640], p_skel79[640], p_wpk_s8[640], p_wpk_i8[640];
+    snprintf(p_skel81, sizeof p_skel81, "%s/adsp/libQnnHtpV81Skel.so", dir);
+    snprintf(p_skel79, sizeof p_skel79, "%s/adsp/libQnnHtpV79Skel.so", dir);
+    snprintf(p_wpk_s8, sizeof p_wpk_s8, "%s/fsr412_lite/fsr412_lite_zc_s8.wpack", dir);
+    snprintf(p_wpk_i8, sizeof p_wpk_i8, "%s/fsr412_lite/fsr412_lite_zc_i8.wpack", dir);
+    int has_skel = (access(p_skel81, R_OK) == 0 || access(p_skel79, R_OK) == 0);
+    int has_wpk  = (access(p_wpk_s8, R_OK) == 0 || access(p_wpk_i8, R_OK) == 0);
+    return (has_skel && has_wpk) ? 1 : 0;
+}
+
+// Whether this unit can run an HTP graph, asked of the SoC and not of the driver.
+//
+// The properties are read first on purpose: the guest reports an RTX 2060 or an RX 9070 XT
+// when the DLSS spoof is on, and the GPU name is the one signal that spoof rewrites. The
+// SoC is fixed hardware and the vendor string it sits in does not change with a container
+// setting. Only the two SoC families the pack ships skels for are claimed; everything else
+// falls to the GPU backends, which is what the ladder below expects.
+//
+// Cached after the first answer: neither half can change while the process lives.
+static int detect_supported_npu(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+
+    int is_elite_hw = 0;
+    char prop[PROP_VALUE_MAX];
+    const char *prop_keys[4] = { "ro.soc.model", "ro.board.platform", "ro.hardware.chipname", "ro.product.board" };
+    for (int i = 0; i < 4 && !is_elite_hw; i++) {
+        prop[0] = '\0';
+        if (__system_property_get(prop_keys[i], prop) > 0) {
+            if (strcasestr(prop, "sm8850") || strcasestr(prop, "sm8750") ||
+                strcasestr(prop, "canoe")  || !strcasecmp(prop, "sun")) {
+                is_elite_hw = 1;
+            }
+        }
+    }
+    if (!is_elite_hw && g_real_gpu_name[0] && strcasestr(g_real_gpu_name, "adreno")) {
+        if (strstr(g_real_gpu_name, "840") || strstr(g_real_gpu_name, "830")) {
+            is_elite_hw = 1;
+        }
+    }
+    if (!is_elite_hw) return cached;
+    cached = npu_pack_present();
+    return cached;
 }
 
 static uint8_t *scan_bytes_mask(uint8_t *base, size_t len, const uint8_t *pat, const uint8_t *mask, size_t plen) {
@@ -410,6 +461,7 @@ static const char *backend_id_str(int backend) {
         case WL_FSR_BACKEND_FSR4_1_LITE_GPU: return "fsr4_1_lite_gpu";
         case WL_FSR_BACKEND_FSR4_1_FULL_GPU: return "fsr4_1_full_gpu";
         case WL_FSR_BACKEND_SGSR2_GPU:       return "sgsr2_gpu";
+        case WL_FSR_BACKEND_AUTO:            return "auto";
         default:                             return "fsr4_1_lite_gpu";
     }
 }
@@ -422,6 +474,7 @@ static const char *backend_default_tag(int backend) {
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "FSR4.1-Full-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_GPU: return "FSR4.1-Lite-GPU";
         case WL_FSR_BACKEND_FSR4_1_FULL_GPU: return "FSR4.1-Full-GPU";
+        case WL_FSR_BACKEND_AUTO:            return "Auto";
         default:                             return "FSR4.1-Lite-GPU";
     }
 }
@@ -429,6 +482,7 @@ static const char *backend_default_tag(int backend) {
 static int parse_backend_str(const char *v) {
     if (!v || !*v) return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
     while (*v == ' ' || *v == '\t') v++;
+    if (!strncmp(v, "auto", 4)) return WL_FSR_BACKEND_AUTO;
     if (!strncmp(v, "fsr4_1_lite_gpu", 15) || !strncmp(v, "412_lite_gpu", 12)) return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
     if (!strncmp(v, "sgsr2", 5) || !strncmp(v, "snapdragon", 10) || !strncmp(v, "gsr2", 4))
         return WL_FSR_BACKEND_SGSR2_GPU;
@@ -446,6 +500,10 @@ typedef struct {
     int   backend;
     int   npu_sync;
     float sharpness;
+    int   fps_limit;
+    int   anti_throttle;
+    float thermal_headroom;
+    float batt_temp_c;
 } LiveCtrlState;
 
 static uint64_t pack_live_ctrl(const LiveCtrlState *c) {
@@ -461,7 +519,7 @@ static uint64_t pack_live_ctrl(const LiveCtrlState *c) {
 }
 
 static void read_live_ctrl(LiveCtrlState *out) {
-    static LiveCtrlState cached = { 1, -1, 0, -1.0f };
+    static LiveCtrlState cached = { 1, -1, 0, -1.0f, 0, 0, -1.0f, 0.0f };
     static uint64_t last_check_ms = 0;
     if (cached.backend < 0) {
         const char *env_b = getenv("GN_FSR4_BACKEND");
@@ -473,6 +531,15 @@ static void read_live_ctrl(LiveCtrlState *out) {
         cached.sharpness = (env_sh && *env_sh) ? (float)atof(env_sh) : 0.55f;
         if (cached.sharpness < 0.0f) cached.sharpness = 0.0f;
         if (cached.sharpness > 1.0f) cached.sharpness = 1.0f;
+        const char *env_fps = getenv("GN_FSR4_FPS_LIMIT");
+        int fl = (env_fps && *env_fps) ? atoi(env_fps) : 0;
+        if (fl < 0) fl = 0;
+        if (fl > 1000) fl = 1000;
+        cached.fps_limit = fl;
+        const char *env_at = getenv("GN_FSR4_ANTI_THROTTLE");
+        cached.anti_throttle = (env_at && (env_at[0] == '1' || !strcmp(env_at, "true") || !strcmp(env_at, "on"))) ? 1 : 0;
+        cached.thermal_headroom = -1.0f;
+        cached.batt_temp_c = 0.0f;
     }
     uint64_t now = layer_now_ms();
     if (now - last_check_ms >= 200ULL) {
@@ -499,6 +566,18 @@ static void read_live_ctrl(LiveCtrlState *out) {
                     } else if (strncmp(buf, "enabled=", 8) == 0) {
                         const char *v = buf + 8;
                         cached.enabled = !(v[0] == '0' || strncmp(v, "off", 3) == 0 || strncmp(v, "false", 5) == 0);
+                    } else if (strncmp(buf, "fps_limit=", 10) == 0) {
+                        int fl = atoi(buf + 10);
+                        if (fl < 0) fl = 0;
+                        if (fl > 1000) fl = 1000;
+                        cached.fps_limit = fl;
+                    } else if (strncmp(buf, "anti_throttle=", 14) == 0) {
+                        const char *v = buf + 14;
+                        cached.anti_throttle = (v[0] == '1' || strncmp(v, "true", 4) == 0 || strncmp(v, "on", 2) == 0) ? 1 : 0;
+                    } else if (strncmp(buf, "thermal_headroom=", 17) == 0) {
+                        cached.thermal_headroom = (float)atof(buf + 17);
+                    } else if (strncmp(buf, "batt_temp_c=", 12) == 0) {
+                        cached.batt_temp_c = (float)atof(buf + 12);
                     } else if (line_no == 0) {
                         if (strstr(buf, "0") || strstr(buf, "off") || strstr(buf, "false")) cached.enabled = 0;
                         else cached.enabled = 1;
@@ -1482,6 +1561,11 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
         dcfg.backend = live_ctrl.backend;
         dcfg.npu_sync = live_ctrl.npu_sync;
         dcfg.sharpness = live_ctrl.sharpness;
+        dcfg.fps_limit = live_ctrl.fps_limit;
+        dcfg.has_supported_npu = detect_supported_npu();
+        dcfg.anti_throttle = live_ctrl.anti_throttle;
+        dcfg.thermal_headroom = live_ctrl.thermal_headroom;
+        dcfg.batt_temp_c = live_ctrl.batt_temp_c;
         WlFsrDispatchResult dres;
         memset(&dres, 0, sizeof dres);
         int rc = wl_fsr4_pipe_dispatch(d->pipe, cb, &frame, &dcfg, &dres);
