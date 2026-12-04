@@ -6,7 +6,6 @@
 // buffer never deadlocks or stalls mid-recording.
 #define _GNU_SOURCE
 #include "fsr4_pipeline.h"
-#include "fsr4_builtin.h"
 #include "fsr412_lite.h"
 #include "fsr411_full_gpu.h"
 #include "fsr3_gpu.h"
@@ -28,6 +27,20 @@
 #define F4_LOGI(...) __android_log_print(ANDROID_LOG_INFO, F4_TAG, __VA_ARGS__)
 #define F4_LOGW(...) __android_log_print(ANDROID_LOG_WARN, F4_TAG, __VA_ARGS__)
 #define F4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, F4_TAG, __VA_ARGS__)
+
+// FSR 4.1.1 Full is retired: it ghosted badly enough that the fork's own author disabled it, and
+// its GPU half measured four times the Lite frame time on Adreno 830. The source stays buildable
+// and the backend numbers stay allocated, so a container that saved either Full mode lands on the
+// Lite backend of the same half rather than falling back to FSR 3.1.
+#define WL_ENABLE_DEPRECATED_FSR411_FULL 0
+
+// Smart Automatic tuning. The window is long on purpose: a decision made every couple of
+// seconds would swap backends while the game is still filling its caches, and every swap
+// costs a history reset. The cooldown after a downgrade is longer still, so a title that
+// dips once cannot climb back into the backend that just failed it.
+#define AUTO_EVAL_WINDOW_NS       30000000000LL
+#define AUTO_UPGRADE_COOLDOWN_NS  60000000000LL
+#define AUTO_MIN_FRAMES           180u
 
 enum {
     F4_UW            = 1920u,
@@ -110,8 +123,6 @@ struct WlFsr4Pipeline {
     char last_fail_reason[64];
 
     wl_fsr4_qnn *qnn;
-    WlFsr4Builtin *builtin;
-    int builtin_tried;
     WlFsr412Lite *fsr412_lite;
     int fsr412_lite_tried;
     WlFsr411FullGpu *fsr411_full;
@@ -124,6 +135,26 @@ struct WlFsr4Pipeline {
     int no_upscale;      // 1 while the last frame needed no enlargement (history was reset)
     f4_buf zc_buf;
     f4_buf retire_buf;   // 16-byte HOST_VISIBLE|COHERENT buffer written by GPU after pass-01
+
+    // Smart Automatic state. Everything here is guarded by auto_mu because the chooser runs
+    // from the dispatch path while the layer reads the result from another thread.
+    pthread_mutex_t auto_mu;
+    int      auto_inited;
+    int      auto_cur_backend;
+    int      auto_cur_npu_sync;
+    int      auto_last_fps_limit;
+    uint32_t auto_failed_mask;
+    int64_t  auto_win_ns;
+    uint32_t auto_win_frames;
+    uint64_t auto_win_gpu_us;
+    uint64_t auto_win_htp_us;
+    uint32_t auto_win_disp_n;
+    int64_t  auto_last_downgrade_ns;
+    int64_t  auto_cap_changed_ns;
+    int64_t  auto_last_disp_ns;
+    int64_t  auto_hot_since_ns;
+    int      auto_thermal_cooling;
+    char     auto_tag_buf[64];
 
     VkSampler sampler;
     VkDescriptorSetLayout dsl[4];
@@ -821,9 +852,17 @@ WlFsr4Pipeline *wl_fsr4_pipe_create(const WlVkDispatch *vk) {
     p->last_preset_slot[0] = p->last_preset_slot[1] = -1;
     p->npu_ready_slot = -1;
     p->npu_busy_slot = -1;
+    p->auto_cur_backend = WL_FSR_BACKEND_FSR3_GPU;
+    pthread_mutex_init(&p->auto_mu, NULL);
     pthread_mutex_init(&p->work_mu, NULL);
     pthread_cond_init(&p->work_cv, NULL);
     return p;
+}
+
+static int64_t pipe_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
 static const char *resolve_fsr4_dir(void) {
@@ -835,13 +874,12 @@ static const char *resolve_fsr4_dir(void) {
 
 static const char *resolve_power_mode(void) {
     const char *pwr = getenv("GN_FSR4_POWER");
-    return (pwr && *pwr) ? pwr : "turbo";
+    return (pwr && *pwr) ? pwr : "balanced";
 }
 
 static const char *backend_display_name(int b) {
     switch (b) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "FSR3.1-GPU";
-        case WL_FSR_BACKEND_XESS3_GPU:       return "XeSS3-DP4a";
         case WL_FSR_BACKEND_FSR4_0_NPU:      return "FSR4.0-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "FSR4.1-Lite-NPU";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "FSR4.1-Full-NPU";
@@ -851,9 +889,409 @@ static const char *backend_display_name(int b) {
     }
 }
 
+static void auto_reset_window_locked(WlFsr4Pipeline *p) {
+    p->auto_win_ns = 0;
+    p->auto_win_frames = 0;
+    p->auto_win_gpu_us = 0;
+    p->auto_win_htp_us = 0;
+    p->auto_win_disp_n = 0;
+}
+
+static int auto_allowed(const WlFsr4Pipeline *p, int backend, int has_supported_npu) {
+    if (p->auto_failed_mask & (1u << (uint32_t)backend)) return 0;
+#if !WL_ENABLE_DEPRECATED_FSR411_FULL
+    if (backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU ||
+        backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
+        return 0;
+    }
+#endif
+    if (backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU && !has_supported_npu) {
+        return 0;
+    }
+    if ((backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU || backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) &&
+        (!p->vk.has_desc_buf || !p->vk.has_mut_desc)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int auto_is_npu_backend(int backend) {
+    return backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU || backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+}
+
+// The chooser. Three rules shape it:
+//
+//  - It only decides on a 30-second average of active gameplay, never on a single frame, and
+//    it never decides at all until 180 real frames have gone by. A backend swap throws away
+//    the accumulated history, so a decision made too early costs more than it buys.
+//  - A backend that fails hard is blacklisted for the whole session. Without that, an NPU
+//    path that cannot initialise on this device would be retried every window and the
+//    session would oscillate between it and the fallback.
+//  - NPU is never chosen on a device without an HTP pack, whatever the frame times say.
+//
+// Frame timings come from the dispatch interval rather than from a present hook. That is the
+// path the fork falls back to on a process it cannot hook, and here it is the only one: there
+// is no Reflex-style pacer in this architecture to feed real present deltas.
+static void auto_select_backend(WlFsr4Pipeline *p, int fps_limit, int has_supported_npu,
+                                int anti_throttle, float thermal_headroom, float batt_temp_c,
+                                int *out_backend, int *out_npu_sync, int *out_thermal_cooling) {
+    int64_t now_ns = pipe_now_ns();
+    pthread_mutex_lock(&p->auto_mu);
+
+    if (p->auto_last_disp_ns > 0) {
+        int64_t dt = now_ns - p->auto_last_disp_ns;
+        if (dt > 1000000LL && dt < 500000000LL) {
+            p->auto_win_ns += dt;
+            p->auto_win_frames++;
+        }
+    }
+    p->auto_last_disp_ns = now_ns;
+
+    if (!p->auto_inited) {
+        p->auto_inited = 1;
+        p->auto_last_fps_limit = fps_limit;
+        auto_reset_window_locked(p);
+        if (has_supported_npu && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+            p->auto_cur_backend = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+            p->auto_cur_npu_sync = (fps_limit > 0 && fps_limit <= 45) ? 1 : 0;
+        } else if (has_supported_npu && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)) {
+            p->auto_cur_backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+            p->auto_cur_npu_sync = (fps_limit > 0 && fps_limit <= 45) ? 1 : 0;
+        } else {
+            p->auto_cur_backend = WL_FSR_BACKEND_FSR3_GPU;
+            p->auto_cur_npu_sync = 0;
+        }
+        F4_LOGI("Auto mode init: npu_cap=%d fps_cap=%d -> %s (sync=%d)",
+                has_supported_npu, fps_limit, backend_display_name(p->auto_cur_backend), p->auto_cur_npu_sync);
+    }
+
+    if (fps_limit != p->auto_last_fps_limit) {
+        p->auto_last_fps_limit = fps_limit;
+        p->auto_cap_changed_ns = now_ns;
+        auto_reset_window_locked(p);
+        if (auto_is_npu_backend(p->auto_cur_backend)) {
+            int want_sync = (fps_limit > 0 && fps_limit <= 45) ? 1 : 0;
+            if (want_sync != p->auto_cur_npu_sync) {
+                p->auto_cur_npu_sync = want_sync;
+                F4_LOGI("Auto mode cap=%d -> aligned %s Sync=%d",
+                        fps_limit, backend_display_name(p->auto_cur_backend), want_sync);
+            }
+        }
+    }
+
+    if (!auto_allowed(p, p->auto_cur_backend, has_supported_npu)) {
+        if (p->auto_cur_backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU &&
+            auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)) {
+            p->auto_cur_backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+            p->auto_cur_npu_sync = (fps_limit > 0 && fps_limit <= 45) ? 1 : 0;
+        } else if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu) && has_supported_npu) {
+            p->auto_cur_backend = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+            p->auto_cur_npu_sync = 0;
+        } else {
+            p->auto_cur_backend = WL_FSR_BACKEND_FSR3_GPU;
+            p->auto_cur_npu_sync = 0;
+        }
+        auto_reset_window_locked(p);
+    }
+
+    // Anti-throttling exists only in Automatic mode and only while the FPS is capped. Uncapped,
+    // the frame rate is already the thermal signal and dropping a backend would not lower the
+    // package's draw.
+    int thermal_armed = (fps_limit > 0 && anti_throttle != 0);
+    if (!thermal_armed) {
+        p->auto_hot_since_ns = 0;
+        p->auto_thermal_cooling = 0;
+    } else {
+        int has_headroom = (thermal_headroom >= 0.0f);
+        int is_hot = has_headroom
+                     ? (thermal_headroom >= 0.88f || batt_temp_c >= 43.0f)
+                     : (batt_temp_c >= 42.0f);
+        int is_severe = has_headroom
+                        ? (thermal_headroom >= 0.96f || batt_temp_c >= 43.8f)
+                        : (batt_temp_c >= 43.8f);
+        int is_cool = has_headroom
+                      ? (thermal_headroom <= 0.75f && (batt_temp_c <= 0.0f || batt_temp_c <= 40.5f))
+                      : (batt_temp_c > 0.0f && batt_temp_c <= 39.5f);
+
+        if (is_cool && p->auto_thermal_cooling) {
+            p->auto_thermal_cooling = 0;
+            p->auto_hot_since_ns = 0;
+            F4_LOGI("Auto anti-throttling cleared (cooled: headroom=%.2f batt=%.1fC) — upgrades re-enabled",
+                    thermal_headroom, batt_temp_c);
+        }
+
+        if (is_hot) {
+            if (p->auto_hot_since_ns == 0) {
+                p->auto_hot_since_ns = now_ns;
+            } else if ((now_ns - p->auto_hot_since_ns) >= AUTO_EVAL_WINDOW_NS) {
+                int cur = p->auto_cur_backend;
+                int next = cur;
+                if (cur == WL_FSR_BACKEND_FSR4_1_FULL_NPU || cur == WL_FSR_BACKEND_FSR4_1_FULL_GPU ||
+                    cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU || cur == WL_FSR_BACKEND_FSR4_1_LITE_GPU) {
+                    next = WL_FSR_BACKEND_FSR3_GPU;
+                } else if (cur == WL_FSR_BACKEND_FSR3_GPU && is_severe &&
+                           auto_allowed(p, WL_FSR_BACKEND_SGSR2_GPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_SGSR2_GPU;
+                }
+                if (next != cur) {
+                    F4_LOGI("Auto anti-throttling proactive cool (30s hot: headroom=%.2f batt=%.1fC cap=%d): %s -> %s",
+                            thermal_headroom, batt_temp_c, fps_limit,
+                            backend_display_name(cur), backend_display_name(next));
+                    p->auto_cur_backend = next;
+                    p->auto_cur_npu_sync = 0;
+                    p->auto_thermal_cooling = 1;
+                    p->auto_last_downgrade_ns = now_ns;
+                    p->auto_hot_since_ns = now_ns;
+                    auto_reset_window_locked(p);
+                }
+            }
+        } else {
+            p->auto_hot_since_ns = 0;
+        }
+    }
+
+    if (p->auto_win_ns >= AUTO_EVAL_WINDOW_NS && p->auto_win_frames >= AUTO_MIN_FRAMES) {
+        float avg_fps = (float)((double)p->auto_win_frames / ((double)p->auto_win_ns * 1e-9));
+        float avg_gpu_ms = p->auto_win_disp_n > 0
+                           ? (float)((double)p->auto_win_gpu_us / (double)p->auto_win_disp_n * 1e-3)
+                           : 0.0f;
+        float avg_htp_ms = p->auto_win_disp_n > 0
+                           ? (float)((double)p->auto_win_htp_us / (double)p->auto_win_disp_n * 1e-3)
+                           : 0.0f;
+        int can_upgrade = !p->auto_thermal_cooling &&
+                          ((p->auto_last_downgrade_ns == 0) ||
+                           ((now_ns - p->auto_last_downgrade_ns) >= AUTO_UPGRADE_COOLDOWN_NS));
+        int cur = p->auto_cur_backend;
+        int cur_sync = p->auto_cur_npu_sync;
+        int next = cur;
+        int next_sync = cur_sync;
+        int is_downgrade = 0;
+
+        if (fps_limit > 0) {
+            float cap = (float)fps_limit;
+            if (avg_fps < cap - 3.0f) {
+                if (cur == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
+                    if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                        next_sync = 0;
+                    } else if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+                        next_sync = 0;
+                    } else {
+                        next = WL_FSR_BACKEND_FSR3_GPU;
+                        next_sync = 0;
+                    }
+                    is_downgrade = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_FULL_NPU && cur_sync == 1) {
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
+                    if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+                        next_sync = 0;
+                    } else {
+                        next = WL_FSR_BACKEND_FSR3_GPU;
+                        next_sync = 0;
+                    }
+                    is_downgrade = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_GPU) {
+                    if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+                        next_sync = 0;
+                    } else {
+                        next = WL_FSR_BACKEND_FSR3_GPU;
+                    }
+                    is_downgrade = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU && cur_sync == 1) {
+                    next = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU) {
+                    next = WL_FSR_BACKEND_FSR3_GPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR3_GPU && avg_fps < cap - 4.0f &&
+                           auto_allowed(p, WL_FSR_BACKEND_SGSR2_GPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_SGSR2_GPU;
+                    is_downgrade = 1;
+                }
+            } else if (can_upgrade && avg_fps >= cap - 0.8f) {
+                float budget_ms = 1000.0f / cap;
+                if (cur == WL_FSR_BACKEND_SGSR2_GPU && avg_gpu_ms < 2.2f) {
+                    next = WL_FSR_BACKEND_FSR3_GPU;
+                } else if (cur == WL_FSR_BACKEND_FSR3_GPU) {
+                    if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu) && cap <= 45.0f) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+                        next_sync = 1;
+                    } else if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu) && cap <= 45.0f) {
+                        next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                        next_sync = 1;
+                    } else if (!has_supported_npu && cap <= 45.0f && avg_gpu_ms < 2.0f &&
+                               auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+                    }
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_GPU && !has_supported_npu && cap <= 35.0f &&
+                           avg_gpu_ms < 3.5f && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_GPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_GPU;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU && cur_sync == 0 && cap <= 45.0f &&
+                           (avg_gpu_ms + avg_htp_ms) < budget_ms * 0.40f) {
+                    next_sync = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU && cur_sync == 1 && cap <= 45.0f &&
+                           (avg_gpu_ms + avg_htp_ms) < budget_ms * 0.35f &&
+                           auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                    next_sync = 1;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_FULL_NPU && cur_sync == 0 && cap <= 45.0f &&
+                           (avg_gpu_ms + avg_htp_ms) < budget_ms * 0.45f) {
+                    next_sync = 1;
+                }
+            }
+        } else {
+            if (cur == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
+                if (avg_fps < 45.0f && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (avg_fps < 35.0f) {
+                    next = auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu)
+                           ? WL_FSR_BACKEND_FSR4_1_LITE_GPU : WL_FSR_BACKEND_FSR3_GPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                }
+            } else if (cur == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
+                if (cur_sync == 1 && avg_fps < 48.0f) {
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (avg_fps < 30.0f) {
+                    next = auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)
+                           ? WL_FSR_BACKEND_FSR4_1_LITE_NPU : WL_FSR_BACKEND_FSR3_GPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (can_upgrade && cur_sync == 0 && avg_fps >= 60.0f) {
+                    next_sync = 1;
+                }
+            } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_GPU) {
+                if (avg_fps < 42.0f && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (avg_fps < 32.0f) {
+                    next = WL_FSR_BACKEND_FSR3_GPU;
+                    is_downgrade = 1;
+                } else if (can_upgrade && !has_supported_npu && avg_fps >= 62.0f &&
+                           auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_GPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_GPU;
+                }
+            } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU) {
+                if (cur_sync == 1 && avg_fps < 45.0f) {
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (avg_fps < 27.0f) {
+                    next = WL_FSR_BACKEND_FSR3_GPU;
+                    next_sync = 0;
+                    is_downgrade = 1;
+                } else if (can_upgrade && avg_fps >= 52.0f &&
+                           auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                    next_sync = 0;
+                } else if (can_upgrade && avg_fps >= 56.0f &&
+                           auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+                    next_sync = 0;
+                }
+            } else if (cur == WL_FSR_BACKEND_FSR3_GPU) {
+                if (avg_fps < 24.0f && auto_allowed(p, WL_FSR_BACKEND_SGSR2_GPU, has_supported_npu)) {
+                    next = WL_FSR_BACKEND_SGSR2_GPU;
+                    is_downgrade = 1;
+                } else if (can_upgrade && avg_fps >= 44.0f) {
+                    if (avg_fps >= 54.0f && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
+                        next_sync = 0;
+                    } else if (auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_NPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+                        next_sync = 0;
+                    } else if (avg_fps >= 50.0f &&
+                               auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu)) {
+                        next = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+                    }
+                }
+            } else if (cur == WL_FSR_BACKEND_SGSR2_GPU) {
+                if (can_upgrade && avg_fps >= 38.0f) {
+                    next = WL_FSR_BACKEND_FSR3_GPU;
+                }
+            }
+        }
+
+        if (next != cur || next_sync != cur_sync) {
+            F4_LOGI("Auto mode 30s decision: avg=%.1f fps (cap=%d gpu=%.2fms npu=%.2fms) %s(s=%d) -> %s(s=%d)",
+                    avg_fps, fps_limit, avg_gpu_ms, avg_htp_ms,
+                    backend_display_name(cur), cur_sync, backend_display_name(next), next_sync);
+            p->auto_cur_backend = next;
+            p->auto_cur_npu_sync = next_sync;
+            if (is_downgrade) p->auto_last_downgrade_ns = now_ns;
+        }
+        auto_reset_window_locked(p);
+    }
+
+    *out_backend = p->auto_cur_backend;
+    *out_npu_sync = p->auto_cur_npu_sync;
+    if (out_thermal_cooling) *out_thermal_cooling = p->auto_thermal_cooling;
+    pthread_mutex_unlock(&p->auto_mu);
+}
+
+// A hard failure is one the backend will not recover from this session: an NPU path that
+// never reaches ready, or a GPU path that fell through to the blit. A backend still
+// compiling is not a failure — the graph build takes seconds and the fallback below it is
+// already drawing frames.
+static void auto_note_result(WlFsr4Pipeline *p, int attempted_backend, int has_supported_npu,
+                             const WlFsrDispatchResult *res) {
+    pthread_mutex_lock(&p->auto_mu);
+    p->auto_win_gpu_us += res->gpu_us;
+    p->auto_win_htp_us += res->htp_us;
+    p->auto_win_disp_n++;
+
+    int hard_fail = 0;
+    if (attempted_backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU) {
+        if (!res->npu_used) {
+            const char *st = p->fsr412_lite ? wl_fsr412_lite_npu_state(p->fsr412_lite) : "failed";
+            int is_compiling = (st && (!strcmp(st, "compiling") || !strcmp(st, "standby")));
+            if (!is_compiling || res->rc < 2 || !p->fsr412_lite || !wl_fsr412_lite_is_gpu_ready(p->fsr412_lite)) {
+                hard_fail = 1;
+            }
+        }
+    } else if (attempted_backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU ||
+               attempted_backend == WL_FSR_BACKEND_FSR4_1_LITE_GPU ||
+               attempted_backend == WL_FSR_BACKEND_SGSR2_GPU) {
+        if (res->rc < 2 || res->fallback_used) {
+            hard_fail = 1;
+        }
+    }
+
+    if (hard_fail && attempted_backend != WL_FSR_BACKEND_FSR3_GPU) {
+        if ((p->auto_failed_mask & (1u << (uint32_t)attempted_backend)) == 0u) {
+            p->auto_failed_mask |= (1u << (uint32_t)attempted_backend);
+            F4_LOGW("Auto mode permanently blacklisted %s for this session (reason=%s, mask=0x%x) — zero retry loops!",
+                    backend_display_name(attempted_backend),
+                    res->reason ? res->reason : "failed", p->auto_failed_mask);
+            if ((attempted_backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU ||
+                 attempted_backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU) &&
+                auto_allowed(p, WL_FSR_BACKEND_FSR4_1_LITE_GPU, has_supported_npu)) {
+                p->auto_cur_backend = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+                p->auto_cur_npu_sync = 0;
+            } else {
+                p->auto_cur_backend = WL_FSR_BACKEND_FSR3_GPU;
+                p->auto_cur_npu_sync = 0;
+            }
+            auto_reset_window_locked(p);
+        }
+    }
+    pthread_mutex_unlock(&p->auto_mu);
+}
+
 void wl_fsr4_pipe_release_sync_events(WlFsr4Pipeline *p) {
     if (!p) return;
-    if (p->builtin) wl_fsr4_builtin_release_sync_events(p->builtin);
+    if (p->fsr411_full) wl_fsr411_full_gpu_release_sync_events(p->fsr411_full);
     if (p->fsr412_lite) wl_fsr412_lite_release_sync_events(p->fsr412_lite);
 }
 
@@ -861,7 +1299,6 @@ void wl_fsr4_pipe_destroy(WlFsr4Pipeline *p) {
     if (!p) return;
     wl_fsr4_pipe_release_sync_events(p);
     if (p->vk.DeviceWaitIdle) p->vk.DeviceWaitIdle(p->vk.device);
-    if (p->builtin) { wl_fsr4_builtin_destroy(p->builtin); p->builtin = NULL; }
     if (p->fsr412_lite) { wl_fsr412_lite_destroy(p->fsr412_lite); p->fsr412_lite = NULL; }
     if (p->fsr411_full) { wl_fsr411_full_gpu_destroy(p->fsr411_full); p->fsr411_full = NULL; }
     if (p->fsr3_gpu) { wl_fsr3_gpu_destroy(p->fsr3_gpu); p->fsr3_gpu = NULL; }
@@ -878,7 +1315,6 @@ void wl_fsr4_pipe_destroy(WlFsr4Pipeline *p) {
 uint64_t wl_fsr4_pipe_caps(const WlFsr4Pipeline *p) {
     uint64_t c = 1u; // bit 0: layer alive
     if (p && (p->state > 0 ||
-              wl_fsr4_builtin_is_ready(p->builtin) ||
               wl_fsr412_lite_is_gpu_ready(p->fsr412_lite) ||
               wl_fsr411_full_gpu_is_ready(p->fsr411_full) ||
               wl_fsr3_gpu_is_ready(p->fsr3_gpu) ||
@@ -895,10 +1331,6 @@ void wl_fsr4_pipe_diag(const WlFsr4Pipeline *p, const char **out_ahb, const char
             case WL_FSR_BACKEND_FSR3_GPU:
                 ahb = "gpu_only";
                 npu = wl_fsr3_gpu_is_ready(p->fsr3_gpu) ? "fsr3_gpu" : "standby";
-                break;
-            case WL_FSR_BACKEND_XESS3_GPU:
-                ahb = "gpu_only";
-                npu = "xess3_dp4a";
                 break;
             case WL_FSR_BACKEND_SGSR2_GPU:
                 ahb = "gpu_only";
@@ -917,43 +1349,12 @@ void wl_fsr4_pipe_diag(const WlFsr4Pipeline *p, const char **out_ahb, const char
                 npu = p->fsr412_lite ? wl_fsr412_lite_npu_state(p->fsr412_lite) : "standby";
                 break;
             case WL_FSR_BACKEND_FSR4_1_FULL_NPU:
-                if (p->state > 0) {
-                    ahb = "zc";
-                    npu = "ready";
-                } else if (p->fsr412_lite) {
-                    ahb = p->vk.has_ext_ahb ? "zc" : "staging";
-                    npu = wl_fsr412_lite_npu_state(p->fsr412_lite);
-                } else {
-                    ahb = p->vk.has_ext_ahb ? "zc_avail" : "staging_avail";
-                    npu = "standby";
-                }
+                ahb = p->vk.has_ext_ahb ? "zc" : "staging";
+                npu = p->fsr411_full ? wl_fsr411_full_gpu_npu_state(p->fsr411_full) : "standby";
                 break;
             default:
-                if (p->state > 0) {
-                    ahb = "zc";
-                    npu = "ready";
-                } else if (p->builtin) {
-                    int st = wl_fsr4_builtin_state(p->builtin);
-                    if (st == 1) {
-                        ahb = wl_fsr4_builtin_is_staging(p->builtin) ? "staging" : "zc";
-                        npu = "ready";
-                    } else if (st == 0) {
-                        ahb = p->vk.has_ext_ahb ? "zc_pending" : "staging";
-                        npu = "compiling";
-                    } else {
-                        ahb = p->vk.has_ext_ahb ? "zc_failed" : "staging";
-                        npu = "failed";
-                    }
-                } else {
-                    ahb = p->vk.has_ext_ahb ? "zc_avail" : "staging_avail";
-                    const char *dir = resolve_fsr4_dir();
-                    char cache_p[640], wpk_p[640];
-                    snprintf(cache_p, sizeof cache_p, "%s/v81/fsr4_v07_i8_cache.bin", dir);
-                    snprintf(wpk_p, sizeof wpk_p, "%s/fsr4_v07_i8.wpack", dir);
-                    if (access(cache_p, R_OK) == 0) npu = "cached";
-                    else if (access(wpk_p, R_OK) == 0) npu = "ready_to_compile";
-                    else npu = "no_pack";
-                }
+                ahb = p->vk.has_ext_ahb ? "zc" : "staging";
+                npu = p->fsr412_lite ? wl_fsr412_lite_npu_state(p->fsr412_lite) : "standby";
                 break;
         }
     }
@@ -1121,90 +1522,62 @@ static int run_fsr412_lite(WlFsr4Pipeline *p, VkCommandBuffer cb,
     return 0;
 }
 
-static int run_fsr411_full_gpu(WlFsr4Pipeline *p, VkCommandBuffer cb,
-                               const WlFsr4FrameDesc *frame,
-                               VkImage src_img, VkFormat src_fmt,
-                               VkImage dep_img, VkFormat dep_fmt,
-                               VkImage mv_img, VkFormat mv_fmt,
-                               VkImage dst_img, uint32_t ow, uint32_t oh,
-                               float sharpness,
-                               WlFsrDispatchResult *res) {
+static int run_fsr411_full(WlFsr4Pipeline *p, VkCommandBuffer cb,
+                           const WlFsr4FrameDesc *frame,
+                           VkImage src_img, VkFormat src_fmt,
+                           VkImage dep_img, VkFormat dep_fmt,
+                           VkImage mv_img, VkFormat mv_fmt,
+                           VkImage dst_img, uint32_t ow, uint32_t oh,
+                           int use_npu, int npu_sync, float sharpness,
+                           WlFsrDispatchResult *res) {
     if (!p->fsr411_full_tried) {
         p->fsr411_full_tried = 1;
-        p->fsr411_full = wl_fsr411_full_gpu_create(&p->vk, resolve_fsr4_dir());
+        p->fsr411_full = wl_fsr411_full_gpu_create(&p->vk, resolve_fsr4_dir(), resolve_power_mode());
     }
     if (!p->fsr411_full) {
-        res->reason = "missing_fsr411_full_gpu";
+        res->reason = "missing_fsr411_full";
         return 0;
     }
-    uint32_t gpu_us = 0u;
+    VkFormat dst_fmt = (VkFormat)frame->output.vk_format;
+    VkImageUsageFlags dst_usage = 0u;
+    {
+        VkFormat tf = VK_FORMAT_UNDEFINED;
+        if (wl_fsr4_lookup_image_info(p->vk.device, dst_img, &tf, NULL, NULL, &dst_usage) &&
+            dst_fmt == VK_FORMAT_UNDEFINED) {
+            dst_fmt = tf;
+        }
+    }
+    int used_npu = 0;
+    uint32_t gpu_us = 0u, htp_us = 0u;
     uint64_t dispatches = 0u;
     const char *reason = NULL;
     int rc = wl_fsr411_full_gpu_dispatch(p->fsr411_full, cb, frame,
                                          src_img, src_fmt,
                                          dep_img, dep_fmt,
                                          mv_img, mv_fmt,
-                                         dst_img, ow, oh,
-                                         sharpness,
-                                         &gpu_us, &dispatches, &reason);
+                                         (VkImage)(uintptr_t)frame->exposure.vk_image,
+                                         (VkFormat)frame->exposure.vk_format,
+                                         dst_img, dst_fmt, dst_usage, ow, oh,
+                                         use_npu, npu_sync, sharpness,
+                                         &used_npu, &gpu_us, &htp_us, &dispatches, &reason);
     if (rc == 2) {
         res->rc = 2;
-        res->npu_used = 0;
-        res->fallback_used = 0;
-        res->gpu_us = gpu_us;
-        res->htp_us = 0u;
-        res->dispatches = dispatches;
-        res->backend_tag = "FSR4.1-Full-GPU";
-        res->reason = reason ? reason : "ok_fsr411_full_gpu";
-        return 2;
-    }
-    res->reason = reason ? reason : "fsr411_full_gpu_unavailable";
-    return 0;
-}
-
-static int run_fsr4_0_builtin_npu(WlFsr4Pipeline *p, VkCommandBuffer cb,
-                                  const WlFsr4FrameDesc *frame,
-                                  VkImage src_img, VkFormat src_fmt, uint32_t rw, uint32_t rh,
-                                  uint32_t cw, uint32_t ch,
-                                  VkImage dep_img, VkFormat dep_fmt,
-                                  VkImage mv_img, VkFormat mv_fmt,
-                                  VkImage dst_img, uint32_t ow, uint32_t oh,
-                                  int npu_sync, float sharpness,
-                                  WlFsrDispatchResult *res) {
-    if (ow < 640u || oh < 360u || rw < 320u || rh < 180u || src_fmt == VK_FORMAT_UNDEFINED) {
-        res->reason = "res_out_of_range";
-        return 0;
-    }
-    if (!p->builtin_tried) {
-        p->builtin_tried = 1;
-        p->builtin = wl_fsr4_builtin_create(&p->vk, resolve_fsr4_dir(), resolve_power_mode());
-    }
-    if (!p->builtin) {
-        res->reason = "missing_fsr4_builtin";
-        return 0;
-    }
-    uint32_t gpu_us = 0u, htp_us = 0u;
-    uint64_t dispatches = 0u;
-    const char *bi_reason = NULL;
-    int bi_rc = wl_fsr4_builtin_dispatch(p->builtin, cb, frame,
-                                         src_img, src_fmt, cw, ch,
-                                         dep_img, dep_fmt,
-                                         mv_img, mv_fmt,
-                                         dst_img, ow, oh,
-                                         npu_sync, sharpness,
-                                         &gpu_us, &htp_us, &dispatches, &bi_reason);
-    if (bi_rc == 2) {
-        res->rc = 2;
-        res->npu_used = 1;
-        res->fallback_used = 0;
+        res->npu_used = used_npu;
+        res->fallback_used = (use_npu && !used_npu);
         res->gpu_us = gpu_us;
         res->htp_us = htp_us;
         res->dispatches = dispatches;
-        res->backend_tag = "FSR4.0-NPU";
-        res->reason = bi_reason ? bi_reason : "ok_builtin";
+        if (used_npu) {
+            res->backend_tag = "FSR4.1-Full-NPU";
+        } else if (use_npu) {
+            res->backend_tag = "FSR4.1-Full-GPU (NPU warmup)";
+        } else {
+            res->backend_tag = "FSR4.1-Full-GPU";
+        }
+        res->reason = reason ? reason : (used_npu ? "ok_fsr411_full_npu" : "ok_fsr411_full_gpu");
         return 2;
     }
-    res->reason = bi_reason ? bi_reason : "compiling_npu_graph";
+    res->reason = reason ? reason : "fsr411_full_unavailable";
     return 0;
 }
 
@@ -1214,7 +1587,6 @@ static int run_fsr4_0_builtin_npu(WlFsr4Pipeline *p, VkCommandBuffer cb,
 static void reset_backends(WlFsr4Pipeline *p) {
     wl_fsr3_gpu_reset(p->fsr3_gpu);
     wl_sgsr2_gpu_reset(p->sgsr2_gpu);
-    wl_fsr4_builtin_reset(p->builtin);
     wl_fsr412_lite_reset(p->fsr412_lite);
     wl_fsr411_full_gpu_reset(p->fsr411_full);
 }
@@ -1272,25 +1644,60 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
     if (!rw || !rh || !ow || !oh) return 0;
 
     VkImageLayout src_lay = frame->color.vk_layout ? (VkImageLayout)frame->color.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
-    VkImageLayout dep_lay = frame->depth.vk_layout ? (VkImageLayout)frame->depth.vk_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkImageLayout mv_lay  = frame->motion.vk_layout ? (VkImageLayout)frame->motion.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout dst_lay = frame->output.vk_layout ? (VkImageLayout)frame->output.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
 
     int force_bypass = cfg ? cfg->force_bypass : 0;
-    int backend      = cfg ? cfg->backend : WL_FSR_BACKEND_FSR4_0_NPU;
+    int requested    = cfg ? cfg->backend : WL_FSR_BACKEND_AUTO;
     int npu_sync     = cfg ? cfg->npu_sync : 0;
+    int fps_limit    = cfg ? cfg->fps_limit : 0;
+    int has_npu      = cfg ? cfg->has_supported_npu : 0;
+    int anti_throttle = cfg ? cfg->anti_throttle : 0;
+    float thermal_headroom = cfg ? cfg->thermal_headroom : -1.0f;
+    float batt_temp_c = cfg ? cfg->batt_temp_c : 0.0f;
     float sharpness  = (cfg && cfg->sharpness >= 0.0f) ? cfg->sharpness
                      : ((frame->flags & WLFSR4_FLAG_SHARPEN) ? frame->sharpness : 0.55f);
     if (sharpness < 0.0f) sharpness = 0.0f;
     if (sharpness > 1.0f) sharpness = 1.0f;
 
-    // Live OFF switch from Winlator's in-game left sidebar
+    int is_auto = (requested == WL_FSR_BACKEND_AUTO);
+    int thermal_cooling = 0;
+    int backend = requested;
+
+    // Live OFF switch from Winlator's in-game left sidebar. Checked before the chooser runs, so a
+    // session the user has switched off accumulates no frames and makes no decisions.
     if (force_bypass) {
         record_blit_fallback(p, cb, src_img, src_lay, rw, rh, dst_img, dst_lay, ow, oh);
         res->rc = 1;
         res->backend_tag = "Off";
         res->reason = "bypass_off";
         return 1;
+    }
+
+    if (is_auto) {
+        auto_select_backend(p, fps_limit, has_npu, anti_throttle, thermal_headroom, batt_temp_c,
+                            &backend, &npu_sync, &thermal_cooling);
+    } else {
+#if !WL_ENABLE_DEPRECATED_FSR411_FULL
+        if (backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
+            backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+        } else if (backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
+            backend = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+        } else if (backend == WL_FSR_BACKEND_FSR4_0_NPU) {
+            backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+        }
+#endif
+        // A stored value can name a backend this build no longer serves. Everything unknown
+        // becomes FSR 3.1, except 4.0.2, which was superseded by Lite NPU rather than dropped.
+        if (backend != WL_FSR_BACKEND_FSR3_GPU &&
+            backend != WL_FSR_BACKEND_SGSR2_GPU &&
+            backend != WL_FSR_BACKEND_FSR4_1_LITE_NPU &&
+            backend != WL_FSR_BACKEND_FSR4_1_LITE_GPU &&
+            backend != WL_FSR_BACKEND_FSR4_1_FULL_NPU &&
+            backend != WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
+            backend = (backend == WL_FSR_BACKEND_FSR4_0_NPU)
+                      ? WL_FSR_BACKEND_FSR4_1_LITE_NPU
+                      : WL_FSR_BACKEND_FSR3_GPU;
+        }
     }
 
     // Strictly smaller in both axes: the model would run at full 1920x1080 cost and the
@@ -1347,14 +1754,16 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         preset = WL_FSR4_PRESET_ULTRAPERF;
     }
     res->preset = preset;
+    int rc = 0;
 
     // -------------------------------------------------------------------------
     // Backend 0: FSR 3.1 (GPU) — also serves as the safe fallback for all modes
     // -------------------------------------------------------------------------
     if (backend == WL_FSR_BACKEND_FSR3_GPU) {
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 0, "FSR3.1-GPU", NULL, res);
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 0, "FSR3.1-GPU", NULL, res);
+        goto done;
     }
 
     // -------------------------------------------------------------------------
@@ -1366,27 +1775,13 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         if (run_sgsr2_gpu(p, cb, frame, src_img, src_fmt,
                           dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
                           sharpness, 0, "SGSR2-GPU", res) == 2) {
-            return 2;
+            rc = 2;
+            goto done;
         }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (SGSR2 fallback)", res->reason, res);
-    }
-
-    // -------------------------------------------------------------------------
-    // Backend 1: XeSS 3.0 DP4a (GPU)
-    // Direct XeSS 3.0 runs inside the Windows bridge via official wl_xess_official.dll
-    // and only sends a TELEMETRY ping to the layer. If a frame reaches here, either
-    // XeSS 3.0 failed to init (WLFSR4_FLAG_XESS_FALLBACK) or the game is using an API
-    // path that routes via the layer — fall back safely to FSR 3.1 GPU!
-    // -------------------------------------------------------------------------
-    if (backend == WL_FSR_BACKEND_XESS3_GPU || (frame->flags & WLFSR4_FLAG_XESS_FALLBACK)) {
-        const char *x_reason = (frame->flags & WLFSR4_FLAG_XESS_FALLBACK)
-                               ? "xess3_init_fallback_fsr3"
-                               : "xess3_layer_fallback_fsr3";
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (XeSS fallback)", x_reason, res);
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 1, "FSR3.1-GPU (SGSR2 fallback)", res->reason, res);
+        goto done;
     }
 
     // -------------------------------------------------------------------------
@@ -1396,32 +1791,64 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
                             dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
                             0 /* GPU */, 0, sharpness, 0, NULL, res) == 2) {
-            return 2;
+            rc = 2;
+            goto done;
         }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (fallback)", res->reason, res);
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 1, "FSR3.1-GPU (fallback)", res->reason, res);
+        goto done;
     }
 
     // -------------------------------------------------------------------------
     // Backend 6: FSR 4.1.1 Full INT8 (GPU DP4a) -> fallback Lite GPU -> FSR 3.1 GPU
     // -------------------------------------------------------------------------
     if (backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
-        if (run_fsr411_full_gpu(p, cb, frame, src_img, src_fmt,
-                                dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
-                                sharpness, res) == 2) {
-            return 2;
+        if (run_fsr411_full(p, cb, frame, src_img, src_fmt,
+                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                            0 /* GPU */, 0, sharpness, res) == 2) {
+            rc = 2;
+            goto done;
         }
         const char *full_err = res->reason;
         if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
                             dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
                             0 /* GPU */, 0, sharpness, 1, "FSR4.1-Lite-GPU (fallback)", res) == 2) {
             res->reason = full_err;
-            return 2;
+            rc = 2;
+            goto done;
         }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (fallback)", full_err, res);
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 1, "FSR3.1-GPU (fallback)", full_err, res);
+        goto done;
+    }
+
+    // -------------------------------------------------------------------------
+    // Backend 4: FSR 4.1.1 Full INT8 (Hexagon HTP NPU) -> Lite NPU -> FSR 3.1 GPU
+    // Compiled only while WL_ENABLE_DEPRECATED_FSR411_FULL is 1: the retirement rewrites this id
+    // to Lite NPU at the top of the dispatch, so this arm is dead in a shipped build and exists
+    // so a future verification has the whole path rather than a hole.
+    // -------------------------------------------------------------------------
+    if (backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
+        if (run_fsr411_full(p, cb, frame, src_img, src_fmt,
+                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                            1 /* NPU */, npu_sync, sharpness, res) == 2) {
+            rc = 2;
+            goto done;
+        }
+        const char *full_npu_err = res->reason;
+        if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
+                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
+                            1 /* NPU */, npu_sync, sharpness, 1, "FSR4.1-Lite-NPU (fallback)", res) == 2) {
+            res->reason = full_npu_err;
+            rc = 2;
+            goto done;
+        }
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 1, "FSR3.1-GPU (fallback)", full_npu_err, res);
+        goto done;
     }
 
     // -------------------------------------------------------------------------
@@ -1431,292 +1858,26 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
                             dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
                             1 /* NPU */, npu_sync, sharpness, 0, NULL, res) == 2) {
-            return 2;
+            rc = 2;
+            goto done;
         }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (fallback)", res->reason, res);
+        rc = run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
+                               dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
+                               sharpness, 1, "FSR3.1-GPU (fallback)", res->reason, res);
+        goto done;
     }
 
-    // -------------------------------------------------------------------------
-    // Backend 2: FSR 4.0.2 INT8 (Hexagon HTP NPU) -> safe fallback to FSR 3.1 GPU
-    // -------------------------------------------------------------------------
-    if (backend == WL_FSR_BACKEND_FSR4_0_NPU) {
-        if (run_fsr4_0_builtin_npu(p, cb, frame, src_img, src_fmt, rw, rh, cw, ch,
-                                   dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
-                                   npu_sync, sharpness, res) == 2) {
-            return 2;
+done:
+    // Automatic mode reports which backend it landed on, not just that it acted, so the HUD
+    // shows the decision the chooser made rather than a generic "Auto".
+    if (is_auto) {
+        auto_note_result(p, backend, has_npu, res);
+        if (res->backend_tag && strncmp(res->backend_tag, "Auto", 4) != 0) {
+            snprintf(p->auto_tag_buf, sizeof p->auto_tag_buf,
+                     thermal_cooling ? "Auto (Cool): %s" : "Auto: %s",
+                     res->backend_tag);
+            res->backend_tag = p->auto_tag_buf;
         }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (NPU warmup)", res->reason, res);
     }
-
-    // -------------------------------------------------------------------------
-    // Backend 4: FSR 4.1.1 Full INT8 (Hexagon HTP NPU via optional BananaNative v81 pack)
-    // If external v81/nf4_k1h.bin is not installed on device, transparently falls back to:
-    //   FSR 4.1.2 Lite NPU -> FSR 4.1.2 Lite GPU -> FSR 3.1 GPU
-    // -------------------------------------------------------------------------
-    int banana_inputs_ok = (ow >= 640u && oh >= 360u && dep_img && mv_img &&
-                            rw >= 320u && rh >= 180u && rw <= F4_UW && rh <= F4_UH &&
-                            src_fmt != VK_FORMAT_UNDEFINED && dep_fmt != VK_FORMAT_UNDEFINED && mv_fmt != VK_FORMAT_UNDEFINED);
-    if (!banana_inputs_ok || !f4_ensure_ready(p, preset)) {
-        if (run_fsr412_lite(p, cb, frame, src_img, src_fmt, cw, ch,
-                            dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
-                            1 /* NPU */, npu_sync, sharpness, 1, NULL, res) == 2) {
-            return 2;
-        }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (fallback)",
-                                 !banana_inputs_ok ? "res_out_of_range" : (p->last_fail_reason[0] ? p->last_fail_reason : "missing_full_npu_pack"),
-                                 res);
-    }
-
-    VkImageView vcol = frame->color.vk_view ? (VkImageView)(uintptr_t)frame->color.vk_view
-                                            : get_cached_view(p, src_img, src_fmt, VK_IMAGE_ASPECT_COLOR_BIT);
-    VkImageView vdep = frame->depth.vk_view ? (VkImageView)(uintptr_t)frame->depth.vk_view
-                                            : get_cached_view(p, dep_img, dep_fmt, VK_IMAGE_ASPECT_DEPTH_BIT);
-    VkImageView vmv  = frame->motion.vk_view ? (VkImageView)(uintptr_t)frame->motion.vk_view
-                                             : get_cached_view(p, mv_img, mv_fmt, VK_IMAGE_ASPECT_COLOR_BIT);
-    if (!vcol || !vdep || !vmv) {
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (fallback)", "view_fail", res);
-    }
-    VkImageAspectFlags dep_bar_asp = depth_barrier_aspect(dep_fmt);
-
-    f4_preset *pr = &p->presets[preset];
-    int slot = (int)(p->frame_idx & 1u);
-    if (p->last_preset_slot[slot] != preset) {
-        write_buf_desc(p, slot, 30u, &pr->init_buf);
-        p->last_preset_slot[slot] = preset;
-    }
-
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    float dt_ms = p->last_ts.tv_sec ? (float)((now.tv_sec - p->last_ts.tv_sec) * 1e3 + (now.tv_nsec - p->last_ts.tv_nsec) / 1e6) : 1000.f / 30.f;
-    p->last_ts = now;
-    int first_imgs = !p->imgs_inited;
-    int reset = first_imgs || (frame->flags & WLFSR4_FLAG_RESET) || (p->last_preset >= 0 && p->last_preset != preset) || dt_ms > 250.f;
-    float pe = (isfinite(frame->pre_exposure) && frame->pre_exposure > 0.f) ? frame->pre_exposure : 1.f;
-    float jx = frame->jitter_x * env_float("GN_FSR4_JX", 1.0f);
-    float jy = frame->jitter_y * env_float("GN_FSR4_JY", 1.0f);
-    float mx = frame->mv_scale_x * env_float("GN_FSR4_MX", 1.0f) / (float)rw;
-    float my = frame->mv_scale_y * env_float("GN_FSR4_MY", 1.0f) / (float)rh;
-
-    f4_consts k;
-    memset(&k, 0, sizeof k);
-    k.inv_size[0] = 1.f / F4_UW; k.inv_size[1] = 1.f / F4_UH;
-    k.scale[0] = (float)F4_UW / (float)rw; k.scale[1] = (float)F4_UH / (float)rh;
-    k.inv_scale[0] = 1.f / k.scale[0]; k.inv_scale[1] = 1.f / k.scale[1];
-    k.jitter[0] = jx; k.jitter[1] = jy;
-    k.mv_scale[0] = mx; k.mv_scale[1] = my;
-    k.tex_size[0] = (float)F4_UW; k.tex_size[1] = (float)F4_UH;
-    k.max_render_size[0] = (float)rw; k.max_render_size[1] = (float)rh;
-    k.width = F4_UW; k.height = F4_UH;
-    k.reset = reset ? 1u : 0u;
-    k.width_lr = rw; k.height_lr = rh;
-    k.pre_exposure = pe;
-    k.previous_pre_exposure = (first_imgs || reset || p->prev_pre_exp <= 0.f) ? pe : p->prev_pre_exp;
-    // pass-28.spv skips inverse Mu-Law de-log if rcas_enabled != 0 (leaving grey log-space output)
-    k.rcas_enabled = 0u;
-    k.rcas_sharpness = 0.0f;
-    p->prev_pre_exp = pe;
-
-    uint32_t mips = 0;
-    for (uint32_t sz = rw > rh ? rw : rh; sz > 1u; sz >>= 1u) mips++;
-    if (mips > 12u) mips = 12u;
-    f4_spd spd = {mips, div_up(rw, 64u) * div_up(rh, 64u), {0, 0}, {1.f / (float)rw, 1.f / (float)rh}, pe, 0.f};
-
-    static const uint32_t k_div[17] = {2, 1, 2, 2, 4, 4, 4, 8, 8, 8, 4, 4, 2, 2, 1, 1, 1};
-    uint32_t tensors[17][4];
-    memset(tensors, 0, sizeof tensors);
-    for (int i = 0; i < 17; i++) {
-        tensors[i][0] = round_up(F4_UW, 8u) / k_div[i];
-        tensors[i][1] = round_up(F4_UH, 8u) / k_div[i];
-    }
-
-    uint8_t *cm = (uint8_t *)p->const_buf[slot].mapped;
-    memset(cm, 0, F4_CONST_BYTES);
-    memcpy(cm, &k, sizeof k);
-    memcpy(cm + 512, &spd, sizeof spd);
-    memcpy(cm + 1024, tensors, sizeof tensors);
-
-    write_img_desc(p, slot, 12u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_hist.view);
-    write_img_desc(p, slot, 13u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vmv);
-    write_img_desc(p, slot, 14u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vdep);
-    write_img_desc(p, slot, 15u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vcol);
-    write_img_desc(p, slot, 16u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_recurrent.view);
-    write_img_desc(p, slot, 29u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_exp_out.view);
-    write_img_desc(p, slot, 3u,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_reproj.view);
-
-    write_img_desc(p, slot, 66u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vcol);
-    write_img_desc(p, slot, 72u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_reproj.view);
-    write_img_desc(p, slot, 80u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_exp_out.view);
-    write_img_desc(p, slot, 52u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_hist.view);
-    write_img_desc(p, slot, 53u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_out.view);
-    write_img_desc(p, slot, 57u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_recurrent.view);
-
-    write_img_desc(p, slot, 90u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_exp_at.view);
-    write_img_desc(p, slot, 91u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_exp_mip.view);
-    write_img_desc(p, slot, 92u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, p->img_exp_out.view);
-    write_img_desc(p, slot, 93u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vcol);
-
-    if (first_imgs) {
-        VkClearColorValue zclr;
-        memset(&zclr, 0, sizeof zclr);
-        VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImage all_clr[7] = {p->img_hist.img, p->img_reproj.img, p->img_recurrent.img, p->img_out.img,
-                              p->img_exp_out.img, p->img_exp_at.img, p->img_exp_mip.img};
-        for (int i = 0; i < 7; i++) {
-            img_bar2(p, cb, all_clr[i], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            p->vk.CmdClearColorImage(cb, all_clr[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zclr, 1, &rng);
-        }
-        img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_exp_at.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_exp_mip.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        p->vk.CmdFillBuffer(cb, p->scratch_buf.buf, 0, VK_WHOLE_SIZE, 0u);
-        mem_bar2(p, cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-        p->imgs_inited = 1;
-    } else {
-        img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    }
-
-    img_bar2(p, cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, src_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    img_bar2(p, cb, dep_img, dep_bar_asp, dep_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    img_bar2(p, cb, mv_img, VK_IMAGE_ASPECT_COLOR_BIT, mv_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    bind_descs(p, cb, slot);
-
-    // Stage 0: Auto-exposure SPD
-    VkDeviceAddress spd_addr = p->const_buf[slot].addr + 512u;
-    uint32_t push_exp[4] = {(uint32_t)spd_addr, (uint32_t)(spd_addr >> 32), 90u, 93u};
-    p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->p_exp);
-    p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_exp);
-    p->vk.CmdDispatch(cb, div_up(rw, 64u), div_up(rh, 64u), 1u);
-    img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    // Stage 1: Preprocess / Reprojection -> writes INT8 tensor directly into zero-copy AHB slot
-    VkDeviceAddress const_addr = p->const_buf[slot].addr;
-    int busy = __atomic_load_n(&p->npu_busy_slot, __ATOMIC_ACQUIRE);
-    int feed_slot = (busy == slot) ? (slot ^ 1) : slot;
-    VkDeviceAddress in_addr = p->zc_buf.addr + (VkDeviceSize)feed_slot * WL_FSR4_TENSOR_BYTES;
-    uint32_t push_pre[6] = {(uint32_t)const_addr, (uint32_t)(const_addr >> 32), 0u, 12u, (uint32_t)in_addr, (uint32_t)(in_addr >> 32)};
-    p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->p_pre);
-    p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, push_pre);
-    p->vk.CmdDispatch(cb, div_up(F4_UW, 16u), div_up(F4_UH, 16u), 1u);
-
-    uint32_t seq32 = (uint32_t)(p->frame_idx + 1u);
-    mem_bar2(p, cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    if (p->vk.has_qf_foreign) {
-        buf_foreign_bar2(p, cb, p->zc_buf.buf, WL_FSR4_AHB_BYTES, p->vk.graphics_qf, VK_QUEUE_FAMILY_FOREIGN_EXT,
-                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
-    }
-    p->vk.CmdFillBuffer(cb, p->retire_buf.buf, 0, 4u, seq32);
-    mem_bar2(p, cb, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-             VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-
-    // Wake HTP NPU worker asynchronously
-    pthread_mutex_lock(&p->work_mu);
-    p->pending_seq = seq32;
-    p->pending_slot = feed_slot;
-    p->pending_preset = preset;
-    pthread_cond_signal(&p->work_cv);
-    pthread_mutex_unlock(&p->work_mu);
-
-    // Stage 2: Postprocess + temporal accumulation from the freshest completed HTP output slot
-    int ready_slot = __atomic_load_n(&p->npu_ready_slot, __ATOMIC_ACQUIRE);
-    img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-    int used_npu_output = 0;
-    if (ready_slot >= 0) {
-        if (p->vk.has_qf_foreign) {
-            buf_foreign_bar2(p, cb, p->zc_buf.buf, WL_FSR4_AHB_BYTES, VK_QUEUE_FAMILY_FOREIGN_EXT, p->vk.graphics_qf,
-                             VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        } else {
-            mem_bar2(p, cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        }
-
-        bind_descs(p, cb, slot);
-        VkDeviceAddress out_addr = p->zc_buf.addr + (VkDeviceSize)(2 + ready_slot) * WL_FSR4_TENSOR_BYTES;
-        uint32_t push_k2[6] = {(uint32_t)const_addr, (uint32_t)(const_addr >> 32), 51u, 63u, (uint32_t)out_addr, (uint32_t)(out_addr >> 32)};
-        p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->p_k2);
-        p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, push_k2);
-        p->vk.CmdDispatch(cb, div_up(F4_UW, 32u), div_up(F4_UH, 32u), 1u);
-
-        img_bar2(p, cb, p->img_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        img_bar2(p, cb, dst_img, VK_IMAGE_ASPECT_COLOR_BIT, dst_lay, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-
-        VkImageBlit blit = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{0, 0, 0}, {(int32_t)F4_UW, (int32_t)F4_UH, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}},
-        };
-        VkFilter filt = (ow == F4_UW && oh == F4_UH) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-        p->vk.CmdBlitImage(cb, p->img_out.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filt);
-
-        img_bar2(p, cb, p->img_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        img_bar2(p, cb, dst_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dst_lay,
-                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-        used_npu_output = 1;
-    }
-
-    // Restore game input layouts
-    img_bar2(p, cb, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, src_lay,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    img_bar2(p, cb, dep_img, dep_bar_asp, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dep_lay,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-    img_bar2(p, cb, mv_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mv_lay,
-             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-
-    if (!used_npu_output) {
-        record_blit_fallback(p, cb, src_img, src_lay, rw, rh, dst_img, dst_lay, ow, oh);
-    }
-
-    p->last_preset = preset;
-    p->frame_idx++;
-    res->rc = used_npu_output ? 2 : 1;
-    res->npu_used = used_npu_output;
-    res->fallback_used = !used_npu_output;
-    res->htp_us = __atomic_load_n(&p->last_htp_us, __ATOMIC_RELAXED);
-    res->dispatches = __atomic_load_n(&p->npu_dispatches, __ATOMIC_RELAXED);
-    res->backend_tag = used_npu_output ? "FSR4.1-Full-NPU" : "FSR4.1-Full-NPU (warmup)";
-    res->reason = used_npu_output ? "ok" : "warmup";
-    return res->rc;
+    return rc;
 }

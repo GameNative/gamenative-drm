@@ -393,7 +393,6 @@ static int wl_seam_parse_backend_env(void) {
     }
     if (n > 0 && n < sizeof buf) {
         if (_stricmp(buf, "fsr3_gpu") == 0 || _stricmp(buf, "fsr3") == 0) return WL_FSR_BACKEND_FSR3_GPU;
-        if (_stricmp(buf, "xess3_gpu") == 0 || _stricmp(buf, "xess3") == 0 || _stricmp(buf, "xess") == 0) return WL_FSR_BACKEND_XESS3_GPU;
         if (_stricmp(buf, "fsr4_1_lite_npu") == 0 || _stricmp(buf, "fsr412_lite_npu") == 0) return WL_FSR_BACKEND_FSR4_1_LITE_NPU;
         if (_stricmp(buf, "fsr4_1_full_npu") == 0 || _stricmp(buf, "fsr411_full_npu") == 0) return WL_FSR_BACKEND_FSR4_1_FULL_NPU;
         if (_stricmp(buf, "fsr4_1_lite_gpu") == 0 || _stricmp(buf, "fsr412_lite_gpu") == 0) return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
@@ -413,29 +412,4 @@ static int wl_seam_live_backend(const WlSeamClient *c, int *out_enabled) {
         }
     }
     return wl_seam_parse_backend_env();
-}
-
-static void wl_seam_telemetry_begin(WlSeamClient *c, VkCommandBuffer cb) {
-    if (!c || !c->ready || !cb || !c->CmdUpdateBuffer) return;
-    WlFsr4DoorbellPayload pay;
-    pay.magic = WLFSR4_TELEMETRY_MAGIC;
-    pay.seq = 0u;
-    c->CmdUpdateBuffer(cb, c->marker_buf, 0, sizeof pay, &pay);
-}
-
-static void wl_seam_telemetry_end(WlSeamClient *c, VkCommandBuffer cb, const WlFsr4FrameDesc *in_frame, uint32_t cpu_us) {
-    if (!c || !c->ready || !cb || !in_frame || !c->mbox || !c->CmdUpdateBuffer) return;
-    uint64_t seq = c->next_seq++;
-    if (seq == 0u) seq = c->next_seq++;
-    WlFsr4FrameDesc *slot = &c->mbox->slots[seq % WLFSR4_SLOTS];
-    *slot = *in_frame;
-    slot->seq = seq;
-    c->mbox->tele_gpu_us = cpu_us;
-    MemoryBarrier();
-
-    WlFsr4DoorbellPayload pay;
-    pay.magic = WLFSR4_TELEMETRY_MAGIC;
-    pay.seq = seq;
-    c->CmdUpdateBuffer(cb, c->marker_buf, 0, sizeof pay, &pay);
-    MemoryBarrier();
 }

@@ -484,6 +484,29 @@ impl Device {
             });
             return Err(errno::EINVAL);
         }
+        // A framebuffer whose modifier the presenter cannot publish — a
+        // compressed (UBWC) client image — is refused here, where libliftoff
+        // tests a composition, and not at publish time. libliftoff answers an
+        // EINVAL test by dropping that plane and testing again, so the frame
+        // falls back to the composite path that has always served it. Deferring
+        // the refusal to the presenter is what turns it into a black window:
+        // the row copy refuses the layout once per inode and then publishes
+        // nothing for that inode for the rest of the session.
+        let unpublishable = [(&primary, "primary"), (&cursor, "cursor")]
+            .into_iter()
+            .find_map(|(plane, name)| {
+                let fb = self.stores.fbs.get(&plane.fb_id)?;
+                (!crate::foreign::publishable(fb)).then_some((name, plane.fb_id, fb.modifier[0]))
+            });
+        if let Some((name, fb_id, modifier)) = unpublishable {
+            self.diag(|| {
+                format!(
+                    "{}",
+                    format_args!("atomic: reject EINVAL {name} fb={fb_id} modifier={modifier:#x} unreadable by the row copy")
+                )
+            });
+            return Err(errno::EINVAL);
+        }
         Ok(())
     }
 

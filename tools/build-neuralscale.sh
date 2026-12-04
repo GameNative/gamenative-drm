@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-neuralscale.sh — build libVkLayer_gamescope_npu.so: the FSR 4 / XeSS
+# build-neuralscale.sh — build libVkLayer_gamescope_npu.so: the FSR 4
 # upscaler layer the in-game bridges hand their frames to.
 #
 # Usage:
@@ -32,7 +32,6 @@ SRC="$ROOT/neuralscale/src"
 SOURCES=(
     fsr4_layer
     fsr4_pipeline
-    fsr4_builtin
     fsr412_lite
     fsr411_full_gpu
     fsr3_gpu

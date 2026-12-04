@@ -13,7 +13,6 @@
 
 #include "wl_seam_client.h"
 #include "wl_vkd3d_interop.h"
-#include "wl_xess3_direct.h"
 
 // ---- Common FFX error & basic types ----
 typedef int32_t FfxErrorCode;
@@ -253,7 +252,6 @@ typedef struct WlFsr23Ctx {
     uint32_t disp_w, disp_h;
     void    *d3d12_dev;
     WlSeamClient seam;
-    WlXess3State xess3;
     WlID3D12DXVKInteropDevice1 *dx12_interop;
 } WlFsr23Ctx;
 
@@ -463,22 +461,11 @@ static void fsr_fill_ref(WlFsr23Ctx *ctx, WlFsr4ImageRef *dst, void *res,
 
 static int fsr_submit_frame_ex(WlFsr23Ctx *ctx, void *cmd_list, WlFsr4FrameDesc *f,
                                void *res_col, void *res_dep, void *res_mv, void *res_out) {
+    (void)res_col; (void)res_dep; (void)res_mv; (void)res_out;
     if (!ctx || !cmd_list || !ctx->seam.ready) return 0;
     if (!ctx->is_dx12) {
         return wl_seam_dispatch_or_blit(&ctx->seam, (VkCommandBuffer)cmd_list, f);
     } else if (ctx->dx12_interop) {
-        int live_en = 1;
-        int live_backend = wl_seam_live_backend(&ctx->seam, &live_en);
-        if (live_en && live_backend == WL_FSR_BACKEND_XESS3_GPU && ctx->d3d12_dev) {
-            if (wl_xess3_eval_d3d12(&ctx->xess3, &ctx->seam, ctx->dx12_interop,
-                                    ctx->d3d12_dev, cmd_list, f,
-                                    res_col, res_dep, res_mv, res_out)) {
-                return 1;
-            }
-            wl_xess3_tag_fallback(&ctx->xess3, f);
-        } else {
-            wl_xess3_on_inactive(&ctx->xess3);
-        }
         void *vk_cb = NULL;
         int ok = 0;
         if (ctx->dx12_interop->lpVtbl->BeginVkCommandBufferInterop(ctx->dx12_interop, cmd_list, &vk_cb) == S_OK && vk_cb) {
@@ -500,7 +487,6 @@ static WlFsr23Ctx *unwrap_ctx(void *opaque_ctx) {
 static void destroy_ctx_common(void *opaque_ctx) {
     WlFsr23Ctx *ctx = unwrap_ctx(opaque_ctx);
     if (!ctx) return;
-    wl_xess3_destroy(&ctx->xess3);
     wl_seam_destroy(&ctx->seam);
     if (ctx->dx12_interop) {
         ctx->dx12_interop->lpVtbl->Release(ctx->dx12_interop);

@@ -15,7 +15,6 @@
 
 #include "wl_seam_client.h"
 #include "wl_vkd3d_interop.h"
-#include "wl_xess3_direct.h"
 
 // ---- Official Intel XeSS C ABI (verified from intel/xess xess.h, xess_d3d12.h, xess_vk.h) ----
 #pragma pack(push, 8)
@@ -216,7 +215,6 @@ typedef struct WlXessCtx {
     WlSeamClient seam;
     WlID3D12DXVKInteropDevice1 *dx12_interop;
     void *d3d12_dev;
-    WlXess3State xess3;
 } WlXessCtx;
 
 static WlXessCtx *xess_unwrap(xess_context_handle_t h) {
@@ -464,7 +462,6 @@ __declspec(dllexport) xess_result_t xessGetPipelineBuildStatus(xess_context_hand
 __declspec(dllexport) xess_result_t xessDestroyContext(xess_context_handle_t hContext) {
     WlXessCtx *c = xess_unwrap(hContext);
     if (!c) return XESS_RESULT_ERROR_INVALID_CONTEXT;
-    wl_xess3_destroy(&c->xess3);
     wl_seam_destroy(&c->seam);
     if (c->dx12_interop) {
         c->dx12_interop->lpVtbl->Release(c->dx12_interop);
@@ -634,19 +631,6 @@ __declspec(dllexport) xess_result_t xessD3D12Execute(xess_context_handle_t hCont
                        high_res_mv ? out_w : in_w, high_res_mv ? out_h : in_h, 0);
     xess_fill_dx12_ref(c->dx12_interop, &f.output, pExecParams->pOutputTexture,   0x8u,  out_w, out_h, 0);
 
-    int live_en = 1;
-    int live_backend = wl_seam_live_backend(&c->seam, &live_en);
-    if (live_en && live_backend == WL_FSR_BACKEND_XESS3_GPU && c->d3d12_dev) {
-        if (wl_xess3_eval_d3d12(&c->xess3, &c->seam, c->dx12_interop, c->d3d12_dev, pCommandList,
-                                &f, pExecParams->pColorTexture, pExecParams->pDepthTexture,
-                                pExecParams->pVelocityTexture, pExecParams->pOutputTexture)) {
-            return XESS_RESULT_SUCCESS;
-        }
-        wl_xess3_tag_fallback(&c->xess3, &f);
-    } else {
-        wl_xess3_on_inactive(&c->xess3);
-    }
-
     void *vk_cb = NULL;
     int ok = 0;
     if (c->dx12_interop->lpVtbl->BeginVkCommandBufferInterop(c->dx12_interop, pCommandList, &vk_cb) == S_OK && vk_cb) {
@@ -797,22 +781,6 @@ __declspec(dllexport) xess_result_t xessVKExecute(xess_context_handle_t hContext
     xess_fill_vk_ref(&f.motion, &pExecParams->velocityTexture, 5u,
                      high_res_mv ? out_w : in_w, high_res_mv ? out_h : in_h, 0);
     xess_fill_vk_ref(&f.output, &pExecParams->outputTexture,   1u, out_w, out_h, 0);
-
-    int live_en = 1;
-    int live_backend = wl_seam_live_backend(&c->seam, &live_en);
-    if (live_en && live_backend == WL_FSR_BACKEND_XESS3_GPU) {
-        wl_xess_vk_img_t x_col, x_dep, x_mv, x_out;
-        memcpy(&x_col, &pExecParams->colorTexture, sizeof x_col);
-        memcpy(&x_dep, &pExecParams->depthTexture, sizeof x_dep);
-        memcpy(&x_mv,  &pExecParams->velocityTexture, sizeof x_mv);
-        memcpy(&x_out, &pExecParams->outputTexture, sizeof x_out);
-        if (wl_xess3_eval_vk(&c->xess3, &c->seam, commandBuffer, &f, &x_col, &x_dep, &x_mv, &x_out)) {
-            return XESS_RESULT_SUCCESS;
-        }
-        wl_xess3_tag_fallback(&c->xess3, &f);
-    } else {
-        wl_xess3_on_inactive(&c->xess3);
-    }
 
     int ok = wl_seam_dispatch_or_blit(&c->seam, commandBuffer, &f);
     return ok ? XESS_RESULT_SUCCESS : XESS_RESULT_ERROR_DEVICE;

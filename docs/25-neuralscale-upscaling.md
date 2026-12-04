@@ -88,7 +88,7 @@ any of them knowing it exists.
 
 The target image is the game's, not ours. `f.output` is filled from the FFX
 call's output resource (`wl_ffx_bridge.c:531`), from NGX's `"Output"`
-(`wl_ngx_bridge.c:652`), from XeSS's `pOutputTexture` (`wl_xess_bridge.c:799`).
+(`wl_ngx_bridge.c:652`), or from XeSS's `pOutputTexture` (`wl_xess_bridge.c:783`).
 That single fact is what §2 turns into.
 
 Because the layer reads the mailbox's control word at every doorbell, the backend
@@ -105,7 +105,6 @@ backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 | # | backend | where it runs | shape |
 |---|---|---|---|
 | 0 | FSR 3.1 | Adreno, compute | 3 passes (`fsr3_prepare`, `fsr3_accumulate`, `fsr3_rcas`), size-agnostic |
-| 1 | XeSS 3.0 DP4a | guest's own `libxess.dll` | passthrough, telemetry only |
 | 2 | FSR 4.0.2 INT8 | Hexagon HTP | 103-op U-Net, compiled on device by `libQnnHtpPrepare.so`, cached |
 | 3 | FSR 4.1.2 Lite INT8 | HTP or Adreno | 11 passes around a 31-op network, 27 392 B weights, 25 027 392 B scratch |
 | 4 | FSR 4.1.1 Full INT8 | HTP or Adreno | 28 passes, 20 880 256 B scratch |
@@ -115,8 +114,8 @@ backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 `FSR 4.1.1 Full (NPU)` is not a fourth model: without the external BananaNative
 v81 pack it runs 4.1.2 Lite on the NPU. The author's ranking, from his replies in
 the thread, puts 4.1.2 Lite NPU first for fidelity with no graphical issues, FSR
-3.1 second on cost/quality but still artifacty in some titles, XeSS third because
-it "tanks performance on some games", 4.1.1 Full GPU last.
+3.1 second on cost/quality but still artifacty in some titles, 4.1.1 Full GPU
+last.
 
 **SGSR 2 is the one backend with no fixed target.** Every FSR 4 path renders into
 1920×1080 internally and blits out, which is why a container of any other size
@@ -603,9 +602,9 @@ The staged layout, which is the layer's own expectation and not ours:
 files/neuralscale/
   dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess     payload
   fsr3_{prepare,accumulate,rcas}.spv                                       payload
-  fsr4_builtin_{pre,post_a,post_b}.spv   fsr4_v07_i8.wpack                 payload
-  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_i8.wpack          payload
+  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_zc_{s8,i8}.wpack   payload
   fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin          payload
+  fsr411_full/performance/fsr411_full_zc_{s8,i8}.wpack                     payload
   libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so                     payload
   libQnnHtpV{79,81}Stub.so                                                 payload
   adsp/libQnnHtpV{79,81}Skel.so                                            payload
@@ -621,13 +620,12 @@ The `1080/` and `v81/nf4*_k1h.bin` sets belong to **FSR 4.1 Full NPU** only, and
 BananaNative external pack: `has_external_banana_pack` (`fsr4_layer.c:171`) probes
 `1080/performance/pass-01-npu.spv`, and `wl_fsr4_qnn_init` loads `v81/nf4_k1h.bin` directly
 as a prebuilt graph. The fork does not ship them and neither do we; that branch falls back
-through FSR 4.1.2 Lite NPU → Lite GPU → FSR 3.1 GPU by design. Every other NPU backend
-compiles on device — `fsr4_v07_i8.wpack` for FSR 4.0.2, `fsr412_lite/fsr412_lite_i8.wpack`
-for 4.1.2 Lite — which is what the 84 MB `libQnnHtpPrepare.so` is for, writing its cache to
-a `v81/` directory that `compile_wpack_to_cache_locked` (`fsr4_qnn.c:1331`) creates itself.
-A prebuilt `v81/` cache only avoids the first compile. `fsr411_full` and `fsr412_lite` run
-out of the box on either class; the `fsr4_builtin` path needs one skel, and the payload
-supplies both.
+through FSR 4.1.2 Lite NPU → Lite GPU → FSR 3.1 GPU by design. The Lite graph compiles on
+device from `fsr412_lite/fsr412_lite_zc_{s8,i8}.wpack` — which is what the 84 MB
+`libQnnHtpPrepare.so` is for, writing its cache to a `v81/` directory that
+`compile_wpack_to_cache_locked` (`fsr4_qnn.c:1331`) creates itself. A prebuilt `v81/` cache
+only avoids the first compile. `fsr411_full` and `fsr412_lite` run out of the box on either
+class; QNN needs the skels, and the payload supplies both.
 
 What the app half now covers: the Graphics tab's rows are the launch-time surface (backend,
 sync, sharpness, reported GPU, NPU power, Ultra Performance), and the QuickMenu's Upscaler tab
@@ -665,17 +663,16 @@ assembled in a `mktemp -d`, and the only output is the archive.
 SHA-256, so the set that goes into the payload is one we have reviewed and can diff
 rather than whatever a sibling checkout happens to hold. `tools/check-neuralscale-assets.sh`
 answers three questions: is the vendored tree still intact, has the fork changed anything
-we ship, and has it dropped a file we load. The last one is not hypothetical — r4 deleted
-`fsr412_lite_i8.wpack`, `lite_npu_pack.spv`, `lite_npu_unpack.spv`, `fsr4_v07_i8.wpack`
-and all three `fsr4_builtin_*.spv`, every one of which `fsr412_lite.c` and
-`fsr4_builtin.c` open by relative path. Packing from the fork alone would have produced a
-payload that loads and then cannot find its shaders.
+we ship, and has it dropped a file we load. The last one fired for real — r4 deleted
+`fsr412_lite_i8.wpack`, `lite_npu_pack.spv`, `lite_npu_unpack.spv`, `fsr4_v07_i8.wpack` and
+all three `fsr4_builtin_*.spv`, and replaced them with the zero-copy pair. We followed r4
+there: the tree now carries `fsr412_lite_zc_{s8,i8}.wpack`, the twelve Lite shaders as r4
+compiled them, and r4's `fsr3_*.spv`, and it carries neither the pack/unpack shaders nor the
+`fsr4_builtin` set, because neither is loaded by anything that still builds.
 
-Two binaries stay outside git and are resolved before packing: Intel's
-`wl_xess_official.dll` (78 MB, r4 deleted it and left `wl_xess3_direct.h` calling
-`LoadLibraryA`, which is upstream's `xess3_load_err_126`) and Qualcomm's QNN userspace plus
-the Hexagon skels. They are read from `neuralscale/assets-external/` first and from the fork
-second, and the packager refuses to run when neither has them.
+One set of binaries stays outside git and is resolved before packing: Qualcomm's QNN
+userspace and the Hexagon skels. They are read from `neuralscale/assets-external/` first and
+from the fork second, and the packager refuses to run when neither has them.
 
 ```
 neuralscale-20261130.1.tzst     66 536 201 B
@@ -693,15 +690,7 @@ unrelated payload that the X11 route never installs.
 `assets/fsr4_bridge/` holds its own builds of those names, compiled before the
 `WINLATOR_FSR4_*` → `GN_FSR4_*` rename, so a payload carrying them would ignore every
 setting the app exports. The packager compiles `neuralscale/win/` with mingw, deriving
-the same twelve names (six binaries plus six aliases). Diffed against the fork: 12 of 13
-differ, which is the point; the one that is identical is Intel's runtime, below.
-
-The largest member is `dll/wl_xess_official.dll`, Intel's official XeSS 3.0 runtime at
-77.8 MB — 29 MB of the archive on its own. It is not dead weight: our `libxess.dll`
-façade `LoadLibraryA("wl_xess_official.dll")` at `wl_xess3_direct.h:149` when the
-`xess3` backend is selected, so it is the implementation behind that seam. It carries
-the Intel name rather than `libxess.dll` so it can coexist with the façade that
-intercepts that name.
+the same twelve names (six binaries plus six aliases).
 
 **Why one archive and not assets-in-APK plus a second NPU download.** The two halves are
 useless apart: a tree with shaders but no QNN runtime runs the GPU class and silently
@@ -716,11 +705,11 @@ for it to mirror:
 
 ```
 neuralscale-<version>.tzst
-  dll/                                  the six façades (twelve names) + wl_xess_official.dll
+  dll/                                  the six façades (twelve names)
   fsr3_{prepare,accumulate,rcas}.spv
-  fsr4_builtin_{pre,post_a,post_b}.spv  fsr4_v07_i8.wpack
   fsr411_full/{performance,quality}/    pass-NN.spv + initializers.bin
-  fsr412_lite/                          0000..0013.spv, weights.bin, wpack, npu pack/unpack
+  fsr411_full/performance/              fsr411_full_zc_{s8,i8}.wpack
+  fsr412_lite/                          0000..0013.spv, weights.bin, fsr412_lite_zc_{s8,i8}.wpack
   libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so
   libQnnHtpV{79,81}Stub.so
   adsp/libQnnHtpV{79,81}Skel.so
@@ -814,7 +803,9 @@ Two consequences worth stating in the code, not just here:
 
 | item | source | notes |
 |---|---|---|
-| Backend choice | per-container **seed**, live override in-session | eight values, each the layer's own ID verbatim (`fsr3_gpu`, `xess3_gpu`, `fsr4_0_npu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. The NPU entries are offered only where the device can reach a FastRPC node; `fsr4_1_full_npu` additionally needs the BananaNative pack |
+| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`auto`, `fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; `fsr4_0_npu` is retired the same way and lands on Lite NPU. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
+| `auto` | the layer's own chooser, seeded per container | 30-second averages of active gameplay, a 180-frame floor before the first decision, a 60-second cooldown after any downgrade, and a per-session fault blacklist. It starts on Lite NPU where an HTP pack is installed and on FSR 3.1 elsewhere, then walks the ladder in either direction. NPU is never chosen without a pack, and the Full rungs are compiled out with `WL_ENABLE_DEPRECATED_FSR411_FULL` |
+| Anti-throttling | per container, Automatic mode only, and only while an FPS cap is set | reads `thermal_headroom` and `batt_temp_c` from the control file, steps a full rung down after 30 seconds hot, and climbs back only once headroom is `<= 0.75` and the battery is `<= 39.5 C` |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |
@@ -839,8 +830,8 @@ flipped back to off.
 - **D1 fails on Odin 3** — the only NPU-capable unit we own. Then this is a
   GPU-only feature, and its case rests on beating **the upscaler the game already
   calls** (DLSS, FSR 2/3, XeSS) rather than on anything about gamescope: FSR 4
-  Lite on Adreno against a title's own XeSS is a much narrower win than against
-  nothing, and on some titles it is no win at all.
+  Lite on Adreno against a title's own upscaler is a much narrower win than
+  against nothing, and on some titles it is no win at all.
 - **D3 and D5 both fail**: the seam never reaches the layer under our ICD and the
   explicit-layer route does not work either. That combination leaves no placement
   that is both functional and safe, and the feature stops at "installed, inert".
@@ -867,9 +858,12 @@ flipped back to off.
   exception, and only as a contingency.
 - An upscaler in the daemon. It has no Vulkan device and sees the composite after
   gamescope has scaled it.
-- XeSS 3.0 passthrough: a telemetry-only path in the studied commit — the guest's
-  own `libxess.dll` does the work, and the author's testing has it costing more
-  than it returns in some titles.
+- XeSS 3.0 passthrough: the studied commit's `xess3` backend loads Intel's own
+  77.8 MB `wl_xess_official.dll` and lets it do the work, reporting only
+  telemetry. It is a closed binary we cannot build or verify, and the fork's
+  author's own verdict is that it cannot work well. Dropped; the XeSS **seam**
+  stays, so a game that calls XeSS is still served by whichever backend is
+  selected.
 - Driving the seam from DXVK or vkd3d. Neither exposes MVs, depth or jitter to
   anything below them.
 - Changing the present model, the ring, or the limiter to accommodate an

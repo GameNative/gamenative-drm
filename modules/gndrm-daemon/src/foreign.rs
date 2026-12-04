@@ -78,6 +78,24 @@ impl core::fmt::Display for CopyRefusal {
     }
 }
 
+/// Whether the presenter can publish a framebuffer carrying `fb`'s modifier.
+///
+/// A pool buffer is published as the `AHardwareBuffer` it is; every other
+/// framebuffer is published by [`plan_copy`]'s row copy, which is only defined
+/// on addressable memory. So `LINEAR` is the whole publishable set, and a
+/// compressed (UBWC) framebuffer is one no plane here can hand to the
+/// compositor. The atomic check refuses that assignment for this reason; the
+/// plane's `IN_FORMATS` naming the layout is a capability hint, not a promise
+/// the presenter keeps for a buffer it does not own.
+#[must_use]
+pub fn publishable(fb: &Framebuffer) -> bool {
+    if fb.flags & DRM_MODE_FB_MODIFIERS == 0 {
+        return true;
+    }
+    let m = fb.modifier[0];
+    m == DRM_FORMAT_MOD_LINEAR || m == DRM_FORMAT_MOD_INVALID
+}
+
 /// Decide whether `fb`, whose first plane lives in a dma-buf of `src_len`
 /// bytes, can be copied row by row into a pool-format buffer of `layout`.
 ///
@@ -88,11 +106,8 @@ pub fn plan_copy(
     src_len: u64,
     layout: ScanoutLayout,
 ) -> Result<CopyPlan, CopyRefusal> {
-    if fb.flags & DRM_MODE_FB_MODIFIERS != 0 {
-        let m = fb.modifier[0];
-        if m != DRM_FORMAT_MOD_LINEAR && m != DRM_FORMAT_MOD_INVALID {
-            return Err(CopyRefusal::Modifier(m));
-        }
+    if !publishable(fb) {
+        return Err(CopyRefusal::Modifier(fb.modifier[0]));
     }
     let r_low_target = layout == ScanoutLayout::Rgba8888;
     let (ten_bit, swap_rb) = match fb.pixel_format {
