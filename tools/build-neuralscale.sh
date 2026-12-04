@@ -32,7 +32,6 @@ SRC="$ROOT/neuralscale/src"
 SOURCES=(
     fsr4_layer
     fsr4_pipeline
-    fsr4_builtin
     fsr412_lite
     fsr411_full_gpu
     fsr3_gpu

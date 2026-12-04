@@ -602,8 +602,7 @@ The staged layout, which is the layer's own expectation and not ours:
 files/neuralscale/
   dll/        nvngx, nvapi64, amd_fidelityfx_{vk,dx12}, ffx_*, libxess     payload
   fsr3_{prepare,accumulate,rcas}.spv                                       payload
-  fsr4_builtin_{pre,post_a,post_b}.spv   fsr4_v07_i8.wpack                 payload
-  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_i8.wpack          payload
+  fsr412_lite/{0000..0013}.spv  weights.bin  fsr412_lite_zc_{s8,i8}.wpack   payload
   fsr411_full/{performance,quality}/pass-NN.spv  initializers.bin          payload
   libQnn{Htp,HtpPrepare,System,HtpNetRunExtensions}.so                     payload
   libQnnHtpV{79,81}Stub.so                                                 payload
@@ -620,13 +619,12 @@ The `1080/` and `v81/nf4*_k1h.bin` sets belong to **FSR 4.1 Full NPU** only, and
 BananaNative external pack: `has_external_banana_pack` (`fsr4_layer.c:171`) probes
 `1080/performance/pass-01-npu.spv`, and `wl_fsr4_qnn_init` loads `v81/nf4_k1h.bin` directly
 as a prebuilt graph. The fork does not ship them and neither do we; that branch falls back
-through FSR 4.1.2 Lite NPU → Lite GPU → FSR 3.1 GPU by design. Every other NPU backend
-compiles on device — `fsr4_v07_i8.wpack` for FSR 4.0.2, `fsr412_lite/fsr412_lite_i8.wpack`
-for 4.1.2 Lite — which is what the 84 MB `libQnnHtpPrepare.so` is for, writing its cache to
-a `v81/` directory that `compile_wpack_to_cache_locked` (`fsr4_qnn.c:1331`) creates itself.
-A prebuilt `v81/` cache only avoids the first compile. `fsr411_full` and `fsr412_lite` run
-out of the box on either class; the `fsr4_builtin` path needs one skel, and the payload
-supplies both.
+through FSR 4.1.2 Lite NPU → Lite GPU → FSR 3.1 GPU by design. The Lite graph compiles on
+device from `fsr412_lite/fsr412_lite_zc_{s8,i8}.wpack` — which is what the 84 MB
+`libQnnHtpPrepare.so` is for, writing its cache to a `v81/` directory that
+`compile_wpack_to_cache_locked` (`fsr4_qnn.c:1331`) creates itself. A prebuilt `v81/` cache
+only avoids the first compile. `fsr411_full` and `fsr412_lite` run out of the box on either
+class; QNN needs the skels, and the payload supplies both.
 
 What the app half now covers: the Graphics tab's rows are the launch-time surface (backend,
 sync, sharpness, reported GPU, NPU power, Ultra Performance), and the QuickMenu's Upscaler tab
@@ -664,11 +662,12 @@ assembled in a `mktemp -d`, and the only output is the archive.
 SHA-256, so the set that goes into the payload is one we have reviewed and can diff
 rather than whatever a sibling checkout happens to hold. `tools/check-neuralscale-assets.sh`
 answers three questions: is the vendored tree still intact, has the fork changed anything
-we ship, and has it dropped a file we load. The last one is not hypothetical — r4 deleted
-`fsr412_lite_i8.wpack`, `lite_npu_pack.spv`, `lite_npu_unpack.spv`, `fsr4_v07_i8.wpack`
-and all three `fsr4_builtin_*.spv`, every one of which `fsr412_lite.c` and
-`fsr4_builtin.c` open by relative path. Packing from the fork alone would have produced a
-payload that loads and then cannot find its shaders.
+we ship, and has it dropped a file we load. The last one fired for real — r4 deleted
+`fsr412_lite_i8.wpack`, `lite_npu_pack.spv`, `lite_npu_unpack.spv`, `fsr4_v07_i8.wpack` and
+all three `fsr4_builtin_*.spv`, and replaced them with the zero-copy pair. We followed r4
+there: the tree now carries `fsr412_lite_zc_{s8,i8}.wpack`, the twelve Lite shaders as r4
+compiled them, and r4's `fsr3_*.spv`, and it carries neither the pack/unpack shaders nor the
+`fsr4_builtin` set, because neither is loaded by anything that still builds.
 
 One set of binaries stays outside git and is resolved before packing: Qualcomm's QNN
 userspace and the Hexagon skels. They are read from `neuralscale/assets-external/` first and
@@ -803,7 +802,7 @@ Two consequences worth stating in the code, not just here:
 
 | item | source | notes |
 |---|---|---|
-| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`fsr3_gpu`, `fsr4_0_npu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. The NPU entries are offered only where the device can reach a FastRPC node; `fsr4_1_full_npu` additionally needs the BananaNative pack |
+| Backend choice | per-container **seed**, live override in-session | six values, each the layer's own ID verbatim (`fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; `fsr4_0_npu` is retired the same way and lands on Lite NPU. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
 | Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |

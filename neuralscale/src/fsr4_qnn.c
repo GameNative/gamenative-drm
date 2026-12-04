@@ -9,7 +9,6 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,43 +245,6 @@ static void *dlopen_cdsprpc(void) {
     if (!h) h = dlopen("/system/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
     if (!h) h = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
     return h;
-}
-
-/**
- * Whether this process can reach a Hexagon compute PD at all.
- *
- * QNN's HTP backend opens one of these nodes itself, from inside
- * libcdsprpc.so, in this process and under this uid. A device whose vendor
- * withheld the non-secure node — Odin 3 / `sun` publishes only
- * /dev/fastrpc-adsp-secure at 0644 system:system and no cdsp remoteproc at all
- * — fails in createUnsignedPD with rc 0x36b1 before the skel is ever named, so
- * the skel errors that follow say nothing about the payload. Probing the node
- * here separates "this device offers no compute PD" from "QNN was built wrong",
- * and avoids loading the 84 MB HTP prepare library to learn it.
- *
- * Cached: the answer cannot change while the process lives.
- */
-static const char *const k_fastrpc_nodes[] = {
-    "/dev/fastrpc-cdsp",
-    "/dev/fastrpc-adsp",
-    "/dev/fastrpc-cdsp-secure",
-    "/dev/fastrpc-adsp-secure",
-};
-
-int wl_fsr4_qnn_npu_available(void) {
-    static int cached = -1;
-    if (cached >= 0) return cached;
-    cached = 0;
-    for (size_t i = 0; i < sizeof k_fastrpc_nodes / sizeof k_fastrpc_nodes[0]; i++) {
-        int fd = open(k_fastrpc_nodes[i], O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-        close(fd);
-        cached = 1;
-        break;
-    }
-    if (!cached)
-        F4_LOGW("no openable FastRPC node; the Hexagon compute path is closed on this device");
-    return cached;
 }
 
 static void request_unsigned_pd(qnn_rt *rt) {
@@ -1377,8 +1339,24 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack(const char *fsr4_dir, const char *wpack_rel,
                                     const char *cache_rel, const char *graph_name,
                                     const char *power_mode,
                                     uint32_t in_bytes, uint32_t out_bytes) {
+    uint64_t in_offs[2]  = { 0u, (uint64_t)in_bytes };
+    uint64_t out_offs[2] = { 2u * (uint64_t)in_bytes, 2u * (uint64_t)in_bytes + (uint64_t)out_bytes };
+    return wl_fsr4_qnn_init_wpack_layout(fsr4_dir, wpack_rel, cache_rel, graph_name, power_mode,
+                                         2u * (size_t)in_bytes + 2u * (size_t)out_bytes,
+                                         in_offs, out_offs);
+}
+
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const char *wpack_rel,
+                                           const char *cache_rel, const char *graph_name,
+                                           const char *power_mode,
+                                           size_t total_ahb_bytes,
+                                           const uint64_t in_offs[2], const uint64_t out_offs[2]) {
     set_qnn_err("none");
-    if (!fsr4_dir || !*fsr4_dir || !wpack_rel || !cache_rel) { set_qnn_err("qnn_nodir"); return NULL; }
+    if (!fsr4_dir || !*fsr4_dir || !wpack_rel || !cache_rel || !in_offs || !out_offs ||
+        total_ahb_bytes == 0u) {
+        set_qnn_err("qnn_nodir");
+        return NULL;
+    }
     char wpk_path[640];
     snprintf(wpk_path, sizeof wpk_path, "%s/%s", fsr4_dir, wpack_rel);
     size_t wpk_sz = 0;
@@ -1402,15 +1380,11 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack(const char *fsr4_dir, const char *wpack_rel,
     q->dline = query_dcache_line();
     snprintf(q->dir, sizeof q->dir, "%s", fsr4_dir);
 
-    size_t ahb_bytes = 2u * (size_t)in_bytes + 2u * (size_t)out_bytes;
-    if (!qnn_ahb_alloc(&q->buf, ahb_bytes, q->dline)) {
+    if (!qnn_ahb_alloc(&q->buf, total_ahb_bytes, q->dline)) {
         free(wpk);
         wl_fsr4_qnn_free(q);
         return NULL;
     }
-
-    uint64_t in_offs[2]  = { 0u, (uint64_t)in_bytes };
-    uint64_t out_offs[2] = { 2u * (uint64_t)in_bytes, 2u * (uint64_t)in_bytes + (uint64_t)out_bytes };
 
     pthread_mutex_lock(&g_rt_mu);
     if (!rt_acquire_locked(fsr4_dir, power_mode)) {
@@ -1434,8 +1408,10 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack(const char *fsr4_dir, const char *wpack_rel,
         wl_fsr4_qnn_free(q);
         return NULL;
     }
-    F4_LOGI("On-device QNN HTP graph '%s' ready (ahb=%zu B, dmabuf=%d)",
-            graph_name ? graph_name : cache_rel, ahb_bytes, q->buf.dmabuf_fd);
+    F4_LOGI("On-device QNN HTP graph '%s' ready (ahb=%zu B, dmabuf=%d, in=[%llu,%llu], out=[%llu,%llu])",
+            graph_name ? graph_name : cache_rel, total_ahb_bytes, q->buf.dmabuf_fd,
+            (unsigned long long)in_offs[0], (unsigned long long)in_offs[1],
+            (unsigned long long)out_offs[0], (unsigned long long)out_offs[1]);
     return q;
 }
 
@@ -1463,6 +1439,44 @@ int wl_fsr4_qnn_exec_custom(wl_fsr4_qnn *q, int slot, uint32_t in_bytes, uint32_
         return 0;
     }
     return 1;
+}
+
+int wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
+                                uint64_t in_off, uint32_t in_bytes,
+                                uint64_t out_off, uint32_t out_bytes,
+                                int zero_copy, double *out_ms) {
+    if (!q || (slot != 0 && slot != 1)) return 0;
+    if (!zero_copy) {
+        civac_range(q->buf.mapped + in_off, in_bytes, q->dline);
+    }
+
+    pthread_mutex_lock(&g_rt_mu);
+    qnn_graph *p = &q->presets[0];
+    if (!p->ready) {
+        pthread_mutex_unlock(&g_rt_mu);
+        return 0;
+    }
+    double t0 = mono_ms();
+    Qnn_ErrorHandle_t qe = g_rt.Q->graphExecute(p->graph, &p->in_t[slot], 1, &p->out_t[slot], 1, NULL, NULL);
+    double dt = mono_ms() - t0;
+    pthread_mutex_unlock(&g_rt_mu);
+
+    if (!zero_copy) {
+        civac_range(q->buf.mapped + out_off, out_bytes, q->dline);
+    }
+    if (out_ms) *out_ms = dt;
+    if (qe != QNN_SUCCESS_CODE) {
+        F4_LOGE("QnnGraph_execute(offsets) failed rc=0x%llx", (unsigned long long)qe);
+        return 0;
+    }
+    return 1;
+}
+
+int wl_fsr4_qnn_exec_offsets(wl_fsr4_qnn *q, int slot,
+                             uint64_t in_off, uint32_t in_bytes,
+                             uint64_t out_off, uint32_t out_bytes,
+                             double *out_ms) {
+    return wl_fsr4_qnn_exec_offsets_zc(q, slot, in_off, in_bytes, out_off, out_bytes, 0, out_ms);
 }
 
 wl_fsr4_qnn *wl_fsr4_qnn_init_builtin(const char *fsr4_dir, const char *power_mode,

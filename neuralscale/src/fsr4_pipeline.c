@@ -6,7 +6,6 @@
 // buffer never deadlocks or stalls mid-recording.
 #define _GNU_SOURCE
 #include "fsr4_pipeline.h"
-#include "fsr4_builtin.h"
 #include "fsr412_lite.h"
 #include "fsr411_full_gpu.h"
 #include "fsr3_gpu.h"
@@ -28,6 +27,12 @@
 #define F4_LOGI(...) __android_log_print(ANDROID_LOG_INFO, F4_TAG, __VA_ARGS__)
 #define F4_LOGW(...) __android_log_print(ANDROID_LOG_WARN, F4_TAG, __VA_ARGS__)
 #define F4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, F4_TAG, __VA_ARGS__)
+
+// FSR 4.1.1 Full is retired: it ghosted badly enough that the fork's own author disabled it, and
+// its GPU half measured four times the Lite frame time on Adreno 830. The source stays buildable
+// and the backend numbers stay allocated, so a container that saved either Full mode lands on the
+// Lite backend of the same half rather than falling back to FSR 3.1.
+#define WL_ENABLE_DEPRECATED_FSR411_FULL 0
 
 enum {
     F4_UW            = 1920u,
@@ -110,8 +115,6 @@ struct WlFsr4Pipeline {
     char last_fail_reason[64];
 
     wl_fsr4_qnn *qnn;
-    WlFsr4Builtin *builtin;
-    int builtin_tried;
     WlFsr412Lite *fsr412_lite;
     int fsr412_lite_tried;
     WlFsr411FullGpu *fsr411_full;
@@ -852,7 +855,6 @@ static const char *backend_display_name(int b) {
 
 void wl_fsr4_pipe_release_sync_events(WlFsr4Pipeline *p) {
     if (!p) return;
-    if (p->builtin) wl_fsr4_builtin_release_sync_events(p->builtin);
     if (p->fsr412_lite) wl_fsr412_lite_release_sync_events(p->fsr412_lite);
 }
 
@@ -860,7 +862,6 @@ void wl_fsr4_pipe_destroy(WlFsr4Pipeline *p) {
     if (!p) return;
     wl_fsr4_pipe_release_sync_events(p);
     if (p->vk.DeviceWaitIdle) p->vk.DeviceWaitIdle(p->vk.device);
-    if (p->builtin) { wl_fsr4_builtin_destroy(p->builtin); p->builtin = NULL; }
     if (p->fsr412_lite) { wl_fsr412_lite_destroy(p->fsr412_lite); p->fsr412_lite = NULL; }
     if (p->fsr411_full) { wl_fsr411_full_gpu_destroy(p->fsr411_full); p->fsr411_full = NULL; }
     if (p->fsr3_gpu) { wl_fsr3_gpu_destroy(p->fsr3_gpu); p->fsr3_gpu = NULL; }
@@ -877,7 +878,6 @@ void wl_fsr4_pipe_destroy(WlFsr4Pipeline *p) {
 uint64_t wl_fsr4_pipe_caps(const WlFsr4Pipeline *p) {
     uint64_t c = 1u; // bit 0: layer alive
     if (p && (p->state > 0 ||
-              wl_fsr4_builtin_is_ready(p->builtin) ||
               wl_fsr412_lite_is_gpu_ready(p->fsr412_lite) ||
               wl_fsr411_full_gpu_is_ready(p->fsr411_full) ||
               wl_fsr3_gpu_is_ready(p->fsr3_gpu) ||
@@ -927,18 +927,6 @@ void wl_fsr4_pipe_diag(const WlFsr4Pipeline *p, const char **out_ahb, const char
                 if (p->state > 0) {
                     ahb = "zc";
                     npu = "ready";
-                } else if (p->builtin) {
-                    int st = wl_fsr4_builtin_state(p->builtin);
-                    if (st == 1) {
-                        ahb = wl_fsr4_builtin_is_staging(p->builtin) ? "staging" : "zc";
-                        npu = "ready";
-                    } else if (st == 0) {
-                        ahb = p->vk.has_ext_ahb ? "zc_pending" : "staging";
-                        npu = "compiling";
-                    } else {
-                        ahb = p->vk.has_ext_ahb ? "zc_failed" : "staging";
-                        npu = "failed";
-                    }
                 } else {
                     ahb = p->vk.has_ext_ahb ? "zc_avail" : "staging_avail";
                     const char *dir = resolve_fsr4_dir();
@@ -1157,59 +1145,12 @@ static int run_fsr411_full_gpu(WlFsr4Pipeline *p, VkCommandBuffer cb,
     return 0;
 }
 
-static int run_fsr4_0_builtin_npu(WlFsr4Pipeline *p, VkCommandBuffer cb,
-                                  const WlFsr4FrameDesc *frame,
-                                  VkImage src_img, VkFormat src_fmt, uint32_t rw, uint32_t rh,
-                                  uint32_t cw, uint32_t ch,
-                                  VkImage dep_img, VkFormat dep_fmt,
-                                  VkImage mv_img, VkFormat mv_fmt,
-                                  VkImage dst_img, uint32_t ow, uint32_t oh,
-                                  int npu_sync, float sharpness,
-                                  WlFsrDispatchResult *res) {
-    if (ow < 640u || oh < 360u || rw < 320u || rh < 180u || src_fmt == VK_FORMAT_UNDEFINED) {
-        res->reason = "res_out_of_range";
-        return 0;
-    }
-    if (!p->builtin_tried) {
-        p->builtin_tried = 1;
-        p->builtin = wl_fsr4_builtin_create(&p->vk, resolve_fsr4_dir(), resolve_power_mode());
-    }
-    if (!p->builtin) {
-        res->reason = "missing_fsr4_builtin";
-        return 0;
-    }
-    uint32_t gpu_us = 0u, htp_us = 0u;
-    uint64_t dispatches = 0u;
-    const char *bi_reason = NULL;
-    int bi_rc = wl_fsr4_builtin_dispatch(p->builtin, cb, frame,
-                                         src_img, src_fmt, cw, ch,
-                                         dep_img, dep_fmt,
-                                         mv_img, mv_fmt,
-                                         dst_img, ow, oh,
-                                         npu_sync, sharpness,
-                                         &gpu_us, &htp_us, &dispatches, &bi_reason);
-    if (bi_rc == 2) {
-        res->rc = 2;
-        res->npu_used = 1;
-        res->fallback_used = 0;
-        res->gpu_us = gpu_us;
-        res->htp_us = htp_us;
-        res->dispatches = dispatches;
-        res->backend_tag = "FSR4.0-NPU";
-        res->reason = bi_reason ? bi_reason : "ok_builtin";
-        return 2;
-    }
-    res->reason = bi_reason ? bi_reason : "compiling_npu_graph";
-    return 0;
-}
-
 // Drop every backend's temporal history. Used whenever the frames a backend accumulated
 // can no longer be reprojected into the next one: a backend switch, and either side of a
 // stretch where nothing was enlarged.
 static void reset_backends(WlFsr4Pipeline *p) {
     wl_fsr3_gpu_reset(p->fsr3_gpu);
     wl_sgsr2_gpu_reset(p->sgsr2_gpu);
-    wl_fsr4_builtin_reset(p->builtin);
     wl_fsr412_lite_reset(p->fsr412_lite);
     wl_fsr411_full_gpu_reset(p->fsr411_full);
 }
@@ -1272,12 +1213,22 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
     VkImageLayout dst_lay = frame->output.vk_layout ? (VkImageLayout)frame->output.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
 
     int force_bypass = cfg ? cfg->force_bypass : 0;
-    int backend      = cfg ? cfg->backend : WL_FSR_BACKEND_FSR4_0_NPU;
+    int backend      = cfg ? cfg->backend : WL_FSR_BACKEND_FSR4_1_LITE_NPU;
     int npu_sync     = cfg ? cfg->npu_sync : 0;
     float sharpness  = (cfg && cfg->sharpness >= 0.0f) ? cfg->sharpness
                      : ((frame->flags & WLFSR4_FLAG_SHARPEN) ? frame->sharpness : 0.55f);
     if (sharpness < 0.0f) sharpness = 0.0f;
     if (sharpness > 1.0f) sharpness = 1.0f;
+
+#if !WL_ENABLE_DEPRECATED_FSR411_FULL
+    if (backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
+        backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+    } else if (backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
+        backend = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
+    } else if (backend == WL_FSR_BACKEND_FSR4_0_NPU) {
+        backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
+    }
+#endif
 
     // Live OFF switch from Winlator's in-game left sidebar
     if (force_bypass) {
@@ -1415,20 +1366,6 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
         return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
                                  dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
                                  sharpness, 1, "FSR3.1-GPU (fallback)", res->reason, res);
-    }
-
-    // -------------------------------------------------------------------------
-    // Backend 2: FSR 4.0.2 INT8 (Hexagon HTP NPU) -> safe fallback to FSR 3.1 GPU
-    // -------------------------------------------------------------------------
-    if (backend == WL_FSR_BACKEND_FSR4_0_NPU) {
-        if (run_fsr4_0_builtin_npu(p, cb, frame, src_img, src_fmt, rw, rh, cw, ch,
-                                   dep_img, dep_fmt, mv_img, mv_fmt, dst_img, ow, oh,
-                                   npu_sync, sharpness, res) == 2) {
-            return 2;
-        }
-        return run_fsr3_gpu_safe(p, cb, frame, src_img, src_fmt, src_lay, rw, rh, cw, ch,
-                                 dep_img, dep_fmt, mv_img, mv_fmt, dst_img, dst_lay, ow, oh,
-                                 sharpness, 1, "FSR3.1-GPU (NPU warmup)", res->reason, res);
     }
 
     // -------------------------------------------------------------------------

@@ -28,10 +28,14 @@ enum {
     WL_FSR4_BUILTIN_AHB_BYTES  = 49766400u,
     WL_FSR4_PASS0_WB_BYTES     = 1056u,
 
-    // AMD FSR 4.1.2 Lite INT8 AHB layout (2x 540x960x16 in + 2x 540x960x16 out)
-    WL_FSR4_LITE_IN_BYTES      = 8294400u,
-    WL_FSR4_LITE_OUT_BYTES     = 8294400u,
-    WL_FSR4_LITE_AHB_BYTES     = 33177600u,
+    // AMD FSR 4.1.2 Lite INT8 zero-copy AHB-backed scratch layout (4096-byte page-aligned):
+    //   slot 0 scratch: [0, 25030656)        -> in at +0, out at +16687104
+    //   slot 1 scratch: [25030656, 50061312) -> in at +25030656, out at +41717760
+    WL_FSR4_LITE_IN_BYTES      = 8342464u,
+    WL_FSR4_LITE_OUT_BYTES     = 8342464u,
+    WL_FSR4_LITE_OUT_OFFSET    = 16687104u,
+    WL_FSR4_LITE_SLOT_STRIDE   = 25030656u,
+    WL_FSR4_LITE_AHB_BYTES     = 2u * WL_FSR4_LITE_SLOT_STRIDE,
 };
 
 typedef struct wl_fsr4_qnn wl_fsr4_qnn;
@@ -43,6 +47,11 @@ wl_fsr4_qnn *wl_fsr4_qnn_init_wpack(const char *fsr4_dir, const char *wpack_rel,
                                     const char *cache_rel, const char *graph_name,
                                     const char *power_mode,
                                     uint32_t in_bytes, uint32_t out_bytes);
+wl_fsr4_qnn *wl_fsr4_qnn_init_wpack_layout(const char *fsr4_dir, const char *wpack_rel,
+                                           const char *cache_rel, const char *graph_name,
+                                           const char *power_mode,
+                                           size_t total_ahb_bytes,
+                                           const uint64_t in_offs[2], const uint64_t out_offs[2]);
 int          wl_fsr4_qnn_load_preset(wl_fsr4_qnn *q, int preset);
 void        *wl_fsr4_qnn_ahb(const wl_fsr4_qnn *q);
 void        *wl_fsr4_qnn_mapped(const wl_fsr4_qnn *q);
@@ -50,8 +59,14 @@ int          wl_fsr4_qnn_dmabuf_fd(const wl_fsr4_qnn *q);
 int          wl_fsr4_qnn_exec(wl_fsr4_qnn *q, int preset, int slot, double *out_ms);
 int          wl_fsr4_qnn_exec_builtin(wl_fsr4_qnn *q, int slot, double *out_ms);
 int          wl_fsr4_qnn_exec_custom(wl_fsr4_qnn *q, int slot, uint32_t in_bytes, uint32_t out_bytes, double *out_ms);
+int          wl_fsr4_qnn_exec_offsets(wl_fsr4_qnn *q, int slot,
+                                      uint64_t in_off, uint32_t in_bytes,
+                                      uint64_t out_off, uint32_t out_bytes, double *out_ms);
+int          wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
+                                         uint64_t in_off, uint32_t in_bytes,
+                                         uint64_t out_off, uint32_t out_bytes,
+                                         int zero_copy, double *out_ms);
 const char  *wl_fsr4_qnn_last_error(void);
-int          wl_fsr4_qnn_npu_available(void);
 void         wl_fsr4_qnn_free(wl_fsr4_qnn *q);
 
 // ---- Clean-room QNN C ABI definitions (QAIRT 2.47+ / HTP v81) ----
