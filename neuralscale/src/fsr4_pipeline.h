@@ -118,7 +118,7 @@ typedef struct WlFsr4Pipeline WlFsr4Pipeline;
 
 // Legacy aliases kept for source clarity
 enum {
-    WL_FSR_ENGINE_FSR4_NPU = WL_FSR_BACKEND_FSR4_0_NPU,
+    WL_FSR_ENGINE_FSR4_NPU = WL_FSR_BACKEND_FSR4_1_LITE_NPU,
     WL_FSR_ENGINE_FSR3_GPU = WL_FSR_BACKEND_FSR3_GPU,
 };
 

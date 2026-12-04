@@ -874,7 +874,7 @@ static const char *resolve_fsr4_dir(void) {
 
 static const char *resolve_power_mode(void) {
     const char *pwr = getenv("GN_FSR4_POWER");
-    return (pwr && *pwr) ? pwr : "turbo";
+    return (pwr && *pwr) ? pwr : "balanced";
 }
 
 static const char *backend_display_name(int b) {
