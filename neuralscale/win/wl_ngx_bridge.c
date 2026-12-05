@@ -1137,12 +1137,12 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_NGX_D3D11_EvaluateFeature(void *ctx
         feat_has_pq = feat->has_perf_quality;
         feat_rw = feat->rw; feat_rh = feat->rh; feat_ow = feat->ow; feat_oh = feat->oh;
     }
-    // Not attached yet is not something the title can act on, and it will keep calling every
-    // frame. Failing here makes it switch DLSS off and never re-ask, so the no-op is deliberate
-    // and matches what the DX12 path does before its seam is initialised.
+    // Fail rather than pretend, which is what the DX12 path does and what this stub used to get
+    // wrong: claiming success keeps the title at its internal resolution with DLSS still "on",
+    // and nothing downstream can tell the difference.
     if (!ready || !interop) {
         LeaveCriticalSection(&g_cs);
-        return NVSDK_NGX_Result_Success;
+        return NVSDK_NGX_Result_Fail;
     }
 
     WlFsr4FrameDesc f;

@@ -1446,7 +1446,7 @@ static int compile_wpack_attempt_locked(const char *fsr4_dir, const uint8_t *wpk
             params[nparams].paramType = QNN_PARAMTYPE_SCALAR;
             params[nparams].name = "group";
             params[nparams].scalarParam.dataType = QNN_DATATYPE_UINT_32;
-            params[nparams].scalarParam.uint32Value = 1u;
+            params[nparams].scalarParam.uint32Value = od.p2 ? od.p2 : 1u;
             nparams++;
         } else if (od.op_type == WPK_OP_RELU) {
             type_name = "Relu";
