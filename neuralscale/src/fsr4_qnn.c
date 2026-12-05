@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,7 @@ typedef struct {
     uint32_t power_id;
     int has_power_id;
     size_t dline;
+    double last_exec_ms;
 } qnn_rt;
 
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -406,14 +408,24 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
 }
 
 static int apply_power_profile(qnn_rt *rt, const char *mode) {
-    const QnnHtpDevice_Infrastructure_t *infra = NULL;
-    if (!rt->Q->deviceGetInfrastructure || rt->Q->deviceGetInfrastructure(&infra) != QNN_SUCCESS_CODE ||
-        !infra || infra->infraType != QNN_HTP_DEVICE_INFRA_TYPE_PERF)
-        return -1;
-    rt->perf = &infra->perfInfra;
-    if (!rt->perf->createPowerConfigId || !rt->perf->setPowerConfig) return -1;
-    if (rt->perf->createPowerConfigId(0, 0, &rt->power_id) != QNN_SUCCESS_CODE) return -1;
-    rt->has_power_id = 1;
+    const char *eff_mode = (mode && *mode) ? mode : "balanced";
+    if (!rt->has_power_id) {
+        const QnnHtpDevice_Infrastructure_t *infra = NULL;
+        if (!rt->Q || !rt->Q->deviceGetInfrastructure ||
+            rt->Q->deviceGetInfrastructure(&infra) != QNN_SUCCESS_CODE ||
+            !infra || infra->infraType != QNN_HTP_DEVICE_INFRA_TYPE_PERF)
+            return -1;
+        rt->perf = &infra->perfInfra;
+        if (!rt->perf->createPowerConfigId || !rt->perf->setPowerConfig) return -1;
+        if (rt->perf->createPowerConfigId(0, 0, &rt->power_id) != QNN_SUCCESS_CODE) return -1;
+        rt->has_power_id = 1;
+    } else {
+        if (!rt->perf || !rt->perf->setPowerConfig) return -1;
+        // A repeat request for the mode already in force costs nothing: the gear
+        // shifting in the workers asks on every transition, and only a real change
+        // should reach the DSP.
+        if (strcmp(rt->power_mode, eff_mode) == 0) return 0;
+    }
 
     // Gaming-aware Hexagon HTP power profiles. The important half is sleepDisable = 0: the
     // DSP is allowed to micro-sleep between inferences, and every profile except burst leans
@@ -422,59 +434,116 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
     // because the graph runs in a few milliseconds and then the HTP has nothing to do until
     // the next frame.
     //
-    //  - low      : SVS2..SVS,  200 us latency,    0 us poll, POWER_SAVER
-    //  - balanced : SVS2..NOM / TURBO max, 100 us latency,  350 us poll
-    //  - turbo    : SVS..TURBO / MAX max,  100 us latency, 1000 us poll
-    //  - burst    : MAX pinned, sleep disabled, 9999 us poll (benchmark only)
-    uint32_t dcvs_mode     = QNN_HTP_POWERMODE_PERF;
-    uint32_t sleep_disable = 0u;
-    uint32_t sleep_lat_us  = 100u;
-    uint32_t rpc_poll_us   = 350u;
-    uint32_t min_corner    = QNN_HTP_VCORNER_SVS2;
-    uint32_t tgt_corner    = QNN_HTP_VCORNER_NOM;
-    uint32_t max_corner    = QNN_HTP_VCORNER_TURBO;
-    uint32_t hmx_min       = QNN_HTP_EXP_VCORNER_LOW_SVS;
-    uint32_t hmx_tgt       = QNN_HTP_EXP_VCORNER_TUR;
-    uint32_t hmx_perf      = QNN_HTP_CLK_PERF_HIGH;
+    // The HMX vote is a second axis, and the two async rungs are why the async worker can hold
+    // the bus and the vector core low without losing the frame: eco finishes inside a frame at
+    // the lowest corners, mid is the rung for a graph that outgrows it, and the worker climbs
+    // to the user's own profile only when neither holds the frame budget.
+    //
+    //  - idle      : votes withdrawn (DISABLE), 500 us latency,  0 us poll
+    //  - async_eco : SVS2..SVS..NOM,    500 us latency,  0 us poll, HMX SVS + 250 us timeout
+    //  - async_mid : SVS2..NOM..NOM,    200 us latency,  0 us poll, HMX NOM + 500 us timeout
+    //  - low       : SVS2..SVS..NOM,    200 us latency,  0 us poll, HMX SVS + 250 us timeout
+    //  - balanced  : SVS2..NOM..TURBO,  100 us latency, 150 us poll, HMX NOM/TUR + 1000 us
+    //  - turbo     : SVS..TURBO..MAX,   100 us latency, 1000 us poll, HMX TUR + 2000 us
+    //  - burst     : MAX pinned, sleep disabled, 9999 us poll (benchmark only), no HMX timeout
+    uint32_t dcvs_mode      = QNN_HTP_POWERMODE_PERF;
+    uint32_t sleep_disable  = 0u;
+    uint32_t sleep_lat_us   = 100u;
+    uint32_t rpc_poll_us    = 150u;
+    uint32_t min_corner     = QNN_HTP_VCORNER_SVS2;
+    uint32_t tgt_corner     = QNN_HTP_VCORNER_NOM;
+    uint32_t max_corner     = QNN_HTP_VCORNER_TURBO;
+    uint32_t hmx_min        = QNN_HTP_EXP_VCORNER_LOW_SVS;
+    uint32_t hmx_tgt        = QNN_HTP_EXP_VCORNER_NOM;
+    uint32_t hmx_max        = QNN_HTP_EXP_VCORNER_TUR;
+    uint32_t hmx_perf       = QNN_HTP_CLK_PERF_HIGH;
+    uint32_t hmx_timeout_us = 1000u;
+    int is_idle = 0;
 
-    if (mode && !strcmp(mode, "burst")) {
-        dcvs_mode     = QNN_HTP_POWERMODE_PERF;
-        sleep_disable = 1u;
-        sleep_lat_us  = 100u;
-        rpc_poll_us   = 9999u;
-        min_corner    = QNN_HTP_VCORNER_MAX;
-        tgt_corner    = QNN_HTP_VCORNER_MAX;
-        max_corner    = QNN_HTP_VCORNER_MAX;
-        hmx_min       = QNN_HTP_EXP_VCORNER_MAX;
-        hmx_tgt       = QNN_HTP_EXP_VCORNER_MAX;
-    } else if (mode && !strcmp(mode, "turbo")) {
-        dcvs_mode     = QNN_HTP_POWERMODE_PERF;
-        sleep_disable = 0u;
-        sleep_lat_us  = 100u;
-        rpc_poll_us   = 1000u;
-        min_corner    = QNN_HTP_VCORNER_SVS;
-        tgt_corner    = QNN_HTP_VCORNER_TURBO;
-        max_corner    = QNN_HTP_VCORNER_MAX;
-        hmx_min       = QNN_HTP_EXP_VCORNER_SVS;
-        hmx_tgt       = QNN_HTP_EXP_VCORNER_TUR;
-    } else if (mode && !strcmp(mode, "low")) {
-        dcvs_mode     = QNN_HTP_POWERMODE_POWER_SAVER;
-        sleep_disable = 0u;
-        sleep_lat_us  = 200u;
-        rpc_poll_us   = 0u;
-        min_corner    = QNN_HTP_VCORNER_SVS2;
-        tgt_corner    = QNN_HTP_VCORNER_SVS;
-        max_corner    = QNN_HTP_VCORNER_NOM;
-        hmx_min       = QNN_HTP_EXP_VCORNER_LOW_SVS;
-        hmx_tgt       = QNN_HTP_EXP_VCORNER_SVS;
-        hmx_perf      = QNN_HTP_CLK_PERF_LOW;
+    if (!strcmp(eff_mode, "idle")) {
+        is_idle        = 1;
+        dcvs_mode      = QNN_HTP_POWERMODE_POWER_SAVER;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 500u;
+        rpc_poll_us    = 0u;
+        min_corner     = QNN_HTP_VCORNER_DISABLE;
+        tgt_corner     = QNN_HTP_VCORNER_DISABLE;
+        max_corner     = QNN_HTP_VCORNER_DISABLE;
+        hmx_min        = QNN_HTP_EXP_VCORNER_DISABLE;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_DISABLE;
+        hmx_max        = QNN_HTP_EXP_VCORNER_DISABLE;
+        hmx_perf       = QNN_HTP_CLK_PERF_LOW;
+        hmx_timeout_us = 250u;
+    } else if (!strcmp(eff_mode, "async_eco")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_POWER_SAVER;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 500u;
+        rpc_poll_us    = 0u;
+        min_corner     = QNN_HTP_VCORNER_SVS2;
+        tgt_corner     = QNN_HTP_VCORNER_SVS;
+        max_corner     = QNN_HTP_VCORNER_NOM;
+        hmx_min        = QNN_HTP_EXP_VCORNER_LOW_SVS;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_SVS;
+        hmx_max        = QNN_HTP_EXP_VCORNER_SVS;
+        hmx_perf       = QNN_HTP_CLK_PERF_LOW;
+        hmx_timeout_us = 250u;
+    } else if (!strcmp(eff_mode, "async_mid")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_POWER_SAVER;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 200u;
+        rpc_poll_us    = 0u;
+        min_corner     = QNN_HTP_VCORNER_SVS2;
+        tgt_corner     = QNN_HTP_VCORNER_NOM;
+        max_corner     = QNN_HTP_VCORNER_NOM;
+        hmx_min        = QNN_HTP_EXP_VCORNER_LOW_SVS;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_NOM;
+        hmx_max        = QNN_HTP_EXP_VCORNER_NOM;
+        hmx_perf       = QNN_HTP_CLK_PERF_LOW;
+        hmx_timeout_us = 500u;
+    } else if (!strcmp(eff_mode, "burst")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_PERF;
+        sleep_disable  = 1u;
+        sleep_lat_us   = 100u;
+        rpc_poll_us    = 9999u;
+        min_corner     = QNN_HTP_VCORNER_MAX;
+        tgt_corner     = QNN_HTP_VCORNER_MAX;
+        max_corner     = QNN_HTP_VCORNER_MAX;
+        hmx_min        = QNN_HTP_EXP_VCORNER_MAX;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_MAX;
+        hmx_max        = QNN_HTP_EXP_VCORNER_MAX;
+        hmx_timeout_us = 0u;
+    } else if (!strcmp(eff_mode, "turbo")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_PERF;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 100u;
+        rpc_poll_us    = 1000u;
+        min_corner     = QNN_HTP_VCORNER_SVS;
+        tgt_corner     = QNN_HTP_VCORNER_TURBO;
+        max_corner     = QNN_HTP_VCORNER_MAX;
+        hmx_min        = QNN_HTP_EXP_VCORNER_SVS;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_TUR;
+        hmx_max        = QNN_HTP_EXP_VCORNER_TUR;
+        hmx_timeout_us = 2000u;
+    } else if (!strcmp(eff_mode, "low")) {
+        dcvs_mode      = QNN_HTP_POWERMODE_POWER_SAVER;
+        sleep_disable  = 0u;
+        sleep_lat_us   = 200u;
+        rpc_poll_us    = 0u;
+        min_corner     = QNN_HTP_VCORNER_SVS2;
+        tgt_corner     = QNN_HTP_VCORNER_SVS;
+        max_corner     = QNN_HTP_VCORNER_NOM;
+        hmx_min        = QNN_HTP_EXP_VCORNER_LOW_SVS;
+        hmx_tgt        = QNN_HTP_EXP_VCORNER_SVS;
+        hmx_max        = QNN_HTP_EXP_VCORNER_SVS;
+        hmx_perf       = QNN_HTP_CLK_PERF_LOW;
+        hmx_timeout_us = 250u;
     }
 
-    QnnHtpPerfInfrastructure_PowerConfig_t dcvs, lat, poll, hmx;
+    QnnHtpPerfInfrastructure_PowerConfig_t dcvs, lat, poll, hmx, hmx_to;
     memset(&dcvs, 0, sizeof dcvs);
     dcvs.option = QNN_HTP_POWER_OPT_DCVS_V3;
     dcvs.dcvsV3Config.contextId = rt->power_id;
-    dcvs.dcvsV3Config.setDcvsEnable = 1; dcvs.dcvsV3Config.dcvsEnable = 1;
+    dcvs.dcvsV3Config.setDcvsEnable = 1; dcvs.dcvsV3Config.dcvsEnable = is_idle ? 0u : 1u;
     dcvs.dcvsV3Config.powerMode = dcvs_mode;
     dcvs.dcvsV3Config.setSleepLatency = 1; dcvs.dcvsV3Config.sleepLatency = sleep_lat_us;
     dcvs.dcvsV3Config.setSleepDisable = 1; dcvs.dcvsV3Config.sleepDisable = sleep_disable;
@@ -500,18 +569,123 @@ static int apply_power_profile(qnn_rt *rt, const char *mode) {
     hmx.hmxV2Config.hmxPickDefault = 0;
     hmx.hmxV2Config.hmxVoltageCornerMin = hmx_min;
     hmx.hmxV2Config.hmxVoltageCornerTarget = hmx_tgt;
-    hmx.hmxV2Config.hmxVoltageCornerMax = hmx_tgt;
+    hmx.hmxV2Config.hmxVoltageCornerMax = hmx_max;
     hmx.hmxV2Config.hmxPerfMode = hmx_perf;
 
-    const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs[] = {&dcvs, &lat, &poll, &hmx, NULL};
-    if (rt->perf->setPowerConfig(rt->power_id, cfgs) != QNN_SUCCESS_CODE) {
-        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs3[] = {&dcvs, &lat, &poll, NULL};
-        if (rt->perf->setPowerConfig(rt->power_id, cfgs3) != QNN_SUCCESS_CODE) return -1;
+    memset(&hmx_to, 0, sizeof hmx_to);
+    hmx_to.option = QNN_HTP_POWER_OPT_HMX_TIMEOUT_INTERVAL_US;
+    hmx_to.hmxTimeoutIntervalUsConfig = hmx_timeout_us;
+
+    // Each fallback drops one option the DSP generation in front of us may not know. An older
+    // HTP rejects the whole group over the one field it cannot parse, so a single call would
+    // turn a working power profile into none at all.
+    int applied_hmx_to = 0;
+    Qnn_ErrorHandle_t rc = 1;
+    if (hmx_timeout_us > 0u) {
+        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs5[] = {&dcvs, &lat, &poll, &hmx, &hmx_to, NULL};
+        rc = rt->perf->setPowerConfig(rt->power_id, cfgs5);
+        if (rc == QNN_SUCCESS_CODE) applied_hmx_to = 1;
     }
-    F4_LOGI("QNN HTP power profile='%s' sleepDisable=%u sleepLat=%uus rpcPoll=%uus core=0x%x..0x%x hmx=0x%x..0x%x",
-            (mode && *mode) ? mode : "balanced", sleep_disable, sleep_lat_us, rpc_poll_us,
-            min_corner, tgt_corner, hmx_min, hmx_tgt);
+    if (rc != QNN_SUCCESS_CODE) {
+        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs4[] = {&dcvs, &lat, &poll, &hmx, NULL};
+        rc = rt->perf->setPowerConfig(rt->power_id, cfgs4);
+    }
+    if (rc != QNN_SUCCESS_CODE) {
+        const QnnHtpPerfInfrastructure_PowerConfig_t *cfgs3[] = {&dcvs, &lat, &poll, NULL};
+        rc = rt->perf->setPowerConfig(rt->power_id, cfgs3);
+    }
+    if (rc != QNN_SUCCESS_CODE) return -1;
+
+    snprintf(rt->power_mode, sizeof rt->power_mode, "%s", eff_mode);
+    F4_LOGI("QNN HTP power profile='%s' sleepDisable=%u sleepLat=%uus rpcPoll=%uus hmxTo=%uus(%d) core=0x%x..0x%x..0x%x hmx=0x%x..0x%x..0x%x",
+            eff_mode, sleep_disable, sleep_lat_us, rpc_poll_us, hmx_timeout_us, applied_hmx_to,
+            min_corner, tgt_corner, max_corner, hmx_min, hmx_tgt, hmx_max);
     return 0;
+}
+
+int wl_fsr4_qnn_set_power_mode(const char *power_mode) {
+    if (!power_mode || !*power_mode) return -1;
+    pthread_mutex_lock(&g_rt_mu);
+    // One runtime serves both NPU backends. A dormant worker that decides its queue has been
+    // empty for 500 ms must not withdraw the votes out from under the other one, which may be
+    // mid-graph: any execution inside the last 450 ms means the HTP is not idle at all.
+    if (strcmp(power_mode, "idle") == 0 && g_rt.last_exec_ms > 0.0 &&
+        (mono_ms() - g_rt.last_exec_ms) < 450.0) {
+        pthread_mutex_unlock(&g_rt_mu);
+        return 0;
+    }
+    int rc = -1;
+    if (g_rt.refs > 0 && g_rt.has_power_id && g_rt.perf) {
+        rc = apply_power_profile(&g_rt, power_mode);
+    }
+    pthread_mutex_unlock(&g_rt_mu);
+    return rc;
+}
+
+const char *wl_fsr4_qnn_get_power_mode(void) {
+    return g_rt.power_mode[0] ? g_rt.power_mode : "balanced";
+}
+
+void wl_fsr4_pin_worker_non_prime(const char *worker_name) {
+    long ncpus_l = sysconf(_SC_NPROCESSORS_CONF);
+    int ncpus = (ncpus_l > 0 && ncpus_l <= 32) ? (int)ncpus_l : 8;
+    if (ncpus < 4) return;
+
+    long freqs[32];
+    long max_freq = 0;
+    int freq_count = 0;
+    for (int i = 0; i < ncpus; i++) {
+        freqs[i] = 0;
+        char path[96];
+        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            long khz = 0;
+            if (fscanf(f, "%ld", &khz) == 1 && khz > 0) {
+                freqs[i] = khz;
+                if (khz > max_freq) max_freq = khz;
+                freq_count++;
+            }
+            fclose(f);
+        }
+    }
+
+    // A worker that waits on the GPU wants latency, not throughput, and it must not hold a
+    // Prime core for the whole session: the game thread needs that core more than this one
+    // does. Highest max-frequency cores are the Prime ones by construction.
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    int pinned = 0;
+    uint32_t mask = 0u;
+    if (freq_count >= 4 && max_freq > 0) {
+        for (int i = 0; i < ncpus; i++) {
+            if (freqs[i] > 0 && freqs[i] < max_freq) {
+                CPU_SET(i, &cpuset);
+                mask |= (1u << i);
+                pinned++;
+            }
+        }
+    }
+    // cpufreq is unreadable under some SELinux policies; an 8-core Snapdragon is 2 Prime plus
+    // 6 otherwise, so the top two are the ones to leave alone.
+    if (pinned < 2 && ncpus >= 8) {
+        CPU_ZERO(&cpuset);
+        pinned = 0;
+        mask = 0u;
+        int limit = ncpus - 2;
+        if (limit > 6) limit = 6;
+        for (int i = 0; i < limit; i++) {
+            CPU_SET(i, &cpuset);
+            mask |= (1u << i);
+            pinned++;
+        }
+    }
+    if (pinned >= 2) {
+        if (sched_setaffinity(0, sizeof cpuset, &cpuset) == 0) {
+            F4_LOGI("Pinned %s worker to %d non-Prime CPUs (mask=0x%x, max_prime=%ldkHz)",
+                    worker_name ? worker_name : "npu", pinned, mask, max_freq);
+        }
+    }
 }
 
 static void rt_teardown_locked(void) {
@@ -985,8 +1159,11 @@ int wl_fsr4_qnn_exec(wl_fsr4_qnn *q, int preset, int slot, double *out_ms) {
         return 0;
     }
     double t0 = mono_ms();
+    g_rt.last_exec_ms = t0;
     Qnn_ErrorHandle_t qe = g_rt.Q->graphExecute(p->graph, &p->in_t[slot], 1, &p->out_t[slot], 1, NULL, NULL);
-    double dt = mono_ms() - t0;
+    double t1 = mono_ms();
+    g_rt.last_exec_ms = t1;
+    double dt = t1 - t0;
     pthread_mutex_unlock(&g_rt_mu);
 
     civac_range(q->buf.mapped + off_out, WL_FSR4_TENSOR_BYTES, q->dline);
@@ -1269,7 +1446,7 @@ static int compile_wpack_attempt_locked(const char *fsr4_dir, const uint8_t *wpk
             params[nparams].paramType = QNN_PARAMTYPE_SCALAR;
             params[nparams].name = "group";
             params[nparams].scalarParam.dataType = QNN_DATATYPE_UINT_32;
-            params[nparams].scalarParam.uint32Value = 1u;
+            params[nparams].scalarParam.uint32Value = od.p2 ? od.p2 : 1u;
             nparams++;
         } else if (od.op_type == WPK_OP_RELU) {
             type_name = "Relu";
@@ -1535,8 +1712,11 @@ int wl_fsr4_qnn_exec_custom(wl_fsr4_qnn *q, int slot, uint32_t in_bytes, uint32_
         return 0;
     }
     double t0 = mono_ms();
+    g_rt.last_exec_ms = t0;
     Qnn_ErrorHandle_t qe = g_rt.Q->graphExecute(p->graph, &p->in_t[slot], 1, &p->out_t[slot], 1, NULL, NULL);
-    double dt = mono_ms() - t0;
+    double t1 = mono_ms();
+    g_rt.last_exec_ms = t1;
+    double dt = t1 - t0;
     pthread_mutex_unlock(&g_rt_mu);
 
     civac_range(q->buf.mapped + off_out, out_bytes, q->dline);
@@ -1564,8 +1744,11 @@ int wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
         return 0;
     }
     double t0 = mono_ms();
+    g_rt.last_exec_ms = t0;
     Qnn_ErrorHandle_t qe = g_rt.Q->graphExecute(p->graph, &p->in_t[slot], 1, &p->out_t[slot], 1, NULL, NULL);
-    double dt = mono_ms() - t0;
+    double t1 = mono_ms();
+    g_rt.last_exec_ms = t1;
+    double dt = t1 - t0;
     pthread_mutex_unlock(&g_rt_mu);
 
     if (!zero_copy) {
@@ -1669,8 +1852,11 @@ int wl_fsr4_qnn_exec_builtin(wl_fsr4_qnn *q, int slot, double *out_ms) {
         return 0;
     }
     double t0 = mono_ms();
+    g_rt.last_exec_ms = t0;
     Qnn_ErrorHandle_t qe = g_rt.Q->graphExecute(p->graph, &p->in_t[slot], 1, &p->out_t[slot], 1, NULL, NULL);
-    double dt = mono_ms() - t0;
+    double t1 = mono_ms();
+    g_rt.last_exec_ms = t1;
+    double dt = t1 - t0;
     pthread_mutex_unlock(&g_rt_mu);
 
     civac_range(q->buf.mapped + off_out, WL_FSR4_BUILTIN_OUT_BYTES, q->dline);

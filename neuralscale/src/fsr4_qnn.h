@@ -75,6 +75,9 @@ int          wl_fsr4_qnn_exec_offsets_zc(wl_fsr4_qnn *q, int slot,
                                          uint64_t in_off, uint32_t in_bytes,
                                          uint64_t out_off, uint32_t out_bytes,
                                          int zero_copy, double *out_ms);
+int          wl_fsr4_qnn_set_power_mode(const char *power_mode);
+const char  *wl_fsr4_qnn_get_power_mode(void);
+void         wl_fsr4_pin_worker_non_prime(const char *worker_name);
 const char  *wl_fsr4_qnn_last_error(void);
 void         wl_fsr4_qnn_free(wl_fsr4_qnn *q);
 
@@ -281,10 +284,11 @@ typedef struct {
 } QnnHtpPerfInfrastructure_PowerConfig_t;
 
 enum {
-    QNN_HTP_POWER_OPT_DCVS_V3             = 1,
-    QNN_HTP_POWER_OPT_RPC_CONTROL_LATENCY = 2,
-    QNN_HTP_POWER_OPT_RPC_POLLING_TIME    = 3,
-    QNN_HTP_POWER_OPT_HMX_V2              = 5,
+    QNN_HTP_POWER_OPT_DCVS_V3                 = 1,
+    QNN_HTP_POWER_OPT_RPC_CONTROL_LATENCY     = 2,
+    QNN_HTP_POWER_OPT_RPC_POLLING_TIME        = 3,
+    QNN_HTP_POWER_OPT_HMX_TIMEOUT_INTERVAL_US = 4,
+    QNN_HTP_POWER_OPT_HMX_V2                  = 5,
     QNN_HTP_POWERMODE_ADJUST_UPDOWN       = 0x01,
     QNN_HTP_POWERMODE_POWER_SAVER         = 0x04,
     QNN_HTP_POWERMODE_PERF                = 0x10,
