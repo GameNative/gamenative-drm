@@ -26,6 +26,7 @@
 
 #include "fsr4_seam_proto.h"
 #include "fsr4_pipeline.h"
+#include "fsr4_qnn.h"
 #include "fsr_gpu_timer.h"
 
 #ifndef VK_KHR_compute_shader_derivatives
@@ -625,11 +626,11 @@ static void write_live_status(const WlFsr4Pipeline *pipe, const LiveCtrlState *c
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f,
-            "layer=1\ndriver=%s\nahb=%s\nnpu_state=%s\nrdr2_patch=%s\n"
+            "layer=1\ndriver=%s\nahb=%s\nnpu_state=%s\nhtp_power=%s\nrdr2_patch=%s\n"
             "engine=%s\nbackend=%s\nbackend_tag=%s\nnpu_sync=%s\nsharpness=%.2f\n"
             "enabled=%d\nactive=%d\nnpu=%d\napi=%s\nquality=%s\n"
             "render=%ux%u\noutput=%ux%u\npreset=%s\ngpu_us=%u\nhtp_us=%u\ndispatches=%llu\nreason=%s\nts_ms=%llu\n",
-            g_real_gpu_name, ahb_mode, npu_state, rdr2_str,
+            g_real_gpu_name, ahb_mode, npu_state, wl_fsr4_qnn_get_power_mode(), rdr2_str,
             eng_legacy, b_id, b_tag, ctrl->npu_sync ? "sync" : "async", ctrl->sharpness,
             ctrl->enabled, active, npu, api_source_name(api), quality_mode_name(qm, rw, ow),
             rw, rh, ow, oh, preset == 1 ? "ultraperf" : "perf",

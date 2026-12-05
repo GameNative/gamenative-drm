@@ -35,7 +35,7 @@ enum {
     F411_UW            = 1920u,
     F411_UH            = 1080u,
     F411_DESC_COUNT    = 128u,
-    F411_DESC_SLOTS    = 4u,   /* 2 frames x (pre + post descriptor buffers) */
+    F411_DESC_SLOTS    = 8u,   /* 4 frames x (pre + post descriptor buffers) */
     F411_SCRATCH_BYTES = 20880256u,
     F411_CONST_BYTES   = 2048u,
     F411_PASS_COUNT    = 28u,
@@ -460,6 +460,15 @@ static int f411_load_preset(WlFsr411FullGpu *p, int idx) {
 }
 
 // ---- Optional Hexagon HTP NPU offload worker for FSR 4.1.1 Full (Zero-Copy AHB) ----
+/// The profile an async rung asks for. Rung 2 is whatever the user picked, so a session on
+/// `turbo` or `burst` still ends up where it asked to be; the rungs below it exist so the
+/// default path does not have to pay for that.
+static const char *f411_htp_gear_mode(int gear, const char *base_mode) {
+    if (gear <= 0) return "async_eco";
+    if (gear == 1) return "async_mid";
+    return (base_mode && *base_mode) ? base_mode : "balanced";
+}
+
 static void *f411_npu_init_worker(void *arg) {
     WlFsr411FullGpu *p = (WlFsr411FullGpu *)arg;
     const uint64_t in_offs[2]  = {
@@ -497,10 +506,37 @@ static void *f411_npu_init_worker(void *arg) {
 
 static void *f411_npu_exec_worker(void *arg) {
     WlFsr411FullGpu *p = (WlFsr411FullGpu *)arg;
+    wl_fsr4_pin_worker_non_prime("fsr411_full_npu");
+
+    const int is_burst_override = (strcmp(p->power_mode, "burst") == 0);
+    int htp_gear = is_burst_override ? 2 : 0;
+    int last_was_sync = -1;
+    int htp_is_idle = 0;
+    double ema_frame_ms = 22.0;
+    double ema_htp_ms = 0.0;
+    double ema_pre_us = 0.0;
+    int high_pressure_frames = 0;
+    int low_pressure_frames = 0;
+    int64_t last_dispatch_ns = 0;
+
     for (;;) {
         pthread_mutex_lock(&p->npu_mu);
         while (p->npu_q_head == p->npu_q_tail && !p->npu_stop) {
-            pthread_cond_wait(&p->npu_cv, &p->npu_mu);
+            if (!htp_is_idle && p->npu_qnn) {
+                struct timespec dl;
+                clock_gettime(CLOCK_REALTIME, &dl);
+                dl.tv_nsec += 500000000L;
+                if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+                int wrc = pthread_cond_timedwait(&p->npu_cv, &p->npu_mu, &dl);
+                if (wrc == ETIMEDOUT && p->npu_q_head == p->npu_q_tail && !p->npu_stop) {
+                    pthread_mutex_unlock(&p->npu_mu);
+                    wl_fsr4_qnn_set_power_mode("idle");
+                    htp_is_idle = 1;
+                    pthread_mutex_lock(&p->npu_mu);
+                }
+            } else {
+                pthread_cond_wait(&p->npu_cv, &p->npu_mu);
+            }
         }
         if (p->npu_stop) {
             pthread_mutex_unlock(&p->npu_mu);
@@ -513,38 +549,94 @@ static void *f411_npu_exec_worker(void *arg) {
         p->npu_q_head++;
         pthread_mutex_unlock(&p->npu_mu);
 
+        // A synchronous frame is the user's own profile: it was chosen for the frame budget and
+        // there is no slack to spend on dividends. An asynchronous one has a queue behind it, so
+        // the cheapest rung that still meets the frame is the right one, and coming back from
+        // idle has to re-assert the profile because the votes were withdrawn.
+        if (p->npu_qnn) {
+            if (is_sync) {
+                if (last_was_sync != 1 || htp_is_idle) {
+                    wl_fsr4_qnn_set_power_mode(p->power_mode);
+                    last_was_sync = 1;
+                    htp_is_idle = 0;
+                    high_pressure_frames = 0;
+                    low_pressure_frames = 0;
+                }
+            } else {
+                if (last_was_sync != 0) {
+                    htp_gear = is_burst_override ? 2 : 0;
+                    last_was_sync = 0;
+                    htp_is_idle = 0;
+                    high_pressure_frames = 0;
+                    low_pressure_frames = 0;
+                    ema_frame_ms = 22.0;
+                    ema_htp_ms = 0.0;
+                    wl_fsr4_qnn_set_power_mode(f411_htp_gear_mode(htp_gear, p->power_mode));
+                } else if (htp_is_idle) {
+                    wl_fsr4_qnn_set_power_mode(f411_htp_gear_mode(htp_gear, p->power_mode));
+                    htp_is_idle = 0;
+                }
+            }
+        }
+
         int gpu_ready = 0;
         if (is_sync && p->ev_e1[slot] && p->vk.GetEventStatus) {
-            struct timespec t0, now;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            int64_t t0_ns = (int64_t)t0.tv_sec * 1000000000LL + (int64_t)t0.tv_nsec;
-            const int64_t spin_limit_ns = 3000000LL;   // 3 ms adaptive spin window
-            const int64_t max_wait_ns   = 250000000LL; // 250 ms hard timeout
-            while (!p->npu_stop) {
-                if (p->vk.GetEventStatus(p->vk.device, p->ev_e1[slot]) == VK_EVENT_SET) {
-                    gpu_ready = 1;
-                    break;
+            // The GPU has just been handed this frame's commands, so the wait is one frame of
+            // work and it is predictable: sleep most of the measured average, then spin the
+            // last 200 us. A 3 ms sched_yield loop woke the thread thousands of times a second
+            // to do nothing, and the launch of the graph was the only thing it bought.
+            if (p->vk.GetEventStatus(p->vk.device, p->ev_e1[slot]) == VK_EVENT_SET) {
+                gpu_ready = 1;
+            } else {
+                struct timespec t0, now;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                int64_t t0_ns = (int64_t)t0.tv_sec * 1000000000LL + (int64_t)t0.tv_nsec;
+                if (ema_pre_us >= 250.0 && !p->npu_stop) {
+                    int64_t sleep_us = (int64_t)(ema_pre_us * 0.70);
+                    if (sleep_us < 100) sleep_us = 100;
+                    if (sleep_us > 12000) sleep_us = 12000;
+                    struct timespec st = { 0, (long)(sleep_us * 1000LL) };
+                    clock_nanosleep(CLOCK_MONOTONIC, 0, &st, NULL);
                 }
                 clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t elapsed_ns = ((int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec) - t0_ns;
-                if (elapsed_ns >= max_wait_ns) break;
-                if (elapsed_ns < spin_limit_ns) {
-                    sched_yield();
-                } else {
-                    struct timespec ts = { 0, 50000L };
-                    nanosleep(&ts, NULL);
+                int64_t spin_start_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+                const int64_t spin_limit_ns = 200000LL;
+                const int64_t max_wait_ns   = 250000000LL;
+                while (!p->npu_stop) {
+                    if (p->vk.GetEventStatus(p->vk.device, p->ev_e1[slot]) == VK_EVENT_SET) {
+                        gpu_ready = 1;
+                        clock_gettime(CLOCK_MONOTONIC, &now);
+                        int64_t ready_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+                        double wait_us = (double)(ready_ns - t0_ns) * 1e-3;
+                        if (wait_us >= 50.0 && wait_us <= 25000.0) {
+                            ema_pre_us = (ema_pre_us <= 0.0) ? wait_us : (0.80 * ema_pre_us + 0.20 * wait_us);
+                        }
+                        break;
+                    }
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+                    if ((now_ns - t0_ns) >= max_wait_ns) break;
+                    if ((now_ns - spin_start_ns) < spin_limit_ns) {
+                        sched_yield();
+                    } else {
+                        struct timespec ts = { 0, 100000L };
+                        clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+                    }
                 }
             }
         } else if (p->npu_retire_buf.mapped) {
+            // The retire slot is written by a compute pass that follows the graph, so the first
+            // look is always too early: one 1 ms sleep covers the common case, then 250 us
+            // steps. Polling this at 50 us cost 20 timer wakeups per frame for the same answer.
             volatile uint32_t *rp = (volatile uint32_t *)p->npu_retire_buf.mapped;
-            for (int iter = 0; iter < 5000 && !p->npu_stop; iter++) {
+            for (int iter = 0; iter < 1000 && !p->npu_stop; iter++) {
                 uint32_t cur_seq = __atomic_load_n(&rp[slot], __ATOMIC_ACQUIRE);
                 if ((int32_t)(cur_seq - seq) >= 0) {
                     gpu_ready = 1;
                     break;
                 }
-                struct timespec ts = { 0, 50000L };
-                nanosleep(&ts, NULL);
+                struct timespec ts = { 0, (iter == 0) ? 1000000L : 250000L };
+                clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
             }
         }
 
@@ -564,6 +656,51 @@ static void *f411_npu_exec_worker(void *arg) {
                 if (p->npu_ahb_staging && p->npu_ahb_mapped) {
                     uint8_t *qptr = (uint8_t *)wl_fsr4_qnn_mapped(p->npu_qnn);
                     if (qptr) memcpy(p->npu_ahb_mapped + off_out, qptr + off_out, WL_FSR411_FULL_OUT_BYTES);
+                }
+
+                // The gear follows the ratio of graph time to frame time, not the graph time on
+                // its own: 12 ms of HTP inside a 33 ms frame is idle room, the same 12 ms inside a
+                // 16 ms frame is the frame. Upshifts are quick to avoid a dropped frame, downshifts
+                // are slow so a single hitch does not walk the vote down and back up again.
+                struct timespec ts_now;
+                clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                int64_t now_ns = (int64_t)ts_now.tv_sec * 1000000000LL + (int64_t)ts_now.tv_nsec;
+                if (last_dispatch_ns > 0) {
+                    double dt_ms = (double)(now_ns - last_dispatch_ns) * 1e-6;
+                    if (dt_ms >= 4.0 && dt_ms <= 250.0) {
+                        ema_frame_ms = 0.85 * ema_frame_ms + 0.15 * dt_ms;
+                    }
+                }
+                last_dispatch_ns = now_ns;
+                ema_htp_ms = (ema_htp_ms <= 0.0) ? ms : (0.80 * ema_htp_ms + 0.20 * ms);
+
+                if (!is_sync && !is_burst_override) {
+                    if (ema_htp_ms > 0.68 * ema_frame_ms) {
+                        high_pressure_frames++;
+                        low_pressure_frames = 0;
+                        if (high_pressure_frames >= 10 && htp_gear < 2) {
+                            htp_gear++;
+                            high_pressure_frames = 0;
+                            const char *next_mode = f411_htp_gear_mode(htp_gear, p->power_mode);
+                            F411_LOGI("Async HTP upshift -> '%s' (ema_htp=%.2fms > 68%% of frame=%.2fms)",
+                                      next_mode, ema_htp_ms, ema_frame_ms);
+                            wl_fsr4_qnn_set_power_mode(next_mode);
+                        }
+                    } else if (ema_htp_ms < 0.42 * ema_frame_ms) {
+                        low_pressure_frames++;
+                        high_pressure_frames = 0;
+                        if (low_pressure_frames >= 60 && htp_gear > 0) {
+                            htp_gear--;
+                            low_pressure_frames = 0;
+                            const char *next_mode = f411_htp_gear_mode(htp_gear, p->power_mode);
+                            F411_LOGI("Async HTP downshift -> '%s' (ema_htp=%.2fms < 42%% of frame=%.2fms)",
+                                      next_mode, ema_htp_ms, ema_frame_ms);
+                            wl_fsr4_qnn_set_power_mode(next_mode);
+                        }
+                    } else {
+                        high_pressure_frames = 0;
+                        low_pressure_frames = 0;
+                    }
                 }
             }
         }
@@ -866,6 +1003,7 @@ WlFsr411FullGpu *wl_fsr411_full_gpu_create(const WlVkDispatch *vk, const char *f
             }
             memset(p->desc_buf[s][i].mapped, 0, (size_t)p->desc_buf[s][i].size);
         }
+        f411_write_buf_desc(p, (int)s, 11u, &p->scratch_buf);
         f411_write_buf_desc(p, (int)s, 62u, &p->scratch_buf);
     }
 
@@ -1003,6 +1141,7 @@ static void f411_write_frame_descs(WlFsr411FullGpu *p, int slot, VkImageView vco
         f411_write_buf_desc(p, slot, 30u, &pr->init_buf);
         p->last_preset_slot[slot] = preset;
     }
+    f411_write_buf_desc_addr(p, slot, 11u, scratch_addr, scratch_sz);
     f411_write_buf_desc_addr(p, slot, 62u, scratch_addr, scratch_sz);
     f411_write_img_desc(p, slot, 12u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, p->img_hist.view);
     f411_write_img_desc(p, slot, 13u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, vmv);
@@ -1283,7 +1422,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
         }
     }
 
-    int base_slot = (int)((p->frame_idx & 1u) * 2u);
+    int base_slot = (int)((p->frame_idx & 3u) * 2u);
     int slot_pre  = base_slot;
     int slot_post = base_slot + 1;
 
