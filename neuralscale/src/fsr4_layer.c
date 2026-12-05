@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <time.h>
@@ -427,6 +428,7 @@ static const char *api_source_name(uint32_t api) {
         case WLFSR4_API_FSR3_DX12: return "FSR 3 (DX12)";
         case WLFSR4_API_FSR2_VK:   return "FSR 2 (Vulkan)";
         case WLFSR4_API_FSR2_DX12: return "FSR 2 (DX12)";
+        case WLFSR4_API_NGX_DX11:  return "DLSS (DX11)";
         default:                   return "None";
     }
 }
@@ -1567,6 +1569,53 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
         dcfg.anti_throttle = live_ctrl.anti_throttle;
         dcfg.thermal_headroom = live_ctrl.thermal_headroom;
         dcfg.batt_temp_c = live_ctrl.batt_temp_c;
+        // Per-game quirks, read once per process. They exist because a title can describe itself
+        // wrongly in the frame it hands over — the caller's own colour space, exposure and
+        // motion-vector scale are more reliable than the flags the guest set — and the only place
+        // that knows which title is running is the app, which passes them as environment.
+        {
+            static int q_init;
+            static int q_nonlinear;   /* 1 = sRGB, 2 = PQ */
+            static int q_auto_exp;
+            static int q_no_disp_mv;
+            static int q_avoid_fsr4;
+            if (!q_init) {
+                const char *nl = getenv("GN_FSR4_NONLINEAR_COLOR");
+                if (nl && *nl) {
+                    if (!strcasecmp(nl, "pq")) q_nonlinear = 2;
+                    else if (strcasecmp(nl, "0") && strcasecmp(nl, "none") && strcasecmp(nl, "off")) q_nonlinear = 1;
+                }
+                const char *ae = getenv("GN_FSR4_FORCE_AUTO_EXPOSURE");
+                if (ae && (*ae == '1' || !strcasecmp(ae, "true"))) q_auto_exp = 1;
+                const char *dmv = getenv("GN_FSR4_DISABLE_DISPLAY_RES_MV");
+                if (dmv && (*dmv == '1' || !strcasecmp(dmv, "true"))) q_no_disp_mv = 1;
+                const char *af4 = getenv("GN_FSR4_AVOID_FSR4");
+                if (af4 && (*af4 == '1' || !strcasecmp(af4, "true"))) q_avoid_fsr4 = 1;
+                q_init = 1;
+                if (q_nonlinear || q_auto_exp || q_no_disp_mv || q_avoid_fsr4) {
+                    F4_LOGI("per-game quirks: nonlinear=%d autoExp=%d noDispMV=%d avoidFsr4=%d",
+                            q_nonlinear, q_auto_exp, q_no_disp_mv, q_avoid_fsr4);
+                }
+            }
+            // A PQ-encoded frame is already linear-light after the transfer, so the HDR flag
+            // would make the shader apply it twice; an sRGB one needs the output tagged instead.
+            if (q_nonlinear == 1) {
+                frame.flags &= ~WLFSR4_FLAG_HDR;
+                frame.flags |= WLFSR4_FLAG_SRGB_OUT;
+            } else if (q_nonlinear == 2) {
+                frame.flags &= ~WLFSR4_FLAG_HDR;
+            }
+            if (q_auto_exp) frame.flags |= WLFSR4_FLAG_AUTO_EXPOSURE;
+            if (q_no_disp_mv) frame.flags &= ~WLFSR4_FLAG_DISPLAY_RES_MV;
+            if (q_avoid_fsr4 &&
+                (dcfg.backend == WL_FSR_BACKEND_AUTO ||
+                 dcfg.backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU ||
+                 dcfg.backend == WL_FSR_BACKEND_FSR4_1_LITE_GPU ||
+                 dcfg.backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU ||
+                 dcfg.backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU)) {
+                dcfg.backend = WL_FSR_BACKEND_FSR3_GPU;
+            }
+        }
         WlFsrDispatchResult dres;
         memset(&dres, 0, sizeof dres);
         int rc = wl_fsr4_pipe_dispatch(d->pipe, cb, &frame, &dcfg, &dres);

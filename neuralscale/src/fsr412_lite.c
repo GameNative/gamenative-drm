@@ -1333,10 +1333,15 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
 
     // Tier 1.2: Skip 0010.spv Auto-Exposure SPD when the game supplies ExposureTexture,
     // explicit pre_exposure, or LDR input (saving ~0.2-0.3 ms GPU every frame!).
-    int have_ext_exp  = (exp_img != VK_NULL_HANDLE && exp_fmt != VK_FORMAT_UNDEFINED);
+    //
+    // WLFSR4_FLAG_AUTO_EXPOSURE forces the pass back on: a title whose own exposure texture is a
+    // stale or per-camera constant reads worse through its values than through the SPD that
+    // measures the frame, and only the caller knows which one it has.
+    int force_auto_exp = (frame->flags & WLFSR4_FLAG_AUTO_EXPOSURE) != 0u;
+    int have_ext_exp  = !force_auto_exp && (exp_img != VK_NULL_HANDLE && exp_fmt != VK_FORMAT_UNDEFINED);
     int is_hdr        = (frame->flags & WLFSR4_FLAG_HDR) != 0u;
     int has_custom_pe = (isfinite(frame->pre_exposure) && frame->pre_exposure > 1e-4f && fabsf(frame->pre_exposure - 1.0f) > 1e-3f);
-    int run_spd       = !(have_ext_exp || !is_hdr || has_custom_pe);
+    int run_spd       = force_auto_exp || !(have_ext_exp || !is_hdr || has_custom_pe);
 
     if (have_ext_exp) {
         // Shift previous exposure (0,0)->(1,0) and copy current game ExposureTexture -> (0,0)

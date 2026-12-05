@@ -73,6 +73,7 @@ enum {
     WLFSR4_API_FSR3_DX12  = 8,
     WLFSR4_API_FSR2_VK    = 9,
     WLFSR4_API_FSR2_DX12  = 10,
+    WLFSR4_API_NGX_DX11   = 11,
 };
 
 // Preset hint
