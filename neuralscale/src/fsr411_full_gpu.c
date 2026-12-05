@@ -111,6 +111,7 @@ struct WlFsr411FullGpu {
     char fail_reason[64];
     int ready;
     int imgs_inited;
+    int imgs_in_post_layout;
     int need_reset;
     int spd_was_run;
     int direct_out_logged;
@@ -166,6 +167,9 @@ struct WlFsr411FullGpu {
 
     VkEvent ev_e1[2];
     VkEvent ev_e2[2];
+    // Set by the HTP worker when a slot's graph has finished. The GPU waits on this instead of the
+    // CPU blocking in the dispatch, so a frame is never held up by last frame's inference.
+    VkEvent ev_async_done[2];
 
     pthread_t npu_thr;
     int npu_thr_started;
@@ -705,8 +709,12 @@ static void *f411_npu_exec_worker(void *arg) {
             }
         }
 
+        // Signal whichever event this frame's consumer is waiting on, even after a timeout, so the
+        // GPU can never wait on an event that will not come.
         if (is_sync && p->ev_e2[slot] && p->vk.SetEvent) {
             p->vk.SetEvent(p->vk.device, p->ev_e2[slot]);
+        } else if (!is_sync && p->ev_async_done[slot] && p->vk.SetEvent) {
+            p->vk.SetEvent(p->vk.device, p->ev_async_done[slot]);
         }
 
         pthread_mutex_lock(&p->npu_mu);
@@ -834,6 +842,7 @@ static int f411_bind_npu_vk_resources(WlFsr411FullGpu *p) {
         for (int s = 0; s < 2; s++) {
             vk->CreateEvent(vk->device, &eci, NULL, &p->ev_e1[s]);
             vk->CreateEvent(vk->device, &eci, NULL, &p->ev_e2[s]);
+            vk->CreateEvent(vk->device, &eci, NULL, &p->ev_async_done[s]);
         }
     }
 
@@ -1038,6 +1047,7 @@ void wl_fsr411_full_gpu_release_sync_events(WlFsr411FullGpu *p) {
     if (p->vk.SetEvent) {
         for (int s = 0; s < 2; s++) {
             if (p->ev_e2[s]) p->vk.SetEvent(p->vk.device, p->ev_e2[s]);
+            if (p->ev_async_done[s]) p->vk.SetEvent(p->vk.device, p->ev_async_done[s]);
         }
     }
 }
@@ -1106,6 +1116,58 @@ static void f411_compute_bar2(WlFsr411FullGpu *p, VkCommandBuffer cb) {
     f411_mem_bar2(p, cb,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+}
+
+// The three internal 1080p images only ever sit in one of two layouts, and the pass that follows
+// decides which. Tracking the current one turns the twelve single-image transitions a frame used to
+// record into two batched ones, and drops the pairs that cancel out entirely.
+// want_post=0: hist/recurrent SHADER_READ_ONLY, reproj GENERAL.
+// want_post=1: hist/recurrent GENERAL, reproj SHADER_READ_ONLY.
+static void f411_set_internal_layout(WlFsr411FullGpu *p, VkCommandBuffer cb, int want_post) {
+    if (p->imgs_in_post_layout == want_post) return;
+    VkImageMemoryBarrier2 bs[3];
+    memset(bs, 0, sizeof bs);
+    for (int i = 0; i < 3; i++) {
+        bs[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        bs[i].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        bs[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        bs[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bs[i].subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    }
+    bs[0].image = p->img_hist.img;
+    bs[1].image = p->img_recurrent.img;
+    bs[2].image = p->img_reproj.img;
+    if (want_post) {
+        bs[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bs[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[0].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        bs[0].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        bs[1].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bs[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[1].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        bs[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        bs[2].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[2].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bs[2].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        bs[2].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    } else {
+        bs[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bs[0].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        bs[0].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        bs[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bs[1].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        bs[1].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        bs[2].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bs[2].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bs[2].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        bs[2].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
+    VkDependencyInfo dep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0, 0, NULL, 0, NULL, 3u, bs };
+    p->vk.CmdPipelineBarrier2(cb, &dep);
+    p->imgs_in_post_layout = want_post;
 }
 
 static VkImageAspectFlags f411_dep_asp(VkFormat fmt) {
@@ -1344,14 +1406,10 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         }
         p->imgs_inited = 1;
+        p->imgs_in_post_layout = 0;
         p->spd_was_run = 0;
     } else {
-        f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        f411_set_internal_layout(p, cb, 0);
     }
 
     // One-time clear of NPU zero-copy AHB buffer so halo bytes start at 0
@@ -1442,7 +1500,8 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
         // ---- FSR 4.1.1 Full INT8 NPU (SYNC / ZERO-COPY AHB — ONLY 2-3 GPU SHADERS!) ----
         int ns = (int)(p->npu_frame_idx & 1u);
         uint32_t seq = (uint32_t)(++p->npu_frame_idx);
-        p->npu_slot_meta_valid[ns] = 0;
+        p->npu_slot_meta_valid[0] = 0;
+        p->npu_slot_meta_valid[1] = 0;
         if (p->vk.ResetEvent) {
             p->vk.ResetEvent(p->vk.device, p->ev_e1[ns]);
             p->vk.ResetEvent(p->vk.device, p->ev_e2[ns]);
@@ -1526,7 +1585,27 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
         uint32_t seq = (uint32_t)(++p->npu_frame_idx);
 
         int prev_ready = 0;
-        if (p->npu_slot_submitted[prev] && p->npu_slot_meta_valid[prev]) {
+        // With events available the CPU only blocks when the slot it is about to overwrite is still
+        // being read by the HTP — two frames behind in steady state, so normally never. Everything
+        // else is ordered on the GPU timeline by the wait recorded below.
+        int use_gpu_event_async = (p->vk.CmdWaitEvents && p->vk.CmdResetEvent && p->vk.SetEvent &&
+                                   p->ev_async_done[0] && p->ev_async_done[1]);
+        if (use_gpu_event_async) {
+            if (p->npu_slot_submitted[cur]) {
+                pthread_mutex_lock(&p->npu_mu);
+                if (!p->npu_slot_done[cur] && !p->npu_stop) {
+                    struct timespec dl;
+                    clock_gettime(CLOCK_REALTIME, &dl);
+                    dl.tv_nsec += 200000000L;
+                    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+                    while (!p->npu_slot_done[cur] && !p->npu_stop) {
+                        if (pthread_cond_timedwait(&p->npu_done_cv, &p->npu_mu, &dl) == ETIMEDOUT) break;
+                    }
+                }
+                pthread_mutex_unlock(&p->npu_mu);
+            }
+            prev_ready = (p->npu_slot_submitted[prev] && p->npu_slot_meta_valid[prev]);
+        } else if (p->npu_slot_submitted[prev] && p->npu_slot_meta_valid[prev]) {
             pthread_mutex_lock(&p->npu_mu);
             struct timespec dl;
             clock_gettime(CLOCK_REALTIME, &dl);
@@ -1547,16 +1626,25 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
             VkDeviceAddress prev_out = p->npu_ahb_addr + (VkDeviceSize)prev * WL_FSR411_FULL_SLOT_STRIDE + WL_FSR411_FULL_OUT_OFFSET;
             f411_write_frame_descs(p, slot_post, vcol, vdep, vmv, p->npu_color_copy[prev].view, vout_target,
                                    prev_out, WL_FSR411_FULL_OUT_BYTES, pr, preset);
-            f411_mem_bar2(p, cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT);
-            // Prepare hist/recurrent/reproj for postpass
-            f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (use_gpu_event_async) {
+                // The event's own barrier does the work, so the GPU is held until the worker has
+                // actually finished that slot rather than until the CPU believed it had.
+                wl_gpu_timer_pause(&p->timer, &p->vk, cb, tslot);
+                VkMemoryBarrier mb_async = {
+                    VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                    VK_ACCESS_HOST_WRITE_BIT,
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                };
+                p->vk.CmdWaitEvents(cb, 1u, &p->ev_async_done[prev],
+                                    VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    1u, &mb_async, 0u, NULL, 0u, NULL);
+                wl_gpu_timer_resume(&p->timer, &p->vk, cb, tslot);
+            } else {
+                f411_mem_bar2(p, cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                              VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT);
+            }
+            f411_set_internal_layout(p, cb, 1);
 
             f411_bind_desc_slot(p, cb, slot_post);
             VkDeviceAddress pcaddr = p->const_buf[slot_post].addr;
@@ -1565,14 +1653,14 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
             p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_post);
             p->vk.CmdDispatch(cb, f411_div_up(F411_UW, 32u), f411_div_up(F411_UH, 32u), 1u);
             wrote_out = 1;
+        }
 
-            // Transition hist/recurrent back to SHADER_READ_ONLY & reproj back to GENERAL for Frame N's pass-01!
-            f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        f411_set_internal_layout(p, cb, 0);
+
+        // Reset on the GPU before the prepass and the retire-slot write, so the worker cannot signal
+        // this slot's event before the reset has executed.
+        if (use_gpu_event_async) {
+            p->vk.CmdResetEvent(cb, p->ev_async_done[cur], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
 
         // 2. Run pass-01 (prepass) for Frame N into AHB+cur_in_off + save color_copy[cur]
@@ -1661,12 +1749,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
             f411_bind_desc_slot(p, cb, slot_post);
             for (uint32_t i = 0; i < 27u; i++) {
                 if (i == 26u) {
-                    f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                    f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                    f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    f411_set_internal_layout(p, cb, 1);
                 }
                 int border = (i % 2u) == 1u;
                 int main_p = (i == 0u || i == 26u);
@@ -1701,17 +1784,13 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
             }
             wrote_out = 1;
         } else {
-            // Keep invariant: next frame expects hist/recurrent in GENERAL and reproj in SHADER_READ_ONLY
-            f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            f411_set_internal_layout(p, cb, 1);
         }
         if (out_used_npu) *out_used_npu = 1;
     } else {
         // ---- FSR 4.1.1 Full INT8 GPU (OPTIMIZED ADRENO DP4a: Tier 1.1 direct-out + Tier 1.2 SPD skip) ----
+        p->npu_slot_meta_valid[0] = 0;
+        p->npu_slot_meta_valid[1] = 0;
         f411_write_frame_descs(p, slot_pre, vcol, vdep, vmv, vcol, vout_target,
                                p->scratch_buf.addr, p->scratch_buf.size, pr, preset);
         f411_mem_bar2(p, cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -1741,12 +1820,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
         VkDeviceAddress caddr = p->const_buf[slot_pre].addr;
         for (uint32_t i = 0; i < 27u; i++) {
             if (i == 26u) {
-                f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                f411_set_internal_layout(p, cb, 1);
             }
             int border = (i % 2u) == 1u;
             int main_p = (i == 0u || i == 26u);
@@ -1854,6 +1928,7 @@ void wl_fsr411_full_gpu_destroy(WlFsr411FullGpu *p) {
         f411_free_img(p, &p->npu_color_copy[s]);
         if (p->ev_e1[s] && p->vk.DestroyEvent) p->vk.DestroyEvent(p->vk.device, p->ev_e1[s], NULL);
         if (p->ev_e2[s] && p->vk.DestroyEvent) p->vk.DestroyEvent(p->vk.device, p->ev_e2[s], NULL);
+        if (p->ev_async_done[s] && p->vk.DestroyEvent) p->vk.DestroyEvent(p->vk.device, p->ev_async_done[s], NULL);
     }
     f411_free_buf(p, &p->npu_retire_buf);
     if (p->npu_ahb_staging && p->npu_ahb_mapped && p->npu_ahb_mem) p->vk.UnmapMemory(p->vk.device, p->npu_ahb_mem);

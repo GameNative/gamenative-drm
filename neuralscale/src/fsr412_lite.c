@@ -233,6 +233,9 @@ struct WlFsr412Lite {
     // Sync/Async HTP worker + events for zero-latency Sync mode
     VkEvent ev_e1[2];
     VkEvent ev_e2[2];
+    // Set by the HTP worker when a slot's graph has finished. The GPU waits on this instead of the
+    // CPU blocking in the dispatch, so a frame is never held up by last frame's inference.
+    VkEvent ev_async_done[2];
     pthread_mutex_t npu_mu;
     pthread_cond_t npu_cv;
     pthread_cond_t npu_done_cv;
@@ -709,9 +712,12 @@ static void *l4_npu_exec_worker(void *arg) {
             }
         }
 
-        // ALWAYS signal E2 in sync mode (even on timeout) so GPU can NEVER deadlock!
+        // ALWAYS signal E2 (sync) or ev_async_done (async) even on timeout, so the GPU can never wait
+        // on an event that will not come.
         if (is_sync && c->ev_e2[slot] && c->vk.SetEvent) {
             c->vk.SetEvent(c->vk.device, c->ev_e2[slot]);
+        } else if (!is_sync && c->ev_async_done[slot] && c->vk.SetEvent) {
+            c->vk.SetEvent(c->vk.device, c->ev_async_done[slot]);
         }
 
         pthread_mutex_lock(&c->npu_mu);
@@ -845,6 +851,7 @@ static int l4_bind_npu_vk(WlFsr412Lite *c) {
         for (int s = 0; s < 2; s++) {
             vk->CreateEvent(vk->device, &eci, NULL, &c->ev_e1[s]);
             vk->CreateEvent(vk->device, &eci, NULL, &c->ev_e2[s]);
+            vk->CreateEvent(vk->device, &eci, NULL, &c->ev_async_done[s]);
         }
     }
 
@@ -1036,6 +1043,7 @@ void wl_fsr412_lite_release_sync_events(WlFsr412Lite *c) {
     if (c->vk.SetEvent) {
         for (int s = 0; s < 2; s++) {
             if (c->ev_e2[s]) c->vk.SetEvent(c->vk.device, c->ev_e2[s]);
+            if (c->ev_async_done[s]) c->vk.SetEvent(c->vk.device, c->ev_async_done[s]);
         }
     }
 }
@@ -1496,7 +1504,27 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
 
         // 1. Wait for previous slot's HTP job and run K1/K2 directly on npu_scratch_buf[prev]
         int prev_ready = 0;
-        if (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]) {
+        // With events available the CPU only blocks when the slot it is about to overwrite is still
+        // being read by the HTP — two frames behind in steady state, so normally never. Everything
+        // else is ordered on the GPU timeline by the wait recorded below.
+        int use_gpu_event_async = (vk->CmdWaitEvents && vk->CmdResetEvent && vk->SetEvent &&
+                                   c->ev_async_done[0] && c->ev_async_done[1]);
+        if (use_gpu_event_async) {
+            if (c->npu_slot_submitted[cur]) {
+                pthread_mutex_lock(&c->npu_mu);
+                if (!c->npu_slot_done[cur] && !c->npu_stop) {
+                    struct timespec dl;
+                    clock_gettime(CLOCK_REALTIME, &dl);
+                    dl.tv_nsec += 200000000L;
+                    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+                    while (!c->npu_slot_done[cur] && !c->npu_stop) {
+                        if (pthread_cond_timedwait(&c->npu_done_cv, &c->npu_mu, &dl) == ETIMEDOUT) break;
+                    }
+                }
+                pthread_mutex_unlock(&c->npu_mu);
+            }
+            prev_ready = (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]);
+        } else if (c->npu_slot_submitted[prev] && c->npu_slot_meta_valid[prev]) {
             pthread_mutex_lock(&c->npu_mu);
             struct timespec dl;
             clock_gettime(CLOCK_REALTIME, &dl);
@@ -1517,12 +1545,33 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
             l4_write_sets(c, pslot, c->npu_scratch_buf[prev], vcol, vdep, vmv, vout_target,
                           c->npu_color_copy[prev].view, VK_IMAGE_LAYOUT_GENERAL, (1u << 10));
 
-            // HTP already wrote padded S8 into npu_scratch_buf[prev]+16687104 — run K1 + K2 directly!
-            l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            // HTP already wrote padded S8 into npu_scratch_buf[prev]+166****7104 — run K1 + K2 directly!
+            if (use_gpu_event_async) {
+                // The barrier is the event wait's own, so the GPU is held until the worker has
+                // actually finished that slot rather than until the CPU believed it had.
+                wl_gpu_timer_pause(&c->timer, vk, cb, tslot);
+                VkMemoryBarrier mb_async = {
+                    VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                    VK_ACCESS_HOST_WRITE_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                };
+                vk->CmdWaitEvents(cb, 1u, &c->ev_async_done[prev],
+                                  VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  1u, &mb_async, 0u, NULL, 0u, NULL);
+                wl_gpu_timer_resume(&c->timer, vk, cb, tslot);
+            } else {
+                l4_mem_bar(vk, cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+            }
             l4_run_pass(c, cb, c->pipe[10], 10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 0);
             l4_run_pass(c, cb, c->pipe_k2,  10u, pslot, c->npu_slot_rw[prev], c->npu_slot_rh[prev], 1);
             wrote_out = 1;
+        }
+
+        // Reset ev_async_done[cur] on the GPU before the prepass and the retire-slot write, so the
+        // worker cannot possibly signal it before the reset has executed.
+        if (use_gpu_event_async) {
+            vk->CmdResetEvent(cb, c->ev_async_done[cur], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
 
         // 2. Run prepass(N) directly into npu_scratch_buf[cur]+0 (NO 0001.spv, NO pack!) + save color_copy[cur]
@@ -1594,6 +1643,10 @@ int wl_fsr412_lite_dispatch(WlFsr412Lite *c, VkCommandBuffer cb,
         if (out_used_npu) *out_used_npu = 1;
     } else {
         // ---- FSR 4.1.2 Lite INT8 GPU (PURE ADRENO DP4a — Tier 1.1 direct-out + Tier 1.2 SPD skip + wave64/128!) ----
+        // A slot the GPU path did not fill must not be offered to the next async frame as a
+        // finished HTP result.
+        c->npu_slot_meta_valid[0] = 0;
+        c->npu_slot_meta_valid[1] = 0;
         uint32_t gpu_mask = run_spd ? ~0u : (~0u & ~1u);
         l4_write_sets(c, slot, c->scratch.buf, vcol, vdep, vmv, vout_target,
                       vcol, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, gpu_mask);
@@ -1692,6 +1745,7 @@ void wl_fsr412_lite_destroy(WlFsr412Lite *c) {
         for (int s = 0; s < 2; s++) {
             if (c->ev_e1[s]) vk->DestroyEvent(vk->device, c->ev_e1[s], NULL);
             if (c->ev_e2[s]) vk->DestroyEvent(vk->device, c->ev_e2[s], NULL);
+            if (c->ev_async_done[s]) vk->DestroyEvent(vk->device, c->ev_async_done[s], NULL);
         }
     }
     l4_free_npu_scratch(c);
