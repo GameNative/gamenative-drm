@@ -1,0 +1,580 @@
+# v2 — the direct present route
+
+Design record for the route a plain session takes: the guest's own pool buffer
+reaches the panel without passing through gamescope or the DRM emulation layer.
+
+Written against `gamenative-drm` `4207646` and `gamescope` `2af3b341`
+(patch train through `0051-A55`). Every claim about either tree carries a file and
+line reference; every number is marked **measured** (a capture in
+`docs/v1/performance/`, named) or **modelled** (derived here from a measured
+input, with the derivation shown).
+
+The plan that executes this design is `PLAN.md`.
+
+---
+
+## 0. This is a route, and the route is inferred
+
+A session's output travels one of two ways:
+
+| route | who puts pixels on the panel | when |
+|---|---|---|
+| **composited** | gamescope composites into a pool buffer, the daemon publishes it | gamescope has work the guest's buffer cannot supply |
+| **direct** | the daemon publishes the guest's buffer as the guest wrote it | gamescope has no work to do |
+
+**There is no setting, no toggle and no public API for this.** The route is
+decided by evidence the stack already produces: whether gamescope, when it paints
+the game window, paints it by *scanning out the guest's own buffer* or by
+*compositing into a buffer of its own*. Those two cases differ in a fact the daemon
+resolves on every publish anyway — the framebuffer's provenance (`asc.rs:1831`).
+
+So this design has no `nativeSetDirectPresent`, no app-side predicate, no new
+container option and no new JNI. §4 says why that is possible; §7 says why it is
+also the safer of the two designs.
+
+**What stays:** gamescope. It keeps the connector, the mode, Xwayland, input,
+focus, and every session that needs a composite. The direct route is not a
+replacement for the compositor — it is what happens when the compositor has
+nothing to do.
+
+---
+
+## 1. The measurement this design starts from
+
+At 120 fps cap on a 120 Hz panel, 1280×720, one title, **measured** on one device
+(`v1/performance/01` capped arm; per-thread split from the capture recorded in the
+`gamescope-drm` skill's `references/cpu-attribution.md`):
+
+| group | pp of one core | per shown frame |
+|---|---|---|
+| `gamescope`, all threads | 4.2 (6.6 in the per-thread capture) | — |
+| daemon threads (`gndrm`, `gndrm-vsync`, `gn-release`) | 3.7 | — |
+| shim in the guest (`gn-present`, `gn-wl-dispatch`) | 1.3 | — |
+| **everything this layer owns** | **11.6 → 0.116 core** | **0.97 ms** |
+
+against a session total of **22.9 pts of 8 cores** and a frame period of 8.33 ms.
+The display stack is **12 % of the frame period** (0.97 ÷ 8.33) and **6 % of the
+session's CPU** (1.45 pts of 8 cores ÷ 22.9).
+
+Two rules about these numbers, from `v1/performance/01`:
+
+- The per-process rows of that capture sum to 133 core-% against a measured 183.
+  The missing ~50 core-% is `top`'s truncated tail — where Xwayland lives. Do not
+  read the per-process table as a partition of the total.
+- The daemon's cost is **threads inside the app process**, not a process. Name the
+  thread; `app.gamenative` at 14.7 pp includes the HUD, SurfaceFlinger completion
+  callbacks, `PresentPacer-CP` and Compose, none of which are ours.
+
+---
+
+## 2. What one frame costs today, and what the direct route deletes
+
+The full 12-stage walk is `v1/performance/01` §"the frame path". The stages that
+matter here:
+
+| # | stage | anchor | direct route |
+|---|---|---|---|
+| 1 | guest renders, signals a semaphore | guest | **stays** |
+| 2 | ICD acquires a slot (cap gate + free slot) | `proxy.rs:3600`–`3730` | **stays** |
+| 3 | ICD submits; present fence on a second empty submit | `proxy.rs:4329`–`4335` | **stays** (contract) |
+| 4 | ICD declares present mode, attach, damage, feedback, commit, flush | `proxy.rs:2716`–`2752` | **replaced by one message** |
+| 5 | gamescope receives `wl_surface.commit`, enqueues a `ResListEntry_t` | `wlserver.cpp:165` | **gone** |
+| 6 | gamescope paints: builds a `FrameInfo_t`, decides composite vs scan-out | `steamcompmgr.cpp:3138`, `DRMBackend.cpp:4047` | **gone** |
+| 7 | libliftoff solves and **test-commits** | `alloc.c:851`, `:532` | **gone** |
+| 8 | real atomic commit → **synchronous SEQPACKET round trip** | `DRMBackend.cpp:4642`, `gndrm_shim.c:2355` | **gone** |
+| 9 | daemon serve loop: parse, validate, apply, dup fd, queue, reply | `server.rs:378`, `commit.rs:46` | **gone** |
+| 10 | commit worker publishes the buffer, emits the flip event | `lib.rs:2261`, `:2290` | **stays** (the floor) |
+| 11 | SurfaceFlinger composites and signals the release fence | `asc.rs:833` | **stays** |
+| 12 | `uPendingFlipCount.wait` unblocks gamescope | `DRMBackend.cpp:4718` | **gone** |
+
+Stages 6–8 are all of gamescope's 4.2 pp. Stage 9 is about half the daemon's
+3.7 pp. Stage 4 is most of the shim's 1.3 pp. Stages 10–11 are 1.5–2 pp and are
+irreducible.
+
+Note what stages 7–9 being gone also implies: a session on the direct route issues
+**no atomic commit at all**, so the double validation and the second half of the
+daemon's RPC traffic do not exist for it. That is why §9's arithmetic needs no
+"cache the TEST_ONLY verdict" step to hold up — on this route the verdict is never
+asked for.
+
+---
+
+## 3. The notes: what appears, what goes, what stays
+
+The scan-out channel carries nine message shapes today, eight of them notes rather
+than allocator traffic (`wire.rs`). The direct route changes that set — **two added,
+three removed, five unchanged, one out of scope** — and the change is the cleanest
+single measure of how much control surface the route deletes. The table lists the
+nine, plus the two the route adds.
+
+| message | magic | direction | rate today | on the direct route | why |
+|---|---|---|---|---|---|
+| `ScanoutAllocReq` / `Resp` | `GNS1` | shim ↔ daemon | per allocation, per lookup | **unchanged** | the pool is still allocated and still looked up by ino (`wire.rs:320`) |
+| `FrameCapSubscribe` | `GNCS` | shim → daemon | once per connection | **unchanged** | the cap is not touched (`limits.rs`) |
+| `FrameCapNote` | `GNFC` | daemon → shim | on hand-out, on change | **unchanged** | same |
+| `VsyncNote` | `GNVS` | daemon → shim | on grid change | **unchanged** | still what `on_panel()` snaps the gate's period to (`vsync_gate.rs:138`); the gate is untouched (§7.5) |
+| `BufferReleased` | `GNBR` | daemon → shim | per frame | **unchanged — and now the only release signal** | the compositor's `wl_buffer.release` does not exist on this route, so `take_released_ticket` (`scanout.rs:915`) is the whole of release |
+| `LsfgConfig` | `GNL1` | shim → daemon | once per swapchain, plus on change | **out of scope, not removed** | only a generating session asks for it, and a generating session never engages (§3.4, §7.2) |
+| `PresentMark` | `GNPM` | shim → daemon | per frame | **removed** | it exists to tell the daemon which ticket a *compositor* commit belongs to; on this route there is no compositor commit |
+| `FrameAcquired` | `GNAQ` | shim → daemon | per frame | **removed** | `{count, generated}` is cumulative (`wire.rs:583`) |
+| `PresentDone` | `GNPD` | daemon → shim | per transaction, `CAP_PRESENT_ID` only | **removed** | its answer is derivable from `BufferReleased` |
+| **`RouteNote`** | `GNR1` | daemon → shim | on subscribe, on change | **added** | the shim has to learn which way its frames are going |
+| **`PresentRequest`** | `GNPR` | shim → daemon | per frame, +1 fd | **added** | the only way to ask for a publish |
+
+### 3.1 Added — two messages
+
+**`RouteNote` (`GNR1`, daemon → shim).** The daemon infers the route (§7.2); the shim
+is the process that must act on it, and this is the only channel between them. It is
+pushed on subscribe and on every change, never per frame, and carries a `seq` so a
+stale note is ignored rather than applied out of order.
+
+**`PresentRequest` (`GNPR`, shim → daemon).** One message per frame replacing the
+present-mode declaration, the attach, the damage, the feedback object, the commit
+and the flush (`proxy.rs:2716`–`2752`), with the acquire fence as `SCM_RIGHTS`. It
+carries `ino`, `ticket` and present id, which is what lets it stand in for two of
+the three messages it removes.
+
+### 3.2 Removed — three messages, and what each was load-bearing for
+
+- **`PresentMark` (`GNPM`).** Its real payload is not the present id but the
+  **ticket**: the mark is what pairs a later release note with the frame that
+  produced it, and `take_released_ticket` (`scanout.rs:915`) is the pairing.
+  `PresentRequest` must therefore carry the same ticket, or every buffer is freed by
+  the 500 ms watchdog instead of by the panel — which looks correct at a steady
+  121 fps and starves the pool the moment a frame is late.
+- **`FrameAcquired` (`GNAQ`).** Cumulative by construction (`wire.rs:583`), and its
+  consumer is the app's frame ring — `note_produced` turns the total into a delta and
+  calls `notify_frame_published` once per produced frame (`gndrm-android/src/lib.rs:317`).
+  A ring needs a rate, not a per-frame message, so a periodic report carries the same
+  information.
+- **`PresentDone` (`GNPD`).** It reports the latch time of the transaction carrying a
+  present id, and it is what answers `vkWaitForPresentKHR` for a guest that chains
+  ids (`present.rs:418`). `BufferReleased` already carries `latch_ns` and the ticket
+  (`asc.rs:879`), and `PresentRequest` carries the id, so the same answer is derivable
+  from a message that is sent anyway.
+
+All three belong to E6 in `PLAN.md`, not to the first ship. The route works with them
+still flowing; deleting them is the payoff in complexity, and doing it early turns a
+working route into a pool that starves under load or a present-wait that hangs on the
+grace path.
+
+### 3.3 What the change is worth, per frame
+
+**Three messages per frame become two.** Composited: `GNPM` and `GNAQ` up, `GNBR`
+down — 363 messages/s at 121 fps — plus one `GNPD` per frame for a guest that chains
+present ids (the measured census chained none). Direct: `GNPR` up and `GNBR` down,
+242/s, with `GNAQ` reduced to a periodic rate.
+
+**The descriptor count does not grow.** The composited route carries one descriptor
+per frame too — the acquire fence, as `IN_FENCE_FD` on the atomic commit
+(`server.rs:467`). The direct route deletes that commit and carries the same fence on
+`GNPR` instead: one transfer per frame, moved from the DRM channel to the scan-out
+channel.
+
+**None of this is where the CPU is.** Three sends per frame is three syscalls; the
+shim's 1.3 pp is dominated by the wl present itself, not by what it says on this
+channel. §9's arithmetic does not depend on this section — what this section measures
+is the control surface deleted, not the CPU.
+
+### 3.4 "Not reached" is not "removed" — the LSFG case
+
+Frame generation is the one feature the table above puts out of scope, so it is worth
+being explicit about what that means.
+
+**Nothing is deleted.** `LsfgConfig` (`GNL1`), the `gndrm-lsfg` module, the generator
+session inside the ICD, `GameNativeDrm.nativeSetLsfgConfig` and the quick-menu toggle
+all stay exactly as they are. A session with generation on runs the composited route —
+the one it runs today — at today's cost, with generation working as it does now.
+
+**What the table means** is that a generating session never engages the direct route,
+so `GNL1` never appears *on that route*. The reason is mechanical rather than
+architectural: generated frames are committed by the generator itself, through the wl
+path (`proxy.rs:1240`–`1249`), not by the ICD's present path. If the route engaged
+while the generator was still committing to gamescope, the two writers would take
+turns on one layer — and the first generated frame would disengage the route one-way,
+for the rest of the session (§7.2).
+
+The daemon already has the exact test, with no guessing: `lsfg_pacing()`
+(`gndrm-android/src/lib.rs:136`) answers "is a presenter placing generated frames on
+the panel's latch grid" from its own `LsfgConfig`, which the app pushes before the
+session starts. That is what the engagement rule calls, so a generating session is
+refused *before* it can engage, rather than being engaged and then dropped.
+
+**Supporting generation on the direct route is a small, symmetric extension**, not a
+redesign. `commit_generated` (`proxy.rs:1206`) does its own attach + `surface_commit`
+instead of going through `present_dispatch`; converting it means sending
+`PresentRequest` with the destination slot's ino in place of that commit — the same
+substitution §7.4 makes on the present path, and the destination is a pool buffer, so
+the daemon resolves it identically. What makes it a *later* step rather than part of
+this one:
+
+- it must land with the present-path branch, in the same release, or a generation
+  session loses the route the first time a generated frame appears;
+- the generator's phase comes from `VsyncNote` (§3, unchanged), so the timing path
+  survives — but the generated frames bypass the ICD's pacing gate, and that
+  interaction needs its own measurement before it is trusted;
+- and it buys nothing for the sessions this design is aimed at: a generating session
+  has a compositor-shaped problem already, and the route's saving is 0.9–1.2 pts
+  against a feature whose own cost is larger.
+
+So: **LSFG is preserved by staying on the composited route, and reaching the direct
+route is an extension with a known shape, deliberately left out of E0–E7.**
+
+---
+
+## 4. Why the route can be inferred instead of configured
+
+Three facts, each already in the tree.
+
+**(a) The mode is the session's declared output size.**
+`scanout_geometry` (`gndrm-android/src/lib.rs:223`) returns "the size the app asked
+for when it fits, else the window's own", and its doc says the result is "the
+emulated connector's mode — what gamescope composites at, and what the scan-out
+pool allocates — not the window's size… gamescope composites at this size and the
+presenter scales the layer up into the window" (`lib.rs:198`–`209`). There is no
+separate "output resolution" the daemon must be told: the mode *is* it, and the
+mode→window scale already exists and is already in use.
+
+**(b) The daemon resolves every published framebuffer to a pool inode.**
+`AscPresenter::publish` calls `pool.resolve(ino)` on every commit (`asc.rs:1831`)
+and therefore knows whether the buffer is one of its own. That resolution is what
+makes the provenance test free.
+
+**(c) gamescope's scan-out path *is* "the guest's buffer, unmodified".**
+When `bNeedsFullComposite` is false the backend returns `Commit(pFrameInfo)`
+(`DRMBackend.cpp:4099`–`4104`) and the primary framebuffer is the guest's own
+dma-buf. When any term of the composite list (`DRMBackend.cpp:4047`–`4070`) is set,
+the backend composites into a *gamescope-owned* texture instead. Two different
+buffers, and the daemon can tell them apart.
+
+So: **a commit whose primary framebuffer is a pool inode is gamescope saying "I had
+nothing to do".** That is the whole qualification, and it is a fact produced by the
+component being replaced.
+
+---
+
+## 5. The floor
+
+For a guest image to reach the panel and come back, the minimum is:
+
+```
+guest writes the buffer, signals an acquire fence
+app publishes it to the panel layer        (one binder transaction)
+app arms a watch on the release fence
+panel release fence signals
+app tells the guest the buffer may be reused
+```
+
+One IPC — the guest cannot call into the app for this, because an
+`AHardwareBuffer` cannot be rebuilt from a bare dma-buf fd (`wire.rs:195`), so the
+app must remain the process holding the `Surface` and the `HardwareBuffer` — one
+binder transaction, one fence watch, one note back. **That is the entire budget the
+direct route can achieve**, and it is 1.5–2 pp of one core.
+
+---
+
+## 6. What already exists, and the one thing missing
+
+Four of the five pieces ship today:
+
+1. **The pool publishes by inode.** `Presenter::publish_with_source` takes
+   `ino: Option<u64>` (`lib.rs:455`) and the presenter resolves it against the pool
+   (`asc.rs:1831`). `pool.resolve(ino)` yields the `PoolBuf` with its
+   `HardwareBuffer` — no framebuffer id, no DRM object needed.
+2. **A buffer can be looked up by inode alone.** `SCANOUT_REQ_LOOKUP_INO`
+   (`wire.rs:320`) exists so a client can ask for the buffer an ino names without
+   allocating.
+3. **The release watch is keyed on the ticket and inode.** `watch_release(ino,
+   ticket, fd, latch_ns)` → `report_release` → `BufferReleased` (`asc.rs:833`,
+   `:866`, `wire.rs:807`); the shim's `take_released_ticket` (`scanout.rs:915`) is
+   already how a slot is unparked.
+4. **The channel's receive side takes an optional fd.** `recv_msg` (`asc.rs:4349`)
+   returns `(len, Option<RawFd>)` and parses `SCM_RIGHTS` — the mechanism the DRM
+   channel uses for `IN_FENCE_FD` (`server.rs:467`). The **shim→daemon direction on
+   this channel has never carried one** (`send_frame`/`send_frame_nb`,
+   `scanout.rs:163`, `:177`, have no control buffer), so the send side is new work;
+   the pattern is the test helper at `scanout.rs:1145`.
+
+**The missing piece:** the ICD can allocate a buffer and can mark one
+(`PresentMark`, `wire.rs:652`), but there is **no message that says "publish this
+ino with this fence"**. Today the publish is *caused* by gamescope's atomic commit.
+That is the whole difference, and it is one message.
+
+---
+
+## 7. The route
+
+### 7.1 Wire
+
+Two new messages on the existing scan-out channel. No new socket, no new `ioctl`, no
+gamescope patch, no app change.
+
+```
+RouteNote      "GNR1"  daemon -> shim   route:u32 (0 = composited, 1 = direct)
+                                        seq:u32                          (12 B)
+PresentRequest "GNPR"  shim -> daemon   flags:u32, ino:u64, ticket:u64,
+                                        id:u64                           (32 B)
+                                        + one SCM_RIGHTS fd (the acquire fence)
+```
+
+`RouteNote` is pushed on subscribe and on every change, so a shim that connects
+after the daemon has taken over learns the route without a race. `seq` orders the
+notes; a shim that sees a stale `seq` ignores it.
+
+`PresentRequest` replaces, for one frame: the present-mode declaration, the attach,
+the damage, the feedback object, the wl commit and the flush. It also subsumes
+`PresentMark` (same `ino`, `ticket`, present id) and makes `FrameAcquired`
+removable — not because a ticket is a count, but because the count is cumulative
+(`wire.rs:583`), so a periodic message carries the same information as a per-frame
+one.
+
+Framing follows the existing convention: `magic:u32` first, fixed length per kind,
+and an unrecognised frame is logged and skipped rather than fatal
+(`asc.rs:3270`–`3284`) — the rule that already exists because the shim rides in the
+payload and the daemon in `jniLibs`, and the two ship apart.
+
+### 7.2 Engagement: gamescope's own verdict
+
+The daemon holds one enum, `Route::{Composited, Direct}`, starting at `Composited`.
+It changes on evidence produced where the commit is already being resolved — inside
+`AscPresenter::publish` (`asc.rs:1699`), which holds the pool, the plane state and
+the last publish:
+
+```
+on publish(fb, plane, ino, ...):
+    resolved = pool.resolve(ino)
+
+    if route == Composited:
+        if resolved.is_some()                       # the guest's own buffer
+           and no cursor plane in this commit       # nothing on top of it
+           and not lsfg_pacing()                    # the generator owns the layer
+        then engage Direct                          # one-way, logged once
+        present as today                            # the commit is still shown
+
+    else:  # Direct
+        if resolved.is_some() and ino == last_direct
+        then present nothing                        # gamescope re-committed what is up
+        else disengage to Composited and present it  # gamescope has something to show
+```
+
+Three properties follow, and they are the reason for choosing this over a
+configured route:
+
+- **Every gamescope-side feature is covered without being enumerated.** HDR, a 3D
+  LUT, FSR/NIS/SGSR, ReShade, rotation, a fade, a blur, a second window — each makes
+  gamescope composite, a composite is a gamescope-owned buffer, so `pool.resolve`
+  returns `None` and the route never engages, or leaves. There is no list to keep in
+  step with `DRMBackend.cpp:4047`–`4070`, and nothing to get wrong when that list
+  grows.
+- **Engagement is self-validating.** What engages the route is gamescope having
+  actually taken the scan-out path with the guest's own buffer — exactly the
+  configuration the direct route reproduces. If gamescope would have composited, it
+  composites, and we see that.
+- **Disengagement is automatic and one-way for the session.** A dialog raised
+  mid-session makes gamescope composite (the game window's last buffer is still its
+  surface's current buffer, so it has something to draw), the daemon sees a
+  non-pool framebuffer, presents it once and leaves the route. No re-engagement for
+  that session: a session that needed the compositor once will need it again, and
+  flapping per frame is worse than either route alone.
+
+The cursor is the one term worth spelling out, because A55 makes it subtle: with
+`cv_drm_cursor_plane` on, a cursor rides its own plane and the *primary*
+framebuffer is still the guest's pool buffer — so a provenance test alone would
+engage the route in a session that needs a cursor, and the cursor would then never
+move, because gamescope stops receiving commits. Hence the second term: a commit
+that publishes a cursor plane does not engage. A direct-route session therefore has
+no cursor, which is correct for a game that hides it (`MouseCursor::paint` returns
+early on `m_imageEmpty || bCursorHidden`, `steamcompmgr.cpp:2410`) and honest for
+one that does not: it keeps the composited route.
+
+Generation is the other term, and it is a positive refusal rather than a prediction:
+`lsfg_pacing()` (`gndrm-android/src/lib.rs:136`) is the daemon's own answer to "is a
+presenter placing generated frames on the latch grid", computed from the `LsfgConfig`
+the app pushed before the session started. A generating session therefore never
+engages — which is what keeps `GNL1` off this route without deleting it (§3.4).
+
+### 7.3 Daemon
+
+One new `Presenter` method:
+
+```rust
+fn publish_direct(&mut self, ino: u64, ticket: u64, id: u64, fence: Option<RawFd>);
+```
+
+with a default that closes the fence and returns — a presenter that cannot do it
+refuses by doing nothing, exactly like `publish_cursor`'s default
+(`lib.rs:481`–`489`). **`gndrm-daemon` stays Android-free**: the trait lives there,
+the `HardwareBuffer` implementation lives in `gndrm-android`.
+
+`AscPresenter::publish_direct` = resolve the ino, build the dst rect from the mode
+and the window, one `ASurfaceTransaction_setBuffer` + `apply`, then
+`watch_release(ino, ticket, fence, 0)`. It reuses `publish`'s rect and logging
+rather than copying them, and sets `last_direct = Some(ino)`.
+
+The serve loop dispatches it next to `PresentMark::decode` (`asc.rs:3265`), before
+the allocator fallthrough.
+
+While the route is `Direct`, an atomic commit from gamescope is **always answered
+with a flip event and never refused**. Non-negotiable: gamescope blocks in
+`uPendingFlipCount.wait` (`DRMBackend.cpp:4718`), and a refusal hangs the paint
+thread. What changes is only whether anything is presented.
+
+### 7.4 ICD
+
+`present_dispatch` (`proxy.rs:4030`) gains one branch at the top: if the route is
+direct, and the slot's buffer has a pooled inode, call `present_direct(sc, slot,
+idx)` and return. It enters the same in-flight/queue discipline `present_fifo` uses
+(`proxy.rs:3850`), so the park still happens in the present worker
+(`proxy.rs:8984`) and the acquire side is unchanged.
+
+It must **fall back per frame**: on a send error, a route that is no longer direct,
+or an unpooled inode, the frame takes the existing wl path. A failure of the direct
+route degrades to gamescope, never to a dropped frame. Each fallback is counted and
+logged once.
+
+The wl path stays in the binary — it is the route every other session uses.
+
+### 7.5 Pacing and release
+
+The cap gate is untouched (`vsync_gate.rs`, driven by `limits::limits`). The direct
+route does not replace the gate; it removes the compositor from behind it.
+
+The release path is **unchanged and load-bearing**: a slot is unparked by
+`BufferReleased` from the panel's own fence (`asc.rs:866`), or by the watchdog
+`RELEASE_WATCH_MAX` of 500 ms (`asc.rs:820`–`824`), and never by the compositor's
+`wl_buffer.release` — which on this route does not exist. `take_released_ticket`
+(`scanout.rs:915`) therefore becomes the *only* release signal, and its watchdog the
+only recovery.
+
+Consequence worth stating: on the direct route the panel paces the producer by
+construction, not by measurement. A 3-deep pool backs up on the panel's own release,
+which is the strongest back-pressure the stack can express.
+
+### 7.6 State machine
+
+```
+  session start
+       |
+       v
+  Route::Composited  <----------------------------------+
+   ICD: wl commit (unchanged)                            |
+   gamescope: paint                                      |
+        |                                                |
+        |  commit whose primary FB is a pool inode,      |
+        |  no cursor plane, no generated frame           |
+        v                                                |
+  Route::Direct                                          |
+   daemon: RouteNote(1) -> ICD sends PresentRequest      |
+   daemon: publish_direct + watch_release                |
+   gamescope: no commits, no paint                       |
+        |                                                |
+        |  commit whose primary FB is NOT a pool inode   |
+        +------------------------------------------------+
+           (once per session: presented, then never re-engaged)
+```
+
+---
+
+## 8. Failure modes
+
+Each needs a log line before this ships, or it cannot be diagnosed on device. The
+daemon runs in the app process, which no container `GNDRM_LOG_*` reaches
+(`v1/performance/01` §"the gates that would measure this are not"), so these lines
+are **ungated**, like `gndrm-daemon: commit #N` (`commit.rs:201`).
+
+| symptom | cause | line | recovery |
+|---|---|---|---|
+| black screen, guest still rendering | engaged, but `publish_direct` never reached the presenter | `direct: engaged but no publish (#N)` | disengage on 500 ms timeout |
+| one frozen frame | published, release note never came | `direct: release watch expired ino=` | slot watchdog, 500 ms |
+| soft or blurred output | engaged in a session gamescope would have scaled | `direct: published 1280x720 into mode 1920x1080` | disengage on rect mismatch |
+| effect silently missing | engaged while gamescope had work | `direct: commit fb= not pooled, disengaging` | automatic, one-way |
+| cursor will not move | engaged with a cursor layer | `direct: cursor plane committed, not engaging` | never engages |
+| second window invisible | engaged, then a dialog appears | (the disengage line above) | automatic, one-way |
+| every frame falls back | shim never got `RouteNote` | `proxy direct: route=0, wl commit` (once) | none needed |
+| `ENOENT` per frame | ino not pooled | `direct: ino= not pooled` | per-frame fallback |
+| gamescope still paints while direct | the ICD is still committing | `direct: gamescope commit #N ignored` | check the ICD's route flag |
+
+---
+
+## 9. The arithmetic
+
+**Measured inputs** (`v1/performance/01` capped arm + the per-thread capture):
+gamescope 4.2–6.6 pp, daemon 3.7 pp, shim 1.3 pp.
+
+**Removed:** gamescope in full (stages 5–8, 12); the daemon's atomic emulation half
+of 3.7 pp (stage 9's parse/validate/apply, the double validation, the commit
+worker's two context switches); most of the shim's per-frame wl present (stage 4).
+**Kept:** `publish_direct` + binder + fence watch (1.5–2.0 pp), the cap gate, the
+acquire, the second submit.
+
+| | pp of one core | pts of 8 cores | capped 22.9 → | relative | per frame |
+|---|---|---|---|---|---|
+| conservative (gamescope 4.2) | 7.0 | **0.88** | ~22.0 | **−3.8 %** | 0.58 ms |
+| optimistic (gamescope 6.6) | 9.6 | **1.20** | ~21.7 | **−5.2 %** | 0.80 ms |
+
+**Headline: 0.9–1.2 points of 8-core CPU, 3–5 % of the session, 0.6–0.8 ms of the
+8.33 ms period.** Against the stack it deletes it is −50 to −65 % of the display
+path's own CPU per frame.
+
+All of it is **modelled** from two measured inputs, with one unknown: how much of
+the daemon's 3.7 pp is emulation rather than publish. E0 in `PLAN.md` measures that
+with two `/proc` snapshots and no build, and closes the range to ±0.2 pts.
+
+---
+
+## 10. What this does not buy
+
+- **Not watts.** A 9-point CPU change on this stack produced *no* measurable watt
+  change (title screen, cap on vs off: 16.1 % vs 25.1 % CPU, power inside a
+  0.14–0.18 W standard error). One point is below the resolution of every power
+  measurement in `docs/v1/`. Do not sell this on battery.
+- **Not frame rate.** The gate and the panel set the rate; this removes work inside
+  the period, not the period.
+- **Not the X tail.** Wine still needs an X server, so Xwayland stays, and the ~50
+  core-% the per-process table cannot attribute is untouched.
+- **Not latency, mostly.** It removes the gamescope paint (a thread hop and a GPU
+  wait) and the atomic RPC pair, which is real headroom at 240 Hz — but the dominant
+  latency term, the release-to-acquire round trip, is unchanged.
+
+---
+
+## 11. Alternatives considered
+
+| option | why not |
+|---|---|
+| **A toggle (`nativeSetDirectPresent`) plus an app-side predicate** | Rejected. It duplicates `bNeedsFullComposite` (`DRMBackend.cpp:4047`–`4070`) in Kotlin, where it can only be kept in step by discipline: a term missed there shows a wrong frame, and every new gamescope feature needs a matching app change. The evidence test in §7.2 cannot go stale, because it asks the component being replaced what it actually did. |
+| **Cache the `TEST_ONLY` verdict in the daemon** | Not this design's job, but worth landing anyway (E1): it improves the sessions that stay on the composited route. On the direct route the verdict is never asked for, so it is not a prerequisite. |
+| **Merge the daemon into gamescope's process** | Structurally opposite: gamescope (~370 file-scope globals, `IBackend::Set<>` singleton, not restartable) would have to move, and the route that saves the most is the one where gamescope does no work at all. |
+| **`dlopen` the ICD in both processes** | Co-locating code does not co-locate data; N guests to one daemon leaves the edge in place. |
+| **AHB across `SCM_RIGHTS`** | Impossible (`wire.rs:195`). The app stays the allocator and publisher. |
+| **A notes shared page** | Removes syscalls, not the handshake. Orthogonal. |
+| **gamescope `--backend headless` + direct publish** | A cleaner single-writer story, but it discards the connector, mode and geometry plumbing the pool depends on, for no CPU. Revisit only if §7.2's arbitration proves fragile. |
+| **A wlroots Android backend** | A fifth backend and a C++ rewrite of `asc.rs` without its tests. |
+
+## 12. Non-goals
+
+- Removing gamescope from the session. It keeps the mode, Xwayland, input, focus,
+  and the composited route.
+- Removing the DRM emulation layer. The composited route needs all of it.
+- Changing the pool's depth, layout or ownership.
+- Changing the cap. `GameNativeDrm.nativeSetFpsLimit` (`:152`) is untouched.
+- Any app-side setting, JNI entry point or container option. **The route has no
+  user-visible surface at all.**
+- Anything that requires a gamescope patch. This design needs none — so it does not
+  consume the `0052` patch slot and does not make the payload incompatible with a
+  stock gamescope build.
+
+## 13. Open questions to settle by measurement, not argument
+
+1. **What fraction of the daemon's 3.7 pp is emulation?** (E0 — two `/proc`
+   snapshots.) It bounds the whole estimate.
+2. **Does gamescope fall to near-idle with no commits arriving?** Its vblank timer
+   and `paint_all` (`steamcompmgr.cpp:3138`) may still run. If it does not idle, the
+   optimistic column is fiction and the route saves ~4.2 pp, not 9.6 — the single
+   biggest risk to the estimate. E5 measures it before anything is deleted.
+3. **Does SurfaceFlinger accept a layer whose buffer the guest wrote directly?**
+   Today gamescope imports the pool buffer, composites into it and commits, so the
+   buffer has an importer SF can see. On this route the writer is the guest's own
+   queue on the same dma-buf. Expectation is yes — it is what any app-drawn buffer
+   is — but it is the one hardware-level assumption in the design, and the first
+   engaged frame in E5 is its test.
