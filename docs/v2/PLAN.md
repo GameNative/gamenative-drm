@@ -69,11 +69,19 @@ sessions — and it lands first because it is free.
 **Files.** `modules/gndrm-daemon/src/commit.rs` only.
 
 **Change.** After `validate_commit` succeeds on a non-test commit, store a digest of
-the accepted request (property ids + values, minus `FB_ID`). A `TEST_ONLY` whose
-digest matches the last accepted verdict returns `ok` immediately, without
-re-parsing or re-validating. Invalidate on: mode change, connector change,
-client-cap change, cursor-plane change, `ALLOW_MODESET`, `fbs` table growth, and any
-failed commit.
+the accepted request (property ids + values, **minus `FB_ID`**). A `TEST_ONLY` whose
+digest matches returns `ok` immediately, skipping the parse and checks 1–3
+(`commit.rs:385`–`426`). Invalidate on: mode change, connector change, client-cap
+change, cursor-plane change, `ALLOW_MODESET`, `fbs` table growth, and any failed
+commit.
+
+**`FB_ID` is excluded from the digest but not from the checks.** On every hit the two
+framebuffer-dependent checks still run — the cursor size limit (`commit.rs:452`–`477`)
+and `foreign::publishable` (`:489`–`503`). Skipping the second is what its own comment
+calls "a black window": a compressed client image would pass the test, libliftoff
+would keep it on the plane, and nothing would publish it. Both are table lookups into
+`stores.fbs`, so a hit costs two lookups instead of a parse, four range validations
+and a simulate-onto-copies pass. Full reasoning: `DESIGN.md` §2.1.
 
 Explicitly **not** a cache of "the answer is ok" — a digest of the exact request
 that was validated. A request that differs in any property falls through.
@@ -168,7 +176,8 @@ impl, and the engagement test in `publish`).
 
 **Gate.**
 - `cargo test` in `gndrm-daemon` (host, no Android), one test per rule: a fake
-  `Presenter` records `publish_direct`; a commit resolving to a pool inode engages;
+  `Presenter` records `publish_direct`; a `PresentRequest` repeating a served ticket
+  publishes nothing and closes its fence; a commit resolving to a pool inode engages;
   a commit that does not, never engages; a cursor-plane commit does not engage; on
   `Direct`, a commit naming `last_direct` presents nothing **but still returns a
   flip**; a commit naming anything else presents once and leaves the device on

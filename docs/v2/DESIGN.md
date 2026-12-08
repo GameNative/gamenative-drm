@@ -93,9 +93,55 @@ irreducible.
 
 Note what stages 7–9 being gone also implies: a session on the direct route issues
 **no atomic commit at all**, so the double validation and the second half of the
-daemon's RPC traffic do not exist for it. That is why §9's arithmetic needs no
-"cache the TEST_ONLY verdict" step to hold up — on this route the verdict is never
-asked for.
+daemon's RPC traffic do not exist for it. That is why §9's arithmetic needs no cache
+to hold up — on this route the verdict is never asked for.
+
+### 2.1 The double request, and the cache for the sessions this route leaves behind
+
+A *composited* frame issues **two** atomic requests, and that is the one per-frame
+cost this route deletes without replacing — so it is worth describing here even
+though the fix belongs to the other route.
+
+**The fact.** libliftoff test-commits on every `liftoff_output_apply`: the warm path
+through `reuse_previous_alloc` (`alloc.c:851`) and the full solve once per candidate
+step (`:532`). gamescope then commits for real itself (`DRMBackend.cpp:4642`). The
+first request is pure verification — the daemon parses, validates, closes the fence
+and returns `ok` without touching a store (`commit.rs:121`–`127`).
+
+**What the test actually does.** `validate_commit` (`commit.rs:383`) is six checks:
+
+1. an immutable property is set → `EPERM` (`:385`–`398`);
+2. a modeset property without `ALLOW_MODESET` → `EINVAL` (`:400`–`409`);
+3. every value in range for its property (`:412`–`426`);
+4. a plane carrying an FB with no CRTC (`:439`–`450`);
+5. the cursor plane's rectangle and framebuffer size, under the GNCL limit
+   (`:452`–`477`);
+6. the framebuffer's modifier is publishable by the row copy (`:489`–`503`).
+
+Checks 1–3 read only the property list. **Checks 4–6 read the framebuffer.**
+
+**The cache.** After a *real* commit passes, store a digest of the property set it set
+and return `ok` on a `TEST_ONLY` whose digest matches, skipping the parse and the
+validation. It is a digest of the exact request that was validated — not a stored
+"the answer is ok" — so a request differing in any property falls through.
+
+**The trap, stated because it is easy to get wrong.** `FB_ID` is what makes the hit
+rate high — steady-state scan-out differs frame to frame almost only in it — and
+excluding it is also what makes the cache dangerous: it would skip checks 5 and 6 on
+exactly the frames where the framebuffer changed. Check 6 exists because deferring
+that refusal to the presenter "turns it into a black window" (`commit.rs`
+`:487`–`:489`, in its own words): a compressed client image would be admitted by the
+test, kept on the plane by libliftoff, and then published by nothing.
+
+So the split is: **digest everything except `FB_ID`, and on a hit still run checks 5
+and 6** — two table lookups into `stores.fbs`. That keeps the expensive part (parse,
+range validation, the simulate-onto-copies pass) off the second request and keeps the
+framebuffer-dependent checks on every request. `PLAN.md` E1 specifies it this way.
+
+**What it is worth.** Half the composited path's atomic RPCs and one of its two full
+validations. On the **direct route it is worth nothing**, because steps 7–8 are gone.
+The CPU is unmeasured: E0's split says how much of the daemon's 3.7 pp the atomics
+were, and this is the fraction of that which is the second validation.
 
 ---
 
@@ -419,6 +465,31 @@ with a flip event and never refused**. Non-negotiable: gamescope blocks in
 `uPendingFlipCount.wait` (`DRMBackend.cpp:4718`), and a refusal hangs the paint
 thread. What changes is only whether anything is presented.
 
+**Duplicates.** A `PresentRequest` carrying a ticket already served is ignored, and its
+fence closed. That needs no new state: `last_direct_ticket` is the same field the
+engagement rule already keeps for `last_direct` (§7.2). The reason it matters is that
+one buffer can only produce one release note — a second watch armed for it would be a
+ticket nothing ever names, freed late by the 500 ms watchdog instead of by the panel.
+
+Nothing else has to be deduped on this route, and that is worth stating because two
+dedupes exist today:
+
+- **gamescope's** — `already_exists` (`steamcompmgr.cpp:8398`–`8412`) ignores a buffer
+  already in `w->commit_queue` and signals the frame callback anyway, "to ensure
+  forward progress". It is conditional: it fires only when the commit carries neither
+  swapchain feedback nor presentation feedbacks (`:8405`), so a guest using
+  `VK_KHR_present_wait` arms a feedback per frame (`proxy.rs:2632`) and the
+  dedupe is bypassed exactly in the sessions that wait. It is not load-bearing for us.
+- **`note_present_mark`'s** — `pending.retain(|&(ino, ..)| ino != mark.ino)`
+  (`asc.rs:557`) keeps one mark per inode, and it exists because the mark queue is
+  drained by publishes that may not match. Remove `PresentMark` (§3.2) and there is no
+  queue left to dedupe.
+
+Neither is needed here because the **slot discipline already forbids the case**: a slot
+that is pending release is parked (`proxy.rs:8984`) and `acquire_take_free` never hands
+one out (`:3465`), so the shim cannot present a buffer that is still on the panel. A
+same-ino publish after a release is not a duplicate — it is the pool working.
+
 ### 7.4 ICD
 
 `present_dispatch` (`proxy.rs:4030`) gains one branch at the top: if the route is
@@ -543,7 +614,7 @@ with two `/proc` snapshots and no build, and closes the range to ±0.2 pts.
 | option | why not |
 |---|---|
 | **A toggle (`nativeSetDirectPresent`) plus an app-side predicate** | Rejected. It duplicates `bNeedsFullComposite` (`DRMBackend.cpp:4047`–`4070`) in Kotlin, where it can only be kept in step by discipline: a term missed there shows a wrong frame, and every new gamescope feature needs a matching app change. The evidence test in §7.2 cannot go stale, because it asks the component being replaced what it actually did. |
-| **Cache the `TEST_ONLY` verdict in the daemon** | Not this design's job, but worth landing anyway (E1): it improves the sessions that stay on the composited route. On the direct route the verdict is never asked for, so it is not a prerequisite. |
+| **Cache the `TEST_ONLY` verdict in the daemon** | Not this design's job, but worth landing anyway — it improves the sessions that stay on the composited route (§2.1). On the direct route the verdict is never asked for, so it is not a prerequisite. |
 | **Merge the daemon into gamescope's process** | Structurally opposite: gamescope (~370 file-scope globals, `IBackend::Set<>` singleton, not restartable) would have to move, and the route that saves the most is the one where gamescope does no work at all. |
 | **`dlopen` the ICD in both processes** | Co-locating code does not co-locate data; N guests to one daemon leaves the edge in place. |
 | **AHB across `SCM_RIGHTS`** | Impossible (`wire.rs:195`). The app stays the allocator and publisher. |
