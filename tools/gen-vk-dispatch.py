@@ -692,7 +692,7 @@ def render_wsi(wsi):
 # ------------------------------------------------------------ resolve probe
 #
 # The shim must not advertise a core version whose commands it cannot resolve
-# on the guest's device (`resolve_probe.rs`, docs/22-unresolvable-extensions.md).
+# on the guest's device (`resolve_probe.rs`, docs/v1/22-unresolvable-extensions.md).
 # Which commands those are is the registry's: per core version the device-level
 # commands of its feature blocks. Its `VkPhysicalDeviceVulkan1xFeatures` struct
 # rides along so a clamped version's features read false.

@@ -10507,7 +10507,7 @@ unsafe extern "C" fn gn_vkCreateWaylandSurfaceKHR(
 /// window content — Vulkan-only, the cheapest, and independent of Xwayland's
 /// DRI3. It is the default because it is the route that keeps presenting here:
 /// the guest-surface route's commit stream stalls when the guest's Vulkan
-/// swapchain comes up (see `docs/14-guest-surface-commit-stall.md`).
+/// swapchain comes up (see `docs/v1/14-guest-surface-commit-stall.md`).
 ///
 /// Setting `GN_VKSHIM_GUEST_SURFACE=1` opts in to the guest-surface route: the
 /// DRI3 1.2 + Present route into wine's own X window, which carries wine's

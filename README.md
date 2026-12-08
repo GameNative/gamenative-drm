@@ -42,8 +42,8 @@ game (vulkan) ──▶ libadrenotools_gamescope.so (ICD shim)
                          together
 ```
 
-Design + wire protocol: see [`docs/02-gamenative-drm.md`](docs/02-gamenative-drm.md),
-beside the other design notes in [`docs/`](docs/README.md).
+Design + wire protocol: see [`docs/v1/02-gamenative-drm.md`](docs/v1/02-gamenative-drm.md),
+beside the other design notes in [`docs/v1/`](docs/v1/README.md).
 
 ## Status on device
 
@@ -56,8 +56,8 @@ Open items are in the display path, not in the emulation: the present chain tops
 out below the panel's rate, so a frame-rate target above that ceiling cannot hold
 and the paced rate wobbles; compressed (UBWC) scan-out is refused rather than
 translated; and the ICD embeds a build timestamp, so a packaged payload is not
-bit-reproducible. See `docs/10-fps-limit.md`, `docs/11-refresh-model.md` and
-`docs/12-present-latency-budget.md`.
+bit-reproducible. See `docs/v1/10-fps-limit.md`, `docs/v1/11-refresh-model.md` and
+`docs/v1/12-present-latency-budget.md`.
 
 Diagnostic switches (all default off, with one documented exception):
 `GNDRM_LOG_*` selects a module to log (see
