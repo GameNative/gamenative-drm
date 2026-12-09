@@ -562,6 +562,11 @@ fn note_present_mark(mark: PresentMark) {
     if (mark.id == 0 && mark.ticket == 0) || mark.ino == 0 {
         return;
     }
+    // Durable guest provenance, before the pending queue is touched: this inode
+    // belongs to the guest's own swapchain, which is the only thing that can
+    // tell its buffer from one gamescope allocated for itself (see
+    // `note_guest_ino`). Recorded for every mark, so it survives the queue.
+    note_guest_ino(mark.ino);
     let mut pending = PRESENT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|&(ino, _, _)| ino != mark.ino);
     if pending.len() >= PRESENT_QUEUE_CAP {
@@ -569,6 +574,83 @@ fn note_present_mark(mark: PresentMark) {
     }
     pending.push((mark.ino, mark.id, mark.ticket));
 }
+
+// ------------------------------------------------------- guest provenance
+//
+// Which buffers belong to the *guest's* swapchain, as opposed to gamescope's own
+// allocations. The direct route needs this, and it cannot get it from the pool:
+// `libgndrm_shim.so` is preloaded into gamescope and redirects its
+// `DMA_HEAP_IOCTL_ALLOC` calls into the same scan-out pool the guest allocates
+// from (`gndrm_shim.c`, `scanout_hand_out`), so a gamescope composite output is
+// as much a pool buffer as a guest swapchain image is.
+//
+// The one process that knows the difference is the guest's own ICD: it sends a
+// `PresentMark` for every frame it hands to the compositor, naming that frame's
+// inode. An inode the guest never marked is not guest memory, whatever the pool
+// says about it.
+
+/// Inodes the guest has presented, oldest first, bounded.
+///
+/// A set rather than a queue: the question is membership ("is this buffer the
+/// guest's?"), not order, and it must survive `take_present_mark` consuming the
+/// pending entry for the frame it belonged to. Bounded because a long session
+/// rotates swapchain images; the cap is generous relative to a 3-deep pool and
+/// evicts oldest-first, which drops only inodes the guest stopped presenting.
+static GUEST_INOS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// How many guest-presented inodes are remembered. A swapchain has a handful of
+/// images; several swapchains over a session's life still fit comfortably.
+const GUEST_INOS_CAP: usize = 128;
+
+fn note_guest_ino(ino: u64) {
+    if ino == 0 {
+        return;
+    }
+    let mut set = GUEST_INOS.lock().unwrap_or_else(|e| e.into_inner());
+    if set.contains(&ino) {
+        return;
+    }
+    if set.len() >= GUEST_INOS_CAP {
+        set.remove(0);
+    }
+    set.push(ino);
+}
+
+/// Whether `ino` is a buffer the guest presented, i.e. one of its swapchain
+/// images rather than something gamescope allocated for itself.
+///
+/// A commit whose primary framebuffer is one of these is gamescope putting the
+/// guest's own pixels on the plane — the one configuration the direct route
+/// reproduces. Any other inode came from gamescope's own allocator, so it
+/// composited and the route must not engage.
+#[must_use]
+pub(crate) fn guest_presented(ino: Option<u64>) -> bool {
+    let Some(ino) = ino else {
+        return false;
+    };
+    GUEST_INOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&ino)
+}
+
+/// A few known guest inodes, for the diagnostic that has to distinguish "the
+/// guest never marked anything" from "it marked something and no commit named it".
+///
+/// Those two failures have the same symptom — the route never engages — and
+/// opposite fixes, so the count alone is not enough: it says a set is empty, not
+/// which of the two happened.
+#[must_use]
+fn guest_inos_sample(n: usize) -> String {
+    let set = GUEST_INOS.lock().unwrap_or_else(|e| e.into_inner());
+    let shown: Vec<String> = set.iter().take(n).map(u64::to_string).collect();
+    if set.len() > shown.len() {
+        format!("{}+[{}...]", set.len(), shown.join(","))
+    } else {
+        format!("{}[{}]", set.len(), shown.join(","))
+    }
+}
+
 
 /// Take the `(id, ticket)` marked for `ino`: the commit naming that buffer is the
 /// frame they belong to.
@@ -1504,6 +1586,12 @@ type RectLogKey = (
 const SUPERSEDED_LOG_FIRST: u64 = 8;
 const SUPERSEDED_LOG_EVERY: u64 = 120;
 
+/// How many composited commits are asked why the route did not engage before the
+/// line rate-limits, and then how often it prints. ~2 s at the measured 350
+/// commits/s, so a change in the answer shows up on its own.
+const DIRECT_PROBE_FIRST: u64 = 4;
+const DIRECT_PROBE_EVERY: u64 = 600;
+
 /// The last buffer actually put on the layer, with the geometry it went out
 /// with. A commit for an inode that is not registered re-publishes this rather
 /// than leaving the layer empty: SurfaceFlinger compositing nothing drops the
@@ -1575,6 +1663,11 @@ pub struct AscState {
     /// this struct is what the pace deliberately does not hold: the descriptor.
     direct: gndrm_daemon::pace::DirectPace,
     pending_fence: Option<RawFd>,
+    /// Composited commits examined by the engagement rule, and the last reason it
+    /// declined — the latch that keeps the refusal probe readable (see
+    /// [`AscState::note_direct_refusal`]).
+    direct_checks: u64,
+    direct_reason: Option<&'static str>,
     /// Last `(fourcc, buffer_is_ten_bit, connector_hdr)` triple the HDR probe
     /// printed, so it prints when the decision or either of its inputs changes
     /// rather than every frame — and every [`PUBLISH_LOG_EVERY`]-th frame
@@ -1681,6 +1774,8 @@ impl AscState {
             direct_crtc: (0, 0, 0, 0),
             direct: gndrm_daemon::pace::DirectPace::new(),
             pending_fence: None,
+            direct_checks: 0,
+            direct_reason: None,
             last_hdr_log: None,
             hidden: false,
             dump_n: 0,
@@ -1733,32 +1828,78 @@ impl AscState {
         &self.route
     }
 
-    /// Engage the direct route if this commit is gamescope saying it had nothing
-    /// to do.
+    /// Engage the direct route if this commit is gamescope putting the guest's own
+    /// buffer on the plane.
     ///
-    /// The whole qualification: the primary framebuffer resolves to a scan-out
-    /// pool buffer, no cursor is on the layer, and frame generation is not pacing
-    /// the session. All three are facts this process already holds — the first is
-    /// the `pool.resolve(ino)` the publish below performs anyway, the second is
-    /// `presented_cursor`, the third is the settings the app pushed.
+    /// The qualification is **guest provenance**, not pool membership: the buffer
+    /// the commit names must be one the guest itself presented (`PresentMark`), no
+    /// cursor is on the layer, and frame generation is not pacing the session.
     ///
-    /// A composite, a look, a filter, HDR, rotation or a second window all produce
-    /// a *gamescope-owned* buffer instead, so `resolve` returns `None` and the
-    /// route never engages: there is no list of features to keep in step with
-    /// gamescope's, because the evidence comes from gamescope itself.
-    fn engage_if_direct(&mut self, pooled: bool, plane: &PlaneState) {
-        if !pooled || self.cursor.visible || crate::lsfg_pacing() {
-            return;
+    /// Pool membership would be wrong, and this is the one thing that had to be
+    /// measured on device to find: `libgndrm_shim.so` is preloaded into gamescope
+    /// and redirects its `DMA_HEAP_IOCTL_ALLOC` into the same pool the guest
+    /// allocates from, so *every* committed framebuffer resolves — the guest's own
+    /// and gamescope's composite output alike. `pool.resolve` therefore answers
+    /// "is this a frame buffer", never "whose frame buffer".
+    ///
+    /// A composite, a look, a filter, HDR, rotation or a second window all make
+    /// gamescope draw into an allocation of its own, which the guest never marked,
+    /// so the route never engages and there is no list of gamescope features to
+    /// keep in step.
+    ///
+    /// `Some(reason)` when it declined, naming the term that blocked it, so the
+    /// caller can say why a session stayed composited instead of leaving a run
+    /// that never engages completely silent.
+    fn engage_if_direct(&mut self, guest_buffer: bool, plane: &PlaneState) -> Option<&'static str> {
+        if !guest_buffer {
+            return Some("no guest-presented buffer on the plane");
+        }
+        if self.cursor.visible {
+            return Some("a cursor layer is up");
+        }
+        if crate::lsfg_pacing() {
+            return Some("frame generation is pacing the session");
         }
         if self.route.engage(crate::vsync::now_ns()) {
             self.direct_crtc = (plane.crtc_x, plane.crtc_y, plane.crtc_w, plane.crtc_h);
             self.direct.reset();
             close_fence(self.pending_fence.take());
-            asc_log!(
+            log_always!(
                 "{}",
                 format_args!(
-                    "direct: engaged (commit scanned out a pool buffer at crtc {}x{}+({},{})); waiting for the shim",
+                    "direct: engaged (commit scanned out a buffer the guest presented, at crtc \
+                     {}x{}+({},{})); waiting for the shim",
                     plane.crtc_w, plane.crtc_h, plane.crtc_x, plane.crtc_y
+                )
+            );
+        }
+        None
+    }
+
+    /// Say why the route is still composited, at a rate that can be read.
+    ///
+    /// Latched on the *reason* and on a stride, never on a one-shot: the first
+    /// commit of a session happens before the guest has presented anything, so a
+    /// one-shot reports `guest_inos=0` for a session that goes on to mark
+    /// thousands — which is exactly the ambiguity this exists to remove. The
+    /// sample of known guest inodes is what separates "the guest never marked" (
+    /// an empty set) from "it marked and no commit named them" (a non-empty set
+    /// that never matches), two failures with opposite fixes.
+    fn note_direct_refusal(&mut self, reason: &'static str) {
+        self.direct_checks = self.direct_checks.wrapping_add(1);
+        let n = self.direct_checks;
+        let changed = self.direct_reason != Some(reason);
+        self.direct_reason = Some(reason);
+        if changed || n <= DIRECT_PROBE_FIRST || n.is_multiple_of(DIRECT_PROBE_EVERY) {
+            log_always!(
+                "{}",
+                format_args!(
+                    "direct: not engaging — {reason} (commit #{n}, guest_inos={} pooled={} cursor={} \
+                     lsfg={})",
+                    guest_inos_sample(4),
+                    self.pool.lock(Role::Commit).pool_owned() > 0,
+                    self.cursor.visible,
+                    crate::lsfg_pacing()
                 )
             );
         }
@@ -1803,7 +1944,7 @@ impl AscState {
         // The first direct present completes the switch: from here the shim is
         // the only writer and gamescope's re-commits present nothing.
         if self.route.promote(ino) {
-            asc_log!(
+            log_always!(
                 "{}",
                 format_args!("direct: shim switched (first direct present ino={ino})")
             );
@@ -1888,7 +2029,7 @@ impl AscState {
         if source == gndrm_uapi::wire::RELEASE_SUPERSEDED {
             let n = self.direct.superseded();
             if n <= SUPERSEDED_LOG_FIRST || n.is_multiple_of(SUPERSEDED_LOG_EVERY) {
-                asc_log!(
+                log_always!(
                     "{}",
                     format_args!(
                         "direct: superseded ticket={} ino={} (published={} superseded={n})",
@@ -1926,10 +2067,16 @@ impl AscState {
         // SurfaceFlinger round trip below must never queue a scan-out reply
         // behind them (see [`ScanoutPool`]).
         let Some(buf) = self.pool.lock(Role::Commit).resolve(frame.ino) else {
-            asc_log!(
-                "{}",
-                format_args!("direct: ino={} is not pooled; refusing", frame.ino)
-            );
+            // Once per inode: on the direct route this path is reachable at the
+            // panel rate, so an unlatched line would be the cost of the route
+            // rather than a diagnosis of it.
+            if !self.logged_unregistered.contains(&frame.ino) {
+                self.logged_unregistered.push(frame.ino);
+                log_always!(
+                    "{}",
+                    format_args!("direct: ino={} is not pooled; refusing", frame.ino)
+                );
+            }
             close_fence(fence);
             return false;
         };
@@ -1938,7 +2085,7 @@ impl AscState {
             // The guest changed its swapchain extent. The frozen destination box
             // would stretch it, so the route leaves rather than distort the
             // panel — see `direct_extent_matches`.
-            asc_log!(
+            log_always!(
                 "{}",
                 format_args!(
                     "direct: disengaged (buffer {}x{} no longer matches the {}x{} plane rect); \
@@ -2221,30 +2368,39 @@ impl AscState {
         };
 
         // The route decision, taken on the evidence this commit already produced.
-        // A primary framebuffer that resolves to a pool buffer is gamescope
-        // scanning the guest's own buffer out unmodified — the one configuration
-        // the direct route reproduces. A composite, a look, a filter or HDR is a
-        // gamescope-owned buffer instead, so the route never engages, or leaves.
+        // A primary framebuffer that is one of the *guest's* own presented buffers
+        // is gamescope putting the guest's pixels on the plane unmodified — the one
+        // configuration the direct route reproduces. Any other inode came from
+        // gamescope's allocator, so it composited.
+        //
+        // `pool.resolve` cannot answer this: the preload shim redirects gamescope's
+        // own dma-heap allocations into the same pool, so both a scan-out and a
+        // composite resolve (see `guest_presented`).
+        let guest_buffer = guest_presented(Some(ino));
         match self.route.route() {
-            gndrm_daemon::Route::Composited => self.engage_if_direct(pooled.is_some(), plane),
-            // Direct: a commit whose primary framebuffer the pool does not own
-            // is the compositor having something of its own to show — a look, a
+            gndrm_daemon::Route::Composited => {
+                if let Some(reason) = self.engage_if_direct(guest_buffer, plane) {
+                    self.note_direct_refusal(reason);
+                }
+            }
+            // Direct: a commit whose primary framebuffer is *not* the guest's is
+            // the compositor having something of its own to show — a look, a
             // filter, HDR, an overlay — and that stays true, so the route leaves
             // for good.
             //
             // It is deliberately *not* a comparison against `last_direct`: the
             // pool rotates, and the commits gamescope still has in flight when
-            // the shim switches name the buffer from before it. Those are pool
-            // buffers — gamescope scanning out what the guest last gave it — so
-            // they say nothing about the route, and treating them as a verdict
-            // would spend the session's one switch a frame after it engaged.
+            // the shim switches name the buffer from before it. Those are the
+            // guest's own buffers, so they say nothing about the route, and
+            // treating them as a verdict would spend the session's one switch a
+            // frame after it engaged.
             gndrm_daemon::Route::Direct => {
-                if pooled.is_none() && self.route.disengage() {
-                    asc_log!(
+                if !guest_buffer && self.route.disengage() {
+                    log_always!(
                         "{}",
                         format_args!(
-                            "direct: disengaged (commit ino={ino}) is not a pool buffer — \
-                             the compositor has its own pixels); one-way for the session"
+                            "direct: disengaged (commit ino={ino}) is not a buffer the guest \
+                             presented — the compositor has its own pixels); one-way for the session"
                         )
                     );
                 }
@@ -2940,7 +3096,7 @@ impl AscState {
         // disengage: a display power cycle is a new window, not a new session,
         // and the composited route is the one that always works.
         if self.route.disengage() {
-            asc_log!(
+            log_always!(
                 "{}",
                 format_args!(
                     "direct: disengaged (the publish layer was retargeted to a new window); \
@@ -3701,14 +3857,35 @@ pub fn serve_scanout(
                 // so without this reply a shim would wait for a change that has
                 // already happened and never switch.
                 //
+                // The deadline restarts here because it belongs to the shim: it
+                // did not exist when the route engaged (measured on device: the
+                // engage precedes the subscribe by 3.8 s at startup), and a
+                // deadline inherited from the engage would be spent before the
+                // shim could read the note it is being handed right now.
+                //
                 // `seq` 0 means the route has never moved, and `RouteNote`
                 // refuses to decode it — the shim's own default is the
                 // composited route, so there is nothing to send.
-                let note = asc
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .route()
-                    .current_note();
+                let (note, switching) = {
+                    let state = asc.lock().unwrap_or_else(PoisonError::into_inner);
+                    let route = state.route();
+                    route.rearm_switch(crate::vsync::now_ns());
+                    (
+                        route.current_note(),
+                        route.route() == gndrm_daemon::Route::Switching,
+                    )
+                };
+                if switching {
+                    log_always!(
+                        "{}",
+                        format_args!(
+                            "direct: shim told the route is switching (seq={}); the {} ms deadline \
+                             now runs from this subscribe",
+                            note.seq,
+                            gndrm_daemon::ROUTE_SWITCH_MAX_NS / 1_000_000
+                        )
+                    );
+                }
                 if note.seq != 0 && send_resp(fd, &note.encode(), None).is_err() {
                     return ScanoutChannel::Closed;
                 }
@@ -3749,7 +3926,7 @@ pub fn serve_scanout(
                 .unwrap_or_else(PoisonError::into_inner)
                 .publish_direct(req.ino, req.ticket, req.id, fd_in.take());
             if out == gndrm_daemon::DirectPresent::Refused && !DIRECT_REFUSED_SEEN.swap(true, Ordering::Relaxed) {
-                asc_log!(
+                log_always!(
                     "{}",
                     format_args!(
                         "direct: request refused (route is no longer direct) ino={} ticket={}",

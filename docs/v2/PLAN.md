@@ -205,17 +205,26 @@ note that answers a dropped one).
    commit against `last_direct`, which the first `PresentRequest` has not yet set, and
    the rotating pool makes the very next commit name a different inode — the route
    disarms itself two frames after engaging. So:
-   - `Composited` + a commit resolving to a pool inode, no cursor plane, no
+   - `Composited` + a commit whose primary framebuffer is an inode the **guest
+     presented** (`guest_presented`, fed by its `PresentMark`), no cursor plane, no
      `lsfg_pacing()` → `Switching`, stash `direct_crtc`, arm
-     `ROUTE_SWITCH_MAX = 500 ms`; present as today.
+     `ROUTE_SWITCH_MAX = 500 ms`; present as today. **The window starts when a shim is
+     told, not when the route engages**: measured on device, the engage precedes the
+     scan-out channel's subscribe by 3.8 s at start-up, so a clock counted from the
+     engage expires with nobody able to hear it (§9.2 of `DESIGN.md`). It therefore does
+     not run while no `CAP_ROUTE_NOTE` subscriber exists, and every subscribe restarts
+     it — `RouteState::timeout(now, shim_waiting)` and `rearm_switch`. **Not
+     `pool.resolve`**: the
+     preload shim redirects gamescope's own dma-heap allocations into the same pool,
+     so pool membership cannot distinguish a scan-out from a composite.
    - `Switching` + any commit → **present it**, always, whatever its ino (suppressing
      here would turn "the shim never switched" into a black screen). **The deadline is
      its only exit**: a composite while switching is the ordinary case, not evidence.
    - first `PresentRequest` served → `Direct`, `last_direct = ino`.
-   - `Direct` + a commit resolving to `last_direct` → present nothing (the redundant
-     re-commit); a commit resolving to a *different pool inode* → present it (the pool
+   - `Direct` + a commit naming `last_direct` → present nothing (the redundant
+     re-commit); a commit naming a *different guest inode* → present it (the pool
      rotates, and gamescope still has commits in flight from before the switch); a
-     commit resolving to **no** pool inode → `Composited`, present once, one-way.
+     commit naming **no guest inode** → `Composited`, present once, one-way.
    Every transition logged once, ungated. Full rules: `DESIGN.md` §7.2.
 5. **`publish_direct` coalesces to the panel's latch grid** (`DESIGN.md` §7.6), and the
    rule lives in `gndrm-daemon/src/pace.rs` rather than in the presenter: `gndrm-android`
@@ -244,12 +253,26 @@ note that answers a dropped one).
    presents once and disengages. `TEST_ONLY` still validates normally.
 7. `RouteNote` pushed on subscribe and on every change, with `seq`; the subscribe
    reply carries the route in force (`RouteState::current_note`), because the verdict
-   is usually reached before the guest connects its scan-out channel.
+   is usually reached before the guest connects its scan-out channel — and restarts the
+   switch deadline (`rearm_switch`), because that shim is being told the verdict now
+   and must get the whole window from that moment.
 8. Disengage on `nativeRetargetSurface` and `nativeStop`: the layer the buffers were
    fitted to is gone, and the pool is torn down.
 9. Disengage when a direct publish's buffer extent no longer matches the engaged plane
    rect: `setGeometry` stretches into a frozen destination box (only the *mode*-to-window
    fit letterboxes), so a mid-session resolution change would distort the panel.
+10. **Make the publishability gate route-aware.** `validate_commit` refuses a framebuffer
+    `foreign::publishable` rejects, because the composited path copies rows out of it. The
+    direct route copies nothing: it publishes the guest's `AHardwareBuffer` and lets
+    SurfaceFlinger own the layout. So a buffer the guest presented must be **accepted** at
+    validate time even when its modifier is one the row copy cannot read — measured as the
+    single refusal that stops gamescope ever scanning out on this hardware (`DESIGN.md`
+    §9.3, `modifier=0x500000000000001`). Keep the refusal for every other buffer: it is what
+    prevents the black window, and it must still fire when the route is not direct.
+    **This is the step that decides whether the route is reachable at all**, so it goes
+    first in any future run, and its gate is the one that matters: `atomic: refused` must
+    stop appearing for a guest-presented inode, `direct: engaged` must appear, and the
+    panel must not go black.
 
 **Gate.**
 - `cargo test` in `gndrm-daemon` (host, no Android), one test per rule: a fake
@@ -257,7 +280,10 @@ note that answers a dropped one).
   publishes nothing and closes its fence; a commit resolving to a pool inode enters
   `Switching`; **a second pool commit while `Switching` still presents and stays in
   `Switching`** — the regression a two-state design ships; a `PresentRequest` moves
-  `Switching → Direct`; `Switching` past its deadline returns to `Composited`; a
+  `Switching → Direct`;  `Switching` past its deadline returns to `Composited`; **a `Switching` route with no
+  `CAP_ROUTE_NOTE` subscriber never expires** (the start-up ordering that spent the
+  device run's only attempt) and **a late subscriber gets the full window from its
+  subscribe**; a
   composite while `Switching` **stays in `Switching`** (it is the ordinary case); on
   `Direct`, a commit naming `last_direct` presents nothing **but still returns a
   flip**; a commit naming a *different pool inode* presents and **keeps** the route;
@@ -272,18 +298,25 @@ note that answers a dropped one).
   does not advance the latch; an unknown period publishes every frame; the first frame
   publishes at once; at most one frame ever waits; `reset` returns to the first frame.
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
-- On device, before E4 lands: the ICD still takes the wl path, the route engages and
-  **times out after 500 ms** (no `PresentRequest` exists yet), and the session is
-  otherwise unchanged. That is the intended state for this step: it proves the
-  inference *and* the timeout, in one run, with nothing user-visible changed.
+- On device — **four runs, in `DESIGN.md` §9.2–9.3. The route is unreachable, and the gate
+  that blocks it is `validate_commit`'s publishability check refusing the guest's UBWC
+  scan-out buffer (`modifier=0x500000000000001 unreadable by the row copy`). Fixing it is a
+  separate step, below.** The earlier runs were:
+  Run 1 (`pool.resolve`) engaged immediately and proved only that pool membership cannot
+  refuse; run 2 (`guest_presented`) never engaged and its one-shot probe cannot say why.
+  The switch's 500 ms deadline also expired 3.8 s before the shim's first note, now fixed
+  as in steps 4/7. **The gate for the next run** is the probe: `guest_inos=` must become
+  non-empty (the ICD's marks arrive) and a commit must name one of those inodes — i.e.
+  gamescope actually scanning the guest's buffer out — before `direct=` can be expected
+  to climb.
 
 **Risk.** Four: a refusal hangs the compositor; a commit dropped as "redundant"
 freezes the panel on an old buffer; the route engaging in a session that does need the
 compositor; and `Switching` being omitted or exited too eagerly, which is the
 two-frame disarm described above. Mitigated by engagement requiring a positive fact
 (gamescope scanned out a pool buffer) rather than an absence, by `Switching` presenting
-everything while it waits and leaving only on its deadline, and by disengaging only on
-a commit the pool does not own.
+everything while it waits and leaving only on a deadline that belongs to the shim, and
+by disengaging only on a commit the pool does not own.
 
 **Ship it engage-capable but with `PresentRequest` unserved** — inference on, publish
 off — so a regression in the inference shows as a wrong log line rather than a wrong

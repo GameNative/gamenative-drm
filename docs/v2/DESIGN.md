@@ -287,20 +287,23 @@ separate "output resolution" the daemon must be told: the mode *is* it, and the
 mode→window scale already exists and is already in use.
 
 **(b) The daemon resolves every published framebuffer to a pool inode.**
-`AscPresenter::publish` calls `pool.resolve(ino)` on every commit (`asc.rs:1831`)
-and therefore knows whether the buffer is one of its own. That resolution is what
-makes the provenance test free.
+`AscPresenter::publish` calls `pool.resolve(ino)` on every commit (`asc.rs:1831`).
+That resolution is *not* a provenance test, and this is the correction §7.2 carries:
+the preload shim redirects gamescope's own allocations into the same pool, so every
+framebuffer — scan-out or composite — resolves. What does give provenance is the
+guest's `PresentMark`, which names the inode of every buffer the guest itself
+presented; the daemon keeps that set.
 
 **(c) gamescope's scan-out path *is* "the guest's buffer, unmodified".**
 When `bNeedsFullComposite` is false the backend returns `Commit(pFrameInfo)`
 (`DRMBackend.cpp:4099`–`4104`) and the primary framebuffer is the guest's own
 dma-buf. When any term of the composite list (`DRMBackend.cpp:4047`–`4070`) is set,
-the backend composites into a *gamescope-owned* texture instead. Two different
-buffers, and the daemon can tell them apart.
+the backend draws into a gamescope-owned texture instead. Two different buffers, and
+the only thing that tells them apart is whose allocation it was.
 
-So: **a commit whose primary framebuffer is a pool inode is gamescope saying "I had
-nothing to do".** That is the whole qualification, and it is a fact produced by the
-component being replaced.
+So: **a commit whose primary framebuffer is an inode the guest presented is gamescope
+saying "I had nothing to do".** That is the whole qualification, and it is a fact
+produced by the component being replaced — with the guest's own mark as the witness.
 
 ---
 
@@ -394,12 +397,43 @@ and an unrecognised frame is logged and skipped rather than fatal
 (`asc.rs:3270`–`3284`) — the rule that already exists because the shim rides in the
 payload and the daemon in `jniLibs`, and the two ship apart.
 
-### 7.2 Engagement: gamescope's own verdict
+### 7.2 Engagement: the guest's own buffer on the plane
 
 The daemon holds one enum, `Route::{Composited, Switching, Direct}`, starting at
 `Composited`. It changes on evidence produced where the commit is already being
-resolved — inside `AscPresenter::publish` (`asc.rs:1699`), which holds the pool, the
-plane state and the last publish.
+resolved — inside `AscPresenter::publish`, which holds the pool, the plane state and
+the last publish.
+
+**The evidence is guest provenance, and it had to be corrected on device.** The rule
+this section first carried was "a commit whose primary framebuffer resolves to a scan-out
+pool inode is gamescope scanning the guest's buffer out". That is false, and the reason
+is the mechanism the whole design rests on: `libgndrm_shim.so` is preloaded into
+gamescope and intercepts its `DMA_HEAP_IOCTL_ALLOC`, redirecting each allocation into
+the *same* scan-out pool the guest allocates from (`gndrm_shim.c`, `scanout_hand_out` —
+"redirecting that allocation to an AHardwareBuffer is what lets the daemon hand the very
+buffer gamescope rendered into to SurfaceFlinger"). Verified on device: the live
+gamescope process carries
+
+```
+LD_PRELOAD=…:/data/user/0/app.gamenative/files/gamescope/lib/libgndrm_shim.so
+```
+
+So **every** committed framebuffer resolves — the guest's swapchain image and
+gamescope's composite output alike. `pool.resolve` answers *"is this a frame buffer"*,
+never *"whose frame buffer"*. A verdict built on it engages unconditionally.
+
+What does distinguish them is the guest itself. The ICD sends a `PresentMark` for every
+frame it hands to the compositor (`scanout.rs:662`), naming that frame's inode, and the
+daemon keeps those inodes in a bounded set (`guest_presented`, `asc.rs`). An inode the
+guest never marked is not guest memory, whatever the pool says. The rule is therefore:
+
+> the route engages when the commit's primary framebuffer is a buffer the guest
+> presented, no cursor is on the layer, and frame generation is not pacing the session.
+
+That is still a positive fact produced by the component being replaced — gamescope put
+the guest's own pixels on the plane — and it still needs no list of gamescope features
+kept in step, because any feature that makes gamescope draw (a look, a filter, HDR,
+rotation, a second window) draws into an allocation the guest never marked.
 
 **`Switching` is not optional, and it is the state a two-state design gets wrong.**
 Engaging cannot be instantaneous: the shim only stops committing after it has received
@@ -413,10 +447,11 @@ So the rule is by **provenance, not identity**, until the switch completes:
 
 ```
 on publish(fb, plane, ino, ...):
-    resolved = pool.resolve(ino)
+    resolved = pool.resolve(ino)        # "is this a frame buffer"; NOT "whose"
+    guest    = guest_presented(ino)     # did the guest mark this ino? (provenance)
 
     if route == Composited:
-        if resolved.is_some()                       # the guest's own buffer
+        if guest                                    # the guest's own buffer
            and no cursor plane in this commit       # nothing on top of it
            and not lsfg_pacing()                    # the generator owns the layer
         then route = Switching                      # one-way, logged once
@@ -445,8 +480,15 @@ on PresentRequest served:
     last_direct = ino
 
 every tick (each commit, in `apply_commit`):
-    if route == Switching and now > switch_deadline
+    if route == Switching and no shim declared CAP_ROUTE_NOTE
+    then switch_deadline = now + ROUTE_SWITCH_MAX    # nobody could have acted; see below
+    elif route == Switching and now > switch_deadline
     then route = Composited                         # the shim never switched; logged once
+
+on subscribe(FrameCapSubscribe with CAP_ROUTE_NOTE):
+    if route == Switching                           # it is being told the verdict now
+    then switch_deadline = now + ROUTE_SWITCH_MAX   # so the window starts now
+    reply current_note()                            # §7.4: which route the session is on
 ```
 
 Two of those branches are the ones a plausible design gets wrong, and both were
@@ -465,6 +507,17 @@ i.e. sixty frame periods at a 120 Hz panel. A failed switch costs those frames a
 today's behaviour and nothing worse; the alternative (present nothing while switching)
 would freeze the panel for a shim that never switches.
 
+**The deadline belongs to the shim, not to the engage.** That distinction is not
+cosmetic: the first device run spent the session's one attempt on it. The verdict is
+reached from gamescope's first scan-out commit, which happens during start-up — at
+`.493` in the run recorded in §9.2 — while the guest's scan-out channel does not finish
+its subscribe until `.272`, **3.8 s later**. A deadline counted from the engage therefore
+expires with nobody able to hear it: the note reached no sink, the shim was never told,
+and the one-way rule then left the session composited for good. So the clock only runs
+while a `CAP_ROUTE_NOTE` subscriber exists, and every subscribe restarts it. Waiting
+costs nothing — `Switching` presents every commit — and this is the only rule in the
+state machine whose absence is invisible in the logs *and* terminal for the session.
+
 **What `Switching` presents while it waits.** gamescope's commit, exactly as today. It
 is the same content — the guest's own buffer — so a frame that is both committed by
 gamescope and then requested directly publishes the same pixels twice. One extra
@@ -477,10 +530,10 @@ configured route:
 
 - **Every gamescope-side feature is covered without being enumerated.** HDR, a 3D
   LUT, FSR/NIS/SGSR, ReShade, rotation, a fade, a blur, a second window — each makes
-  gamescope composite, a composite is a gamescope-owned buffer, so `pool.resolve`
-  returns `None` and the route never engages, or leaves. There is no list to keep in
-  step with `DRMBackend.cpp:4047`–`4070`, and nothing to get wrong when that list
-  grows.
+  gamescope draw into an allocation of its own, which the guest never marked, so
+  `guest_presented` is false and the route never engages, or leaves. There is no list
+  to keep in step with `DRMBackend.cpp:4047`–`4070`, and nothing to get wrong when that
+  list grows.
 - **Engagement is self-validating.** What engages the route is gamescope having
   actually taken the scan-out path with the guest's own buffer — exactly the
   configuration the direct route reproduces. If gamescope would have composited, it
@@ -494,21 +547,21 @@ configured route:
 
 **Two guests, one presenter.** `AscPresenter` sees `ino` and the pool, not the surface
 a commit came from — so the route cannot tell one guest's buffer from another's. That
-turns out not to matter, and for a reason worth writing down because the first draft of
-this section got it backwards: **two surfaces are two layers, so gamescope composites
-them into one of its own buffers.** A composite is a gamescope-owned inode,
-`pool.resolve` returns `None`, and the route never engages. The engagement rule already
-excludes multi-window sessions before the ambiguity can arise.
+does not matter here, and for a reason worth writing down because the first draft of
+this section got it backwards: **two surfaces are two layers, so gamescope draws both
+into one allocation of its own.** That allocation is not one the guest marked, so
+`guest_presented` is false and the route never engages. The engagement rule excludes
+multi-window sessions before the ambiguity can arise.
 
 The case the presenter genuinely cannot see is a mid-session **retarget** — the app
 moving the layer to a different surface. That is handled where it already is: the route
-disengages on a non-pool commit, and `nativeRetargetSurface` disengages unconditionally
-(`asc.rs`, §3.2). What it does *not* do any more is disengage on a *different pool
-inode*: after the shim switches, gamescope still has a few commits in flight naming the
-buffer from before the switch, and those are pool buffers. Presenting them is correct
-and free; treating them as a verdict would spend the session's one switch a frame after
-it engaged. A per-surface route would need the surface identity on the commit, which
-the presenter does not have today; that is the extension if it ever matters.
+disengages on a commit that is not the guest's buffer, and `nativeRetargetSurface`
+disengages unconditionally (`asc.rs`, §3.2). What it does *not* do any more is disengage
+on a *different guest inode*: after the shim switches, gamescope still has a few commits
+in flight naming the guest buffer from before the switch. Presenting them is correct and
+free; treating them as a verdict would spend the session's one switch a frame after it
+engaged. A per-surface route would need the surface identity on the commit, which the
+presenter does not have today; that is the extension if it ever matters.
 
 The cursor is the one term worth spelling out, because A55 makes it subtle: with
 `cv_drm_cursor_plane` on, a cursor rides its own plane and the *primary*
@@ -766,7 +819,8 @@ do not build an E5 reading on it until it is seen.
 | black screen, guest still rendering | `Direct`, but `publish_direct` never reached the presenter | `direct: engaged but no publish (#N)` | disengage on 500 ms timeout |
 | one frozen frame | published, release note never came | `direct: release watch expired ino=` | slot watchdog, 500 ms |
 | stretched or squashed output | the guest changed its swapchain extent; the frozen plane rect would stretch it | `direct: disengaged (buffer WxH no longer matches the RxS plane rect)` | automatic, one-way |
-| effect silently missing | engaged while gamescope had work | `direct: disengaged (commit ino= is not a pool buffer)` | automatic, one-way |
+| effect silently missing | engaged while gamescope had work | `direct: disengaged (commit ino= is not a buffer the guest presented)` | automatic, one-way |
+| route never engages | no guest buffer ever reaches the plane (composite, or the ICD never marked) | `direct: not engaging — commit ino= is not a guest-presented buffer (guest_inos= pooled= cursor= lsfg=)` | read the named term |
 | cursor will not move | engaged with a cursor layer | `direct: cursor plane committed, not engaging` | never engages |
 | second window invisible | gamescope composites two surfaces, so the route never engages | `asc layer rect … drawable=` shows the composite geometry | none needed — by design |
 | display power cycle leaves a stale rect | retargeted window, route still engaged | `direct: disengaged (the publish layer was retargeted to a new window)` | automatic, one-way |
@@ -839,6 +893,92 @@ modelled band, at its upper end because this scene is uncapped.
 
 All of the above is one device, one title, one scene. The band stands as the estimate;
 the split is now measured rather than assumed.
+
+### 9.2 E2–E4, run: the two rules, A/B, on the same title
+
+Hades II, payload `20261209`, app 1.4.2, `logcat -c` first so a one-shot line could not
+scroll away. The two runs below differ only in the engagement rule, which makes them a
+clean comparison — and the comparison is what settles §7.2.
+
+**Run 1 — `pool.resolve`, the rule this section first carried.** It engaged on the first
+commit it saw, 0.7 s after gamescope started:
+
+```
+direct: engaged (commit scanned out a pool buffer at crtc 1920x1080+(0,0)); waiting for the shim
+direct: switch abandoned after 500 ms (the shim never presented); compositing for the rest of the session
+```
+
+That is not evidence the guest's buffer reached the plane. It is evidence the rule cannot
+refuse: at that instant the guest had presented **nothing** — the ICD's first acquire comes
+21 s later, and its first note 3.8 s after the engage — so a verdict that fired anyway was
+reading pool membership, which the preload shim makes universal (its own words: it
+redirects gamescope's allocation "to an AHardwareBuffer" so the daemon can hand over "the
+very buffer gamescope rendered into"). Every framebuffer resolves. §7.2's correction follows
+directly from this run.
+
+**Run 2 — `guest_presented`, and the route never engaged once.** One line, then silence:
+
+```
+direct: not engaging — commit ino=5836 is not a guest-presented buffer
+        (guest_inos=0 pooled=true cursor=false lsfg=false)
+```
+
+`guest_inos=0`: no inode the guest presented had been recorded when that line printed. The
+line was latched on a one-shot, so it can never speak again — a defect in the probe, not
+just in the run, because it fires on the first commit of the session, which is always
+before the guest has presented anything. What run 2 actually established is therefore only
+that the probe is useless; it did not establish that the route cannot engage.
+
+**One bug this pair did find, and it is real.** Run 1's switch expired at `.532` with the
+shim's first note arriving 3.8 s later: the deadline was counted from the engage, and at
+start-up the engage always precedes the subscriber. The note reached no sink, so the session
+spent its one attempt unheard and stayed composited for the remaining eight minutes
+(`direct=0 dr=composited` at 351 commits/s). Fixed in §7.7: the clock runs only while a
+`CAP_ROUTE_NOTE` subscriber exists, and every subscribe restarts it.
+
+### 9.3 E2–E4, run: the route is unreachable, and the gate that blocks it is ours
+
+The run above left two candidates: the guest's marks never arrive, or gamescope never scans
+out. It is the second, and the reason is a refusal in this tree. Two more runs, with the
+probe fixed and the daemon's commit refusals finally visible:
+
+```
+direct: not engaging — no guest-presented buffer on the plane
+        (commit #600, guest_inos=5+[6593,6603,6607,6605...] pooled=true cursor=false lsfg=false)
+atomic: refused (#1 this session) atomic: reject EINVAL primary fb=4098
+        modifier=0x500000000000001 unreadable by the row copy
+```
+
+1. **The marks arrive.** `guest_inos=5+` at commit #600 and every 600 commits after it: the
+   ICD is presenting, the note channel works, and the set grows. Provenance is available;
+   it is simply never matched.
+2. **gamescope asks exactly once, and is refused.** One `atomic: refused` in a whole
+   session, at the very start, on a framebuffer whose modifier is `0x500000000000001`
+   (Qualcomm UBWC). That is `validate_commit`'s publishability gate — `foreign::publishable`
+   — refusing a layout the *row copy* cannot read. libliftoff answers a refused test by
+   dropping the plane and testing again, so gamescope composites, and it does not ask again.
+3. **The gate is right for the route it was written for, and wrong for this one.** It exists
+   because the composited path copies rows out of a buffer it did not allocate; §7.5's own
+   warning ("deferring the refusal turns it into a black window") is about that path. The
+   direct route never copies a row: it publishes the guest's `AHardwareBuffer` to the layer
+   and lets SurfaceFlinger handle the layout, which is exactly what UBWC exists for. So the
+   buffer this gate refuses is the buffer the route is *for*.
+
+**This is the design's central premise failing, and it fails for a reason §4 could not
+see.** §4 argues the route is inferable because gamescope's scan-out is observable in the
+commit. On this hardware the guest's scan-out buffer is compressed, the daemon refuses it
+before any commit is published, and so the observable never occurs. The inference is not
+wrong — it is unreachable behind a gate that predates it.
+
+**The fix is a design change, not a typo, and it is not made here.** The publishability
+check has to become route-aware: refuse a layout the row copy cannot read *unless* the
+buffer is one the guest presented, in which case the direct route publishes it as an AHB and
+no row copy happens. That inverts a load-bearing gate, so it needs its own run and its own
+abort path — the failure mode if it is wrong is the black window the comment names.
+
+What remains unexercised on hardware: everything downstream of engagement. No
+`PresentRequest` has ever been served, so §7.5's pacing, the superseded-release rule,
+`show_direct` and the extent guard have never run.
 
 ---
 

@@ -385,7 +385,7 @@ impl Device {
         for s in &commit.sets {
             let (_, _, immutable) = props::PROPS[s.prop_index];
             if immutable {
-                self.diag(|| {
+                self.reject(|| {
                     format!(
                         "{}",
                         format_args!("atomic: reject EPERM immutable prop {} (idx {})",
@@ -404,14 +404,14 @@ impl Device {
             )
         });
         if modeset && commit.flags & DRM_MODE_ATOMIC_ALLOW_MODESET == 0 {
-            self.diag(|| "atomic: reject EINVAL modeset props without ALLOW_MODESET".to_string());
+            self.reject(|| "atomic: reject EINVAL modeset props without ALLOW_MODESET".to_string());
             return Err(errno::EINVAL);
         }
         // Referenced objects must exist, and enum/numeric values must be in
         // range — the same checks the legacy `OBJ_SETPROPERTY` path makes.
         for s in &commit.sets {
             if let Err(e) = self.validate_property(s.prop_index, s.value) {
-                self.diag(|| {
+                self.reject(|| {
                     format!(
                         "{}",
                         format_args!("atomic: reject errno={} invalid prop {} (idx {}) value={}",
@@ -438,7 +438,7 @@ impl Device {
         }
         for plane in [&primary, &cursor] {
             if plane.fb_id != 0 && plane.crtc_id != CRTC_ID {
-                self.diag(|| {
+                self.reject(|| {
                     format!(
                         "{}",
                         format_args!("atomic: reject EINVAL fb={} without crtc (crtc_id={})",
@@ -467,7 +467,7 @@ impl Device {
                 || cursor.crtc_h > limit as i32
                 || fb_too_big)
         {
-            self.diag(|| {
+            self.reject(|| {
                 format!(
                     "{}",
                     format_args!("atomic: reject EINVAL cursor fb={} {}x{} src={}x{} crtc={}x{} exceeds {}x{}",
@@ -499,7 +499,7 @@ impl Device {
                 (!crate::foreign::publishable(fb)).then_some((name, plane.fb_id, fb.modifier[0]))
             });
         if let Some((name, fb_id, modifier)) = unpublishable {
-            self.diag(|| {
+            self.reject(|| {
                 format!(
                     "{}",
                     format_args!("atomic: reject EINVAL {name} fb={fb_id} modifier={modifier:#x} unreadable by the row copy")
@@ -523,7 +523,12 @@ impl Device {
         if self.route.route() == Route::Switching {
             let (sec, usec) = self.now();
             let now_ns = u64::from(sec) * 1_000_000_000 + u64::from(usec) * 1_000;
-            if self.route.timeout(now_ns).is_some() {
+            // Who could have acted on the verdict: a `CAP_ROUTE_NOTE`
+            // subscriber. Asked here rather than inside `RouteState` so the
+            // state machine stays pure and testable, and so the registry lock is
+            // taken on this thread and nowhere else on the commit path.
+            let shim_waiting = crate::pushes::wants(gndrm_uapi::wire::CAP_ROUTE_NOTE);
+            if self.route.timeout(now_ns, shim_waiting).is_some() {
                 self.always_log(|| {
                     format!(
                         "{}",

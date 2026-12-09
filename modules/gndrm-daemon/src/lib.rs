@@ -609,11 +609,22 @@ pub enum Route {
 
 impl Route {
     /// The [`gndrm_uapi::wire::RouteNote`] value for this route.
+    ///
+    /// `Switching` announces **direct**, and that is what makes the route
+    /// possible at all: the shim only sends a `PresentRequest` once it believes
+    /// the route is direct, and the daemon only promotes on receiving one. A
+    /// `Switching` that announced "composited" would leave both sides waiting
+    /// for the other — the shim committing forever, the daemon timing out every
+    /// session.
+    ///
+    /// The shim stopping its commits is the *point* of the announcement, not a
+    /// contradiction of `Switching` presenting them: whatever gamescope already
+    /// has queued still arrives and is still shown.
     #[must_use]
     fn wire(self) -> u32 {
         match self {
-            Route::Direct => gndrm_uapi::wire::ROUTE_DIRECT,
-            Route::Composited | Route::Switching => gndrm_uapi::wire::ROUTE_COMPOSITED,
+            Route::Direct | Route::Switching => gndrm_uapi::wire::ROUTE_DIRECT,
+            Route::Composited => gndrm_uapi::wire::ROUTE_COMPOSITED,
         }
     }
 
@@ -637,6 +648,11 @@ impl Route {
 /// otherwise leave the session engaged forever with the compositor still
 /// painting, which looks like a route that does nothing.
 pub const ROUTE_SWITCH_MAX_NS: u64 = 500_000_000;
+
+/// How many commit refusals print before the ungated line goes quiet. The first
+/// few are the interesting ones (start-up ordering); after that the latch on the
+/// message is what makes a *new* refusal show up.
+const REJECT_LOG_FIRST: u64 = 8;
 
 /// The route a session is on, shared between the serve thread (which validates
 /// commits), the commit worker (which publishes) and the presenter (which infers
@@ -753,8 +769,23 @@ impl RouteState {
 
     /// Give up on a switch whose deadline has passed. Returns the route it left,
     /// or `None` when nothing happened.
-    pub fn timeout(&self, now_ns: u64) -> Option<Route> {
+    ///
+    /// `shim_waiting` is whether any subscriber declared `CAP_ROUTE_NOTE`, i.e.
+    /// whether there is a shim that could have acted. The deadline measures how
+    /// long the *shim* has had to act, so it does not run while there is nobody
+    /// to tell. At startup gamescope scans a pool buffer out before the guest's
+    /// ICD connects its scan-out channel — measured on device at 3.8 s — and a
+    /// deadline counted from the engage spends the session's one attempt before
+    /// the subscriber that could answer it exists. Nothing waits in the
+    /// meantime: `Switching` publishes every commit, so an unclaimed switch
+    /// behaves exactly like the composited route and the panel never stalls.
+    pub fn timeout(&self, now_ns: u64, shim_waiting: bool) -> Option<Route> {
         if self.route() != Route::Switching {
+            return None;
+        }
+        if !shim_waiting {
+            self.switch_deadline_ns
+                .store(now_ns.saturating_add(ROUTE_SWITCH_MAX_NS), Ordering::Relaxed);
             return None;
         }
         let deadline = self.switch_deadline_ns.load(Ordering::Relaxed);
@@ -769,6 +800,22 @@ impl RouteState {
         self.spent.store(true, Ordering::Release);
         self.publish_note(Route::Composited);
         Some(Route::Switching)
+    }
+
+    /// Restart the deadline from `now_ns`, for a shim that has just been told
+    /// the route.
+    ///
+    /// A subscriber that arrives after the engage would otherwise inherit a
+    /// deadline that has already passed: `current_note` hands it the verdict and
+    /// the next commit abandons the switch, which is what the first device run
+    /// showed. The window belongs to the shim that has to act on it, so it starts
+    /// when the shim is told, and every late subscriber refreshes it.
+    pub fn rearm_switch(&self, now_ns: u64) {
+        if self.route() != Route::Switching {
+            return;
+        }
+        self.switch_deadline_ns
+            .store(now_ns.saturating_add(ROUTE_SWITCH_MAX_NS), Ordering::Relaxed);
     }
 
     /// The shim served its first direct present: the switch is complete.
@@ -988,6 +1035,10 @@ pub struct Device {
     /// guest, never the app process the daemon runs in, so a gated line cannot
     /// be turned on for a device pass at all. Serve thread only.
     always_logger: Option<LogFn>,
+    /// Commit refusals seen this session, and the last reason — the latch that
+    /// keeps the ungated refusal line readable (see [`Device::reject`]).
+    rejects: u64,
+    last_reject: Option<String>,
     /// Optional sink for framebuffer geometries (`ADDFB2`); see
     /// [`Device::set_addfb_geometry`]. Called on the serve thread only.
     addfb_geometry: Option<AddFbGeometryFn>,
@@ -1122,6 +1173,8 @@ impl Device {
             worker,
             logger,
             always_logger: None,
+            rejects: 0,
+            last_reject: None,
             addfb_geometry: None,
             emulated_fences: HashSet::new(),
             seen_ioctls: Vec::new(),
@@ -1174,6 +1227,30 @@ impl Device {
     pub(crate) fn always_log(&self, msg: impl FnOnce() -> String) {
         if let Some(log) = &self.always_logger {
             log(&msg());
+        }
+    }
+
+    /// Record a commit refusal where a device pass can see it.
+    ///
+    /// `validate_commit`'s reasons went only to the gated diagnostic sink, which
+    /// this process can never switch on: the daemon runs inside
+    /// `app.gamenative`, where the container's `GNDRM_LOG_DAEMON` does not
+    /// reach. A refused `TEST_ONLY` is exactly what makes gamescope drop the
+    /// plane and composite instead, so the single most important event in the
+    /// direct route's life left **no trace at all** — a session that cannot scan
+    /// out looked identical to one gamescope never asked to.
+    ///
+    /// Latched on the message: a refusal that repeats every frame prints once,
+    /// and a different refusal prints immediately.
+    pub(crate) fn reject(&mut self, msg: impl FnOnce() -> String) {
+        let text = msg();
+        self.rejects = self.rejects.wrapping_add(1);
+        let n = self.rejects;
+        if n <= REJECT_LOG_FIRST || self.last_reject.as_deref() != Some(text.as_str()) {
+            self.last_reject = Some(text.clone());
+            if let Some(log) = &self.always_logger {
+                log(&format!("atomic: refused (#{n} this session) {text}"));
+            }
         }
     }
 
@@ -3330,7 +3407,7 @@ mod route_tests {
     fn a_switch_inside_its_deadline_is_left_alone() {
         let r = RouteState::new();
         assert!(r.engage(T0));
-        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS - 1), None);
+        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS - 1, true), None);
         assert_eq!(r.route(), Route::Switching);
     }
 
@@ -3340,15 +3417,66 @@ mod route_tests {
         let r = RouteState::new();
         assert!(r.engage(T0));
         assert_eq!(
-            r.timeout(T0 + ROUTE_SWITCH_MAX_NS),
+            r.timeout(T0 + ROUTE_SWITCH_MAX_NS, true),
             Some(Route::Switching),
             "the route it left"
         );
         assert_eq!(r.route(), Route::Composited);
         assert_eq!(
-            r.timeout(T0 + ROUTE_SWITCH_MAX_NS + 1),
+            r.timeout(T0 + ROUTE_SWITCH_MAX_NS + 1, true),
             None,
             "a timeout fires once, not every tick"
+        );
+    }
+
+    /// **A switch with nobody to tell does not expire.** The verdict is reached
+    /// from gamescope's first scan-out commit, which at startup precedes the
+    /// guest's scan-out channel by seconds (3.8 s, measured on device): a
+    /// deadline counted from the engage spends the session's one attempt before
+    /// the shim that answers it has connected, and the one-way rule then leaves
+    /// the session composited for good. `Switching` publishes every commit, so
+    /// waiting costs nothing — the panel is not held open by this.
+    #[test]
+    fn a_switch_with_no_subscriber_does_not_expire() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        for tick in 1..=10 {
+            assert_eq!(
+                r.timeout(T0 + ROUTE_SWITCH_MAX_NS * tick, false),
+                None,
+                "nobody is listening, so nothing is late"
+            );
+        }
+        assert_eq!(r.route(), Route::Switching, "still engaged, not spent");
+        // The attempt is intact: a shim that connects now can still complete it.
+        assert_eq!(
+            r.timeout(T0 + ROUTE_SWITCH_MAX_NS * 11, true),
+            Some(Route::Switching),
+            "with a subscriber, the deadline applies again"
+        );
+    }
+
+    /// A shim that subscribes after the engage is given the full window from the
+    /// moment it was told, not the remainder of a deadline that started without
+    /// it.
+    #[test]
+    fn a_late_shim_gets_its_own_deadline() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        // Four windows pass with no subscriber: the switch simply waits.
+        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS * 4, false), None);
+        // It connects and is handed the route, so the window restarts here.
+        let told = T0 + ROUTE_SWITCH_MAX_NS * 4;
+        r.rearm_switch(told);
+        assert_eq!(
+            r.timeout(told + ROUTE_SWITCH_MAX_NS - 1, true),
+            None,
+            "inside the window the shim was given"
+        );
+        assert_eq!(
+            r.timeout(told + ROUTE_SWITCH_MAX_NS, true),
+            Some(Route::Switching),
+            "past it, a silent shim is abandoned as before"
         );
     }
 
@@ -3360,10 +3488,7 @@ mod route_tests {
     fn a_failed_switch_is_not_retried() {
         let r = RouteState::new();
         assert!(r.engage(T0));
-        assert_eq!(
-            r.timeout(T0 + ROUTE_SWITCH_MAX_NS),
-            Some(Route::Switching)
-        );
+        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS, true), Some(Route::Switching));
         assert!(
             !r.engage(T0 + ROUTE_SWITCH_MAX_NS + 1),
             "the session already spent its attempt"
@@ -3376,13 +3501,13 @@ mod route_tests {
     #[test]
     fn the_timeout_only_applies_while_switching() {
         let fresh = RouteState::new();
-        assert_eq!(fresh.timeout(T0), None);
+        assert_eq!(fresh.timeout(T0, true), None);
         assert_eq!(fresh.route(), Route::Composited);
 
         let direct = RouteState::new();
         assert!(direct.engage(T0));
         assert!(direct.promote(1));
-        assert_eq!(direct.timeout(T0 + ROUTE_SWITCH_MAX_NS * 10), None);
+        assert_eq!(direct.timeout(T0 + ROUTE_SWITCH_MAX_NS * 10, true), None);
         assert_eq!(direct.route(), Route::Direct);
     }
 
@@ -3404,10 +3529,8 @@ mod route_tests {
     /// the route in force, at the sequence a change will take next.
     ///
     /// Two properties make it usable in place of a push. The route it names is
-    /// the one the shim must act on — note that `Switching` reports as the
-    /// composited route, because the shim keeps committing until it is told
-    /// otherwise — and its `seq` sorts below every later push, so the push that
-    /// follows a subscription is never dropped as stale.
+    /// the one the shim must act on, and its `seq` sorts below every later push,
+    /// so the push that follows a subscription is never dropped as stale.
     #[test]
     fn current_note_describes_the_route_in_force() {
         let fresh = RouteState::new();
@@ -3423,15 +3546,14 @@ mod route_tests {
         let switching = r.current_note();
         assert_eq!(
             switching.route,
-            gndrm_uapi::wire::ROUTE_COMPOSITED,
-            "a switching shim keeps committing: only `Direct` stops it"
+            gndrm_uapi::wire::ROUTE_DIRECT,
+            "a shim must be told to start asking, or the two sides wait forever"
         );
-        assert!(!switching.is_direct());
+        assert!(switching.is_direct());
 
         assert!(r.promote(9));
         let direct = r.current_note();
         assert_eq!(direct.route, gndrm_uapi::wire::ROUTE_DIRECT);
-        assert!(direct.is_direct());
         assert_eq!(direct.seq, 2);
         assert_eq!(
             gndrm_uapi::wire::RouteNote::decode(&direct.encode()),
@@ -3441,5 +3563,36 @@ mod route_tests {
         // so the shim's stale-replay guard cannot swallow it.
         assert!(r.disengage());
         assert!(r.current_note().seq > direct.seq);
+        assert_eq!(
+            r.current_note().route,
+            gndrm_uapi::wire::ROUTE_COMPOSITED,
+            "leaving says so"
+        );
+    }
+
+    /// **The announcement must make the shim act, or nothing ever happens.**
+    ///
+    /// The shim sends `PresentRequest` only when it believes the route is
+    /// direct; the daemon promotes to `Direct` only on receiving one. If
+    /// `Switching` announced "composited", both sides would wait for the other
+    /// and every session would time out at `ROUTE_SWITCH_MAX` — engaged, never
+    /// switched, compositing forever.
+    ///
+    /// This is asserted on the note itself rather than through the two
+    /// processes, because it is the one interface the deadlock lives on.
+    #[test]
+    fn engaging_announces_direct_so_the_shim_starts_asking() {
+        let r = RouteState::new();
+        assert!(
+            !r.current_note().is_direct(),
+            "before engaging there is nothing to ask for"
+        );
+        assert!(r.engage(T0));
+        assert_eq!(r.route(), Route::Switching, "the daemon's own state");
+        assert!(
+            r.current_note().is_direct(),
+            "but what the shim is told is `direct` — this is the pair that \
+             would otherwise deadlock"
+        );
     }
 }
