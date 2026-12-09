@@ -1086,6 +1086,104 @@ What neither run changes: nothing downstream of engagement has ever executed. §
 pacing, the superseded-release rule, `show_direct` and the extent guard are still
 unexercised on hardware.
 
+### 9.6 E2–E4, run: the route works end to end
+
+The two knobs §9.5 left open were one knob and one trap. With `GNDRM_SCANOUT_LINEAR_ONLY=1`
+(§9.6.1) and *without* `GNDRM_EXPORT_AHB=1` (§9.6.2), Hades II came up on the direct route
+for the first time:
+
+```
+direct: engaged (commit scanned out a buffer the guest presented, at crtc 1920x1080+(0,0))
+direct: shim switched (first direct present ino=19978)
+direct: superseded ticket=1041 ino=19978 (published=317 superseded=720)
+
+present mode: … acquires=15878 commits=4 direct=15873 direct_fb=0 dr=direct
+```
+
+**Every layer of the design is confirmed on hardware**, and the numbers are the ones §7.6
+predicted:
+
+| quantity | predicted | measured |
+|---|---|---|
+| guest presents/s | 353 (E0 baseline) | **351** |
+| publishes/s | panel rate, ~121 | **107** |
+| coalesce ratio | 2.9 : 1 | **3.3 : 1** |
+| gamescope commits after the switch | should stop | **4, for the whole session** |
+| `gamescope` CPU | 5.45 pp (E0) → ~0 | **0.20 pp** |
+| `gndrm` serve loop | 1.03 pp → ~0 | **below the 0.05 pp floor** |
+
+`commits=4` is the whole argument in one number: gamescope took four commits — the ones it
+already had in flight — and then never committed again, because the shim stopped making
+them. Its CPU fell by the same factor, 27×. The atomic emulation that was 60 % of the
+daemon (§9.1) has nothing left to emulate, because nothing is committing.
+
+The panel renders **correctly**: the title screen is intact, correctly proportioned, text
+legible, no tearing or shear, no disengage, no refused request, no abandoned switch.
+
+Aggregate readings from the on-screen overlay, same scene, same container, composited vs
+direct: CPU 34 % → 8 %, GPU 52 % → 14 %, package power 8.6 W → 1.8 W. **Those are not a
+matched-rate comparison** — the guest ran at 357 fps composited and 172 fps direct, because
+a 3-deep swapchain whose slots are parked until the release note returns paces the producer
+(§7.5). The per-thread figures above are the ones that isolate the route; the overlay
+figures conflate it with the pacing.
+
+**A behaviour change worth stating plainly.** On this route the guest no longer free-runs:
+it is paced by the publish, 357 fps → 172 fps on an uncapped menu. That is the mechanism
+working, not a defect — the slots cannot be recycled faster than the panel consumes them —
+but it is a visible difference from the composited route and it is the thing to watch for in
+a game that renders just under the cap.
+
+#### 9.6.1 `GNDRM_SCANOUT_LINEAR_ONLY=1` is what makes scan-out possible
+
+With the plane advertising LINEAR **and** QCOM_COMPRESSED (§9.5), every client that picks
+from `IN_FORMATS` allocated UBWC. With LINEAR alone:
+
+```
+ADDFB2 #1 1920x1080 mods=0x0        (was 0x500000000000001)
+ADDFB2 #7 1280x720  mods=0x0
+scanout: alloc len=3686400 -> mode-matched 1280x720   (was 3710976 -> refused)
+atomic: refused = 0                                  (was 1, every session)
+```
+
+The padded `3710976` requests disappear entirely because a linear allocation needs no UBWC
+metadata pages, so the length matches a known geometry exactly and the pool serves it. This
+is the lever the whole route depended on and it has existed in the daemon all along; nothing
+could reach it because the daemon reads its environment inside `app.gamenative`, where a
+container's variables do not arrive. The app now forwards it (§9.6.3).
+
+**It is a session-wide trade, not a free win.** Every buffer in the session is now linear —
+no UBWC compression anywhere — in exchange for scan-out. On a bandwidth-limited part that
+may cost more than the route saves, and that is a measurement nobody has made yet.
+
+#### 9.6.2 `GNDRM_EXPORT_AHB=1` is a trap on this driver
+
+It forces `slot_init_ahb` from the first slot, and that path calls
+`vkGetAndroidHardwareBufferPropertiesANDROID`. Turnip does not implement it:
+
+```
+proxy slot: driver resolves no vkGetAndroidHardwareBufferPropertiesANDROID
+proxy: slot init failed: -3
+vkd3d-proton: … Failed to create swapchain, vr -3.
+```
+
+331 failures in two seconds, black panel, FPS 0. The dma-buf path is the only one that works
+here, so a switch that forces the AHB path can only ever wedge the session. It is worth
+keeping for the drivers it was written for, but it should refuse to engage when the driver
+lacks the properties entry point rather than proceed into a guaranteed failure.
+
+#### 9.6.3 Course corrections this run forced
+
+- **§9.5's "scan-out does not happen" was an artefact of a broken session.** The commits that
+  first named a 1280×720 framebuffer belonged to the `EXPORT_AHB` run, whose swapchain had
+  failed to initialise. Scan-out only became real when the trap was removed.
+- **`engages` and `refused` will tell you the truth; a `commits=` count will not.** Between
+  the broken and working sessions the only visible difference in the census was `commits=4`
+  against a session that never reached it.
+- **`logcat`'s main ring buffer is 256 KiB**, which is why the ten-second census vanished from
+  earlier captures. `logcat -G 64M` before a run, and clear *before* starting the reader —
+  otherwise a run's log silently contains the previous session's lines and every count is
+  wrong (`§9.5`'s 331 slot failures were 0 in the session that actually ran).
+
 ---
 
 ## 10. What this does not buy

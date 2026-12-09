@@ -315,14 +315,18 @@ note that answers a dropped one).
   does not advance the latch; an unknown period publishes every frame; the first frame
   publishes at once; at most one frame ever waits; `reset` returns to the first frame.
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
-- On device — **five runs, in `DESIGN.md` §9.2–9.4. The route is unreachable for a reason
+- On device — **the route works** (`DESIGN.md` §9.6). `dr=direct`, `commits=4` for the whole
+  session, coalescing 351/s in → 107/s out (3.3:1), `gamescope` 5.45 pp → 0.20 pp, panel
+  correct. It needed `GNDRM_SCANOUT_LINEAR_ONLY=1` (§9.6.1) and the absence of
+  `GNDRM_EXPORT_AHB=1` (§9.6.2). The six runs before that, in §9.2–9.5, were the route being
+  unreachable for a reason
   none of them could see until the C shim's log gate was on: the guest's frames are
   *foreign*, not pool-owned.** The pool serves the 1920×1080 allocations (gamescope's own
   output) and refuses every frame-sized request the guest makes, because the guest asks for
   `1280×720×4 + 6 pages of UBWC metadata` and neither the shim's mode-matched path nor the
   daemon's `by_len` can resolve a padded length for a geometry that is not in the table yet.
   Nothing downstream of engagement has run on hardware, and no `PresentRequest` has ever
-  been served. The earlier runs were:
+  been served.  What is still owed is E5, not reachability. The earlier runs were:
   Run 1 (`pool.resolve`) engaged immediately and proved only that pool membership cannot
   refuse; run 2 (`guest_presented`) never engaged and its one-shot probe cannot say why.
   The switch's 500 ms deadline also expired 3.8 s before the shim's first note, now fixed
