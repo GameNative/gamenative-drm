@@ -1885,7 +1885,7 @@ impl AscState {
     /// sample of known guest inodes is what separates "the guest never marked" (
     /// an empty set) from "it marked and no commit named them" (a non-empty set
     /// that never matches), two failures with opposite fixes.
-    fn note_direct_refusal(&mut self, reason: &'static str) {
+    fn note_direct_refusal(&mut self, reason: &'static str, fb_id: u32, ino: u64) {
         self.direct_checks = self.direct_checks.wrapping_add(1);
         let n = self.direct_checks;
         let changed = self.direct_reason != Some(reason);
@@ -1894,8 +1894,8 @@ impl AscState {
             log_always!(
                 "{}",
                 format_args!(
-                    "direct: not engaging — {reason} (commit #{n}, guest_inos={} pooled={} cursor={} \
-                     lsfg={})",
+                    "direct: not engaging — {reason} (commit #{n} fb={fb_id} ino={ino} \
+                     guest_inos={} pool_nonempty={} cursor={} lsfg={})",
                     guest_inos_sample(4),
                     self.pool.lock(Role::Commit).pool_owned() > 0,
                     self.cursor.visible,
@@ -2380,7 +2380,7 @@ impl AscState {
         match self.route.route() {
             gndrm_daemon::Route::Composited => {
                 if let Some(reason) = self.engage_if_direct(guest_buffer, plane) {
-                    self.note_direct_refusal(reason);
+                    self.note_direct_refusal(reason, fb.id, ino);
                 }
             }
             // Direct: a commit whose primary framebuffer is *not* the guest's is

@@ -994,11 +994,10 @@ scanout: alloc len=3710976 left to kernel -> fd ino=6946
 scanout: daemon allocated no 3710976 B buffer: unsupported geometry/format (errno 22)
 ```
 
-**The guest's frames are foreign.** The pool serves the 1920×1080 allocations — those are
-gamescope's own output images, three of them, one per rotation slot — and refuses every
-frame-sized request the guest makes. So the direct route has no AHB to publish for the
-guest's buffer, and `show_direct` could never have run. The §9.3 gate (publishability) is
-irrelevant to this: the buffer is refused one layer earlier, at allocation.
+**Corrected in §9.5: the guest's own buffers are pool-owned.** What is foreign is the
+buffer *gamescope* would scan out, and it belongs to Xwayland, not the guest. This
+paragraph's original conclusion — "the guest's frames are foreign" — was too broad; the
+arithmetic below is still the reason that buffer missed the pool.
 
 **And the cause is arithmetic, not architecture.** The guest asks for
 
@@ -1030,6 +1029,62 @@ guest's swapchain.
 What remains unexercised on hardware: everything downstream of engagement. No
 `PresentRequest` has ever been served, so §7.5's pacing, the superseded-release rule,
 `show_direct` and the extent guard have never run.
+
+### 9.5 E2–E4, run: the guest is on the X11 path, so the route has no buffer to take
+
+The instrument was the join the previous section lacked: every `ADDFB2` now records its
+framebuffer id, geometry, format, modifier and dma-buf inode, and the engagement probe
+names the framebuffer the commit is publishing. One session, one screen:
+
+```
+atomic: ADDFB2 #1  fb=4096 1920x1080 ARGB8888 UBWC   ino=18041
+atomic: ADDFB2 #2  fb=4097  256x256  ARGB8888 linear ino=18042
+atomic: ADDFB2 #3  fb=4098 1920x1080 ARGB8888 UBWC   ino=18045
+atomic: ADDFB2 #7  fb=4096 1280x720  ARGB8888 UBWC   ino=18052
+atomic: ADDFB2 #8  fb=4099 1920x1080 XRGB8888 linear ino=18062
+direct: not engaging — no guest-presented buffer on the plane
+        (commit #1 fb=4099 ino=18062 …)
+gn-vkshim: x11 cmd-seen: vkCmdCopyBufferToImage (guest records it through the shim)
+```
+
+Three conclusions, and the third is the one that matters:
+
+1. **Every commit names fb=4099** — 1920×1080 `XRGB8888`, **linear**, one of a three-deep
+   set (4099/4100/4101). Those are gamescope's own Vulkan output images, and they are
+   pool buffers (that is why they are linear: the pool's AHBs are). So the commit that
+   reaches the plane is gamescope's composite, confirmed at the framebuffer level rather
+   than inferred from a log line.
+2. **The only 1280×720 framebuffer is UBWC** (`fb=4096`, `ino=18052`) and is *not* a pool
+   buffer. That is the buffer gamescope would scan out for the guest's window, and it is
+   the one the publishability gate refused in §9.3.
+3. **The guest never presents to gamescope's Wayland surface.** `x11 cmd-seen` on every
+   recorded command says the ICD is on its **X11/DRI3** path: the guest's Vulkan frame goes
+   to Xwayland, Xwayland owns the pixmap that gamescope imports, and that pixmap is the
+   UBWC 1280×720 in (2).
+
+So the guest's Vulkan buffers *are* pool-owned — linear 1280×720, stride 5120, and the
+inodes in `guest_inos` are exactly those (`§9.4`'s "the guest's frames are foreign" was too
+broad, corrected there). But they are not what reaches gamescope. **The route's engagement
+rule cannot fire on this path**, because it asks whether the committed buffer is one the
+*gues*t presented, and the committed buffer here would belong to *Xwayland*, which never
+sends a `PresentMark`.
+
+Two consequences, and they are the real fork in the design:
+
+- **Publishing Xwayland's pixmap directly would need an `AHardwareBuffer` for a foreign
+  dma-buf**, which is the weld `wire.rs:195` states ("an `AHardwareBuffer` cannot be
+  reconstructed from a bare dma-buf fd on this platform"). If that weld can be broken —
+  `AHardwareBuffer_createFromHandle` exists from API 31 and this device is SDK 35 — then
+  the route stops caring whose buffer it is, and the X11 path becomes coverable. That is
+  the single highest-value experiment left, and it is cheap: allocate an AHB in the daemon,
+  send the fd, reconstruct it in a probe, compare the pixels.
+- **Otherwise the route requires the guest to present to gamescope's Wayland surface**, so
+  that the pool buffer *is* the committed buffer. That is a change of guest WSI path (Wine's
+  Wayland driver), not a change to this route, and it is far larger than the route itself.
+
+What neither run changes: nothing downstream of engagement has ever executed. §7.5's
+pacing, the superseded-release rule, `show_direct` and the extent guard are still
+unexercised on hardware.
 
 ---
 

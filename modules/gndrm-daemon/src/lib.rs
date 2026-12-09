@@ -1039,6 +1039,8 @@ pub struct Device {
     /// keeps the ungated refusal line readable (see [`Device::reject`]).
     rejects: u64,
     last_reject: Option<String>,
+    /// Framebuffers registered this session, for the ungated ADDFB2 record.
+    addfb_logged: u64,
     /// Optional sink for framebuffer geometries (`ADDFB2`); see
     /// [`Device::set_addfb_geometry`]. Called on the serve thread only.
     addfb_geometry: Option<AddFbGeometryFn>,
@@ -1175,6 +1177,7 @@ impl Device {
             always_logger: None,
             rejects: 0,
             last_reject: None,
+            addfb_logged: 0,
             addfb_geometry: None,
             emulated_fences: HashSet::new(),
             seen_ioctls: Vec::new(),
@@ -2437,6 +2440,30 @@ impl Device {
                     .map_or(0, |gem| gem.ino),
             },
         );
+        // UNGATED, first N: every framebuffer the client registers, with the
+        // dma-buf inode it was built from.
+        //
+        // This is the join the scan-out question needs. A commit is validated
+        // against an fb id, a refusal names that id, and the presenter's probe
+        // names the inodes the *guest* presented — but nothing tied the two
+        // together, so "which 1280x720 buffer is gamescope trying to scan out"
+        // could not be asked at all. With this line the id in a refusal resolves
+        // to a geometry, a modifier and an inode, and that inode can be compared
+        // against the guest's set directly.
+        //
+        // Bounded: a session registers a handful (motion vectors, cursor, two
+        // outputs per rotation slot), so the first 24 are the whole story.
+        if self.addfb_logged < 24 {
+            self.addfb_logged = self.addfb_logged.wrapping_add(1);
+            let fb = self.stores.fbs[&id].clone();
+            let n = self.addfb_logged;
+            self.always_log(|| {
+                format!(
+                    "atomic: ADDFB2 #{n} fb={} {}x{} format={:#x} flags={:#x} mods={:#x} ino={}",
+                    fb.id, fb.width, fb.height, fb.pixel_format, fb.flags, fb.modifier[0], fb.ino
+                )
+            });
+        }
         // Teach the presentation layer this geometry, so a length-only scan-out
         // request of the same pixel size resolves to it. Only a 32-bpp
         // framebuffer is a buffer of the pixel size the pool serves; the pool's
