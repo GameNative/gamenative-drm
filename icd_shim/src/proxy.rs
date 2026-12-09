@@ -2643,17 +2643,70 @@ unsafe fn commit_real(sc: *mut GnSwapchain, idx: i32, fence_ms: u128) {
             // the only answer: 2975 of 3407 waits before this was fixed.
             NOID_AT_COMMIT.fetch_add(1, Ordering::Relaxed);
         }
-        if (*s).ino != 0 {
-            // One ticket per commit, and one mark carrying it. Sent whether or
-            // not the guest chained a present id: the id is only the latch
-            // report's key, while the ticket is the release note's, and a title
-            // that chains no id still needs its buffers released.
+        // One ticket per commit, whichever route carries it: it is the release
+        // note's key on both. Hoisted out of the mark below because the direct
+        // route needs it too, and it must be minted exactly once per frame.
+        let committed_ticket = if (*s).ino != 0 {
+            // Sent whether or not the guest chained a present id: the id is only
+            // the latch report's key, while the ticket is the release note's, and
+            // a title that chains no id still needs its buffers released.
             let ticket = TICKET_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
             (*s).ticket.store(ticket, Ordering::Release);
-            crate::scanout::send_present_mark((*s).ino, (*s).present_id, ticket);
+            // On the composited route the mark rides ahead of the atomic commit
+            // it belongs to. On the direct route the `PresentRequest` below
+            // carries the same three fields, so a mark as well would be a second
+            // report for one frame.
+            if !crate::scanout::route_is_direct() {
+                crate::scanout::send_present_mark((*s).ino, presented_id, ticket);
+            }
             // One mark per frame: a guest that stops chaining ids must not keep
             // marking later frames with the last one it sent.
             (*s).present_id = 0;
+            ticket
+        } else {
+            0
+        };
+        // ---- direct route ---------------------------------------------------
+        // The daemon publishes this buffer itself, so nothing below this point
+        // runs: the wl commit, its present-mode declaration, and the presentation
+        // feedback that rides it all belong to the composited route.
+        //
+        // The render fence was already waited above -- the same wait the wl path
+        // takes before its commit -- so the daemon is handed a buffer the GPU has
+        // finished writing and needs no descriptor: the ticket and the present id
+        // on `PresentRequest` are what the publish and its release note are keyed
+        // on. That is why the request carries no fence fd yet; the flag exists for
+        // a producer that can export one (see `wire::PRESENT_REQ_HAS_FENCE`).
+        //
+        // The slot is parked here rather than in the wl release listener, because
+        // on this route there is no wl_buffer and so no release to listen for: the
+        // daemon's `BufferReleased` note, keyed on the ticket minted above, is the
+        // only thing that frees it.
+        //
+        // A send the channel refuses falls through to the wl commit for this
+        // frame, which is the per-frame fallback the route depends on: a dead
+        // channel costs one composited frame, never a dropped one.
+        if committed_ticket != 0 && crate::scanout::route_is_direct() {
+            if crate::scanout::send_present_request((*s).ino, committed_ticket, presented_id, None) {
+                // Nothing on this frame reaches the wl surface, so the feedback
+                // request its wait registered can never be armed by a commit;
+                // cancelled here rather than left to the bound.
+                crate::present::cancel_feedback(feedback_token);
+                N_DIRECT_OK.fetch_add(1, Ordering::Relaxed);
+                // Park under the lock, with `in_flight`: the acquire loop reads
+                // both while holding it, and the daemon's note is what will
+                // unpark this slot (`slot_just_freed`).
+                let park_ns = monotonic_ns();
+                let _g = (*sc).shared.lock().unwrap();
+                (*s).in_flight = true;
+                (*s).parked_ns = park_ns;
+                (*s).park_expired = false;
+                drop(_g);
+                return;
+            }
+            // The channel refused it: this frame goes out composited, and the wl
+            // release listener below parks the slot as it always has.
+            N_DIRECT_FALLBACK.fetch_add(1, Ordering::Relaxed);
         }
         // The frame goes to the compositor now. Under FIFO a wait on it is
         // answered at the latest when the refresh after this commit has
@@ -4096,6 +4149,13 @@ fn log_present_chain_once(p_next: *const c_void, id: u64) {
 static MODE_SWITCH_NOTED: AtomicBool = AtomicBool::new(false);
 /// Present fences signalled (`VkSwapchainPresentFenceInfo`), for the census.
 static N_PRESENT_FENCE: AtomicUsize = AtomicUsize::new(0);
+/// Frames the daemon published itself on the direct route, and frames the route
+/// refused so they went out composited instead. The pair is the route's health:
+/// a `fallback` rate that keeps climbing means the channel is refusing requests,
+/// and a `direct` rate that matches the presented rate means the route is doing
+/// the work rather than the compositor.
+static N_DIRECT_OK: AtomicUsize = AtomicUsize::new(0);
+static N_DIRECT_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 /// Images handed back by `vkReleaseSwapchainImagesKHR`, for the census.
 static N_RELEASED_IMAGES: AtomicUsize = AtomicUsize::new(0);
 
@@ -11357,7 +11417,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
     };
     // Since the last line, so each line reads one window's cadence.
     let gaps = COMMIT_GAPS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
-    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} commits={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
+    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} commits={} direct={} direct_fb={} dr={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
         mode_name(line.declared),
         line.source,
         if route { "gamescope" } else { "x11" },
@@ -11368,6 +11428,9 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         line.generate,
         N_ACQ.load(Ordering::Relaxed),
         N_COMMIT_OK.load(Ordering::Relaxed),
+        N_DIRECT_OK.load(Ordering::Relaxed),
+        N_DIRECT_FALLBACK.load(Ordering::Relaxed),
+        crate::scanout::route_name_now(),
         DECL_FIFO_N.load(Ordering::Relaxed),
         DECL_OTHER_N.load(Ordering::Relaxed),
         REL_ALL_N.load(Ordering::Relaxed),

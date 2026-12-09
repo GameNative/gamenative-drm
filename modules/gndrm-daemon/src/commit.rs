@@ -23,7 +23,7 @@ use gndrm_uapi::wire::errno;
 
 use crate::objects::{PlaneState, CONNECTOR_ID, CRTC_ID, PLANE_CURSOR_ID, PLANE_PRIMARY_ID};
 use crate::pod::*;
-use crate::{props, CommitJob, CursorKey, CursorUpdate, Device, DispatchResult};
+use crate::{props, CommitJob, CursorKey, CursorUpdate, Device, DispatchResult, Route};
 
 /// One parsed `(obj, prop, value)` triple.
 #[derive(Debug, Clone, Copy)]
@@ -511,6 +511,32 @@ impl Device {
     }
 
     fn apply_commit(&mut self, commit: &ParsedCommit, fence_fd: Option<RawFd>) {
+        // A switch the shim never took must not outlive its deadline. Every
+        // commit is a tick, and it is the right one: the route decides whether
+        // this commit presents at all, and a switch can only stall while the
+        // client is still committing. A paused client stops ticking and keeps
+        // its `Switching` state, which shows every commit — the same thing
+        // `Composited` does — so nothing needs to expire while nothing is drawn.
+        //
+        // Guarded by the route itself, so the common `Composited` case is one
+        // relaxed load and no clock read.
+        if self.route.route() == Route::Switching {
+            let (sec, usec) = self.now();
+            let now_ns = u64::from(sec) * 1_000_000_000 + u64::from(usec) * 1_000;
+            if self.route.timeout(now_ns).is_some() {
+                self.always_log(|| {
+                    format!(
+                        "{}",
+                        format_args!(
+                            "direct: switch abandoned after {} ms (the shim never presented); \
+                             compositing for the rest of the session",
+                            crate::ROUTE_SWITCH_MAX_NS / 1_000_000
+                        )
+                    )
+                });
+            }
+        }
+
         let old_primary_fb = self.primary_state().fb_id;
 
         for s in &commit.sets {
@@ -521,15 +547,16 @@ impl Device {
 
         // Publish only when the primary FB changed under an active CRTC — the
         // kernel does not re-present an unchanged plane on a re-commit.
-        let publish = crtc_on && new_fb != 0 && new_fb != old_primary_fb;
-
-        let fb = if publish {
-            self.stores.fbs.get(&new_fb).cloned()
-        } else {
-            None
-        };
-        // Resolve the buffer identity the presenter will look up (the GEM may
-        // already be orphaned-but-FB-referenced, so search both tables).
+        //
+        // Resolve the buffer first, because the route needs its identity to
+        // decide *whether* to publish: on the direct route a commit naming the
+        // buffer the route already put on the panel carries nothing new, so it
+        // is answered with a flip event and no publish. That is a fully loaded
+        // composer still committing at the guest's own rate (353/s on the
+        // measured title) while the panel shows 121 — the coalescing gamescope
+        // did at its paint stage has to happen here instead.
+        let fbs = &self.stores.fbs;
+        let fb = (crtc_on && new_fb != 0).then(|| fbs.get(&new_fb).cloned()).flatten();
         let gem = fb.as_ref().and_then(|fb| {
             fb.handles
                 .first()
@@ -543,6 +570,20 @@ impl Device {
                 })
         });
         let ino = gem.map(|gem| gem.ino);
+
+        let redundant = self.route.suppresses(ino);
+        let publish = fb.is_some() && new_fb != old_primary_fb && !redundant;
+        if redundant && !self.route_logged_suppress {
+            self.route_logged_suppress = true;
+            self.always_log(|| {
+                format!(
+                    "{}",
+                    format_args!("direct: suppressing re-commits of the published buffer (ino={ino:?})")
+                )
+            });
+        }
+
+        let fb = if publish { fb } else { None };
         let src_fd = gem.and_then(|gem| {
             // SAFETY: `gem.fd` is the store's live duplicate; the new
             // descriptor is owned by the job.

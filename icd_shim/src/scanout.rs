@@ -18,9 +18,9 @@
 
 use gndrm_uapi::wire::{
     scanout_ahb_format, FrameCapNote, FrameCapSubscribe, LsfgConfig, ScanoutAllocReq,
-    BufferReleased, ScanoutAllocResp, ScanoutLayout, VsyncNote, CAP_FRAME_CAP, CAP_PRESENT_ID,
-    CAP_RELEASE_NOTE, CAP_VSYNC_NOTE,
-    FPS_UNCAPPED, SCANOUT_LAYOUT_ENV, SCANOUT_REQ_AHB_HANDLE,
+    BufferReleased, PresentRequest, RouteNote, ScanoutAllocResp, ScanoutLayout, VsyncNote,
+    CAP_FRAME_CAP, CAP_PRESENT_ID, CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE, FPS_UNCAPPED,
+    ROUTE_COMPOSITED, ROUTE_DIRECT, SCANOUT_LAYOUT_ENV, SCANOUT_REQ_AHB_HANDLE,
 };
 use std::ffi::c_void;
 use std::os::fd::RawFd;
@@ -151,6 +151,71 @@ fn apply_vsync(note: VsyncNote) {
     crate::lsfg::apply_vsync(note);
 }
 
+// ---------------------------------------------------------------- route
+//
+// Which present path this session is on. The daemon infers it (a commit whose
+// primary framebuffer is a pool inode is a scan-out, so the compositor had
+// nothing to do) and announces it here; the shim switches its present path on
+// the note and nothing else. There is no app-side setting: the daemon's verdict
+// is the only input, and it is produced by the component the route replaces.
+
+/// The route the daemon last announced, [`ROUTE_COMPOSITED`] until one arrives.
+///
+/// An atomic, not a mutex: written on the thread that reads notes, read by every
+/// present, which runs on the guest's own present worker.
+static ROUTE: AtomicU32 = AtomicU32::new(ROUTE_COMPOSITED);
+
+/// The `seq` of the note `ROUTE` was taken from. A push carrying a `seq` at or
+/// below this one is a duplicate or a stale replay and is ignored — the channel
+/// is a queue, and a registration that was reaped and re-sent must not move the
+/// route back.
+static ROUTE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Adopt one route note. Returns whether it changed the route.
+fn apply_route(note: RouteNote) -> bool {
+    let seq = ROUTE_SEQ.load(Ordering::Relaxed);
+    if note.seq <= seq {
+        return false;
+    }
+    ROUTE_SEQ.store(note.seq, Ordering::Relaxed);
+    let want = if note.is_direct() {
+        ROUTE_DIRECT
+    } else {
+        ROUTE_COMPOSITED
+    };
+    let was = ROUTE.swap(want, Ordering::Relaxed);
+    if was != want {
+        crate::logf!(
+            "scanout route: {} -> {} seq={}",
+            route_name(was),
+            route_name(want),
+            note.seq
+        );
+        return true;
+    }
+    false
+}
+
+fn route_name(route: u32) -> &'static str {
+    if route == ROUTE_DIRECT {
+        "direct"
+    } else {
+        "composited"
+    }
+}
+
+/// Whether the daemon has asked this shim to publish its frames directly.
+#[must_use]
+pub(crate) fn route_is_direct() -> bool {
+    ROUTE.load(Ordering::Relaxed) == ROUTE_DIRECT
+}
+
+/// The route as the census names it.
+#[must_use]
+pub(crate) fn route_name_now() -> &'static str {
+    route_name(ROUTE.load(Ordering::Relaxed))
+}
+
 /// How many frame-cap notes have been adopted on this connection, for the same
 /// census.
 pub(crate) fn notes_seen() -> usize {
@@ -187,6 +252,56 @@ fn send_frame(fd: RawFd, wire: &[u8]) -> bool {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) >= 0
+    }
+}
+
+/// Send one frame with one descriptor attached via `SCM_RIGHTS`.
+///
+/// `fd_out` is -1 for a frame that carries none. Ownership of the descriptor
+/// transfers to the peer **only** on success: `sendmsg(2)` duplicates it into the
+/// receiver on a completed call and transfers nothing on a failure, so the caller
+/// keeps it when this returns `false`.
+///
+/// Non-blocking, like [`send_frame_nb`]: the only frames that carry a descriptor
+/// are sent from the present worker, where waiting for the daemon to make room
+/// would put its read rate into the frame time.
+fn send_frame_fd(fd: RawFd, wire: &[u8], fd_out: RawFd) -> bool {
+    // One iovec and a control buffer sized for exactly one descriptor; `cmsghdr`
+    // is word-aligned, and `CMSG_SPACE` is what the kernel expects.
+    let space = unsafe { libc::CMSG_SPACE(core::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut cbuf = [0u8; 32];
+    if space > cbuf.len() {
+        return false;
+    }
+    // SAFETY: `fd` is the connection this module owns, `wire` outlives the call,
+    // `cbuf` is a zeroed control buffer large enough for one descriptor, and
+    // `fd_out` is either -1 (no descriptor) or a live descriptor the caller has
+    // handed over.
+    unsafe {
+        let mut iov = libc::iovec {
+            iov_base: wire.as_ptr().cast_mut().cast(),
+            iov_len: wire.len(),
+        };
+        let mut msg: libc::msghdr = core::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if fd_out >= 0 {
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = space;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return false;
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(core::mem::size_of::<RawFd>() as u32) as usize;
+            core::ptr::copy_nonoverlapping(
+                (&raw const fd_out).cast::<u8>(),
+                libc::CMSG_DATA(cmsg).cast::<u8>(),
+                core::mem::size_of::<RawFd>(),
+            );
+        }
+        libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) >= 0
     }
 }
 
@@ -272,6 +387,8 @@ pub fn lsfg_config() -> Option<LsfgConfig> {
             // user changed meanwhile: a note read here is still a note.
             if let Some(note) = FrameCapNote::decode(&buf[..n as usize]) {
                 apply_note(note);
+            } else if let Some(note) = RouteNote::decode(&buf[..n as usize]) {
+                apply_route(note);
             } else if let Some(note) = VsyncNote::decode(&buf[..n as usize]) {
                 apply_vsync(note);
             } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(&buf[..n as usize]) {
@@ -399,7 +516,11 @@ fn connect(path: &str) -> RawFd {
         if !send_frame(
             fd,
             &FrameCapSubscribe {
-                caps: CAP_FRAME_CAP | CAP_VSYNC_NOTE | CAP_PRESENT_ID | CAP_RELEASE_NOTE,
+                caps: CAP_FRAME_CAP
+                    | CAP_VSYNC_NOTE
+                    | CAP_PRESENT_ID
+                    | CAP_RELEASE_NOTE
+                    | CAP_ROUTE_NOTE,
             }
             .encode(),
         ) {
@@ -509,6 +630,14 @@ fn exchange_req(fd: RawFd, req: ScanoutAllocReq) -> Result<ScanoutBuf, Failure> 
                         libc::close(recv_fd);
                     }
                     apply_note(note);
+                    if frames < MAX_BURST_FRAMES {
+                        continue;
+                    }
+                } else if let Some(note) = RouteNote::decode(buf) {
+                    if recv_fd >= 0 {
+                        libc::close(recv_fd);
+                    }
+                    apply_route(note);
                     if frames < MAX_BURST_FRAMES {
                         continue;
                     }
@@ -668,6 +797,33 @@ pub(crate) fn send_present_mark(ino: u64, id: u64, ticket: u64) {
         *ch,
         &gndrm_uapi::wire::PresentMark { ino, id, ticket }.encode(),
     );
+}
+
+/// Ask the daemon to publish a buffer itself, with the slot's acquire fence
+/// riding as one `SCM_RIGHTS` descriptor.
+///
+/// This is the direct route's whole present. The descriptor's ownership transfers
+/// on success, so the caller must not close `fence` afterwards; on failure nothing
+/// was sent and the caller keeps it. `false` when the channel is gone or refused
+/// the frame — the caller commits that frame through the wl path instead, which is
+/// the per-frame fallback the route depends on.
+///
+/// Non-blocking for the same reason [`send_present_mark`] is: this runs on the
+/// present worker, and a send that waited for the daemon to make room would put
+/// the daemon's read rate into the frame time.
+#[must_use]
+pub(crate) fn send_present_request(ino: u64, ticket: u64, id: u64, fence: Option<RawFd>) -> bool {
+    let ch = CHAN.lock().unwrap_or_else(|e| e.into_inner());
+    if *ch < 0 {
+        return false;
+    }
+    let mut req = PresentRequest::new(ino, ticket, id);
+    let mut fd_out = -1;
+    if let Some(fd) = fence {
+        req = req.with_fence();
+        fd_out = fd;
+    }
+    send_frame_fd(*ch, &req.encode(), fd_out)
 }
 
 // ------------------------------------------------------ scan-out releases
@@ -952,6 +1108,8 @@ pub(crate) fn poll_notes() {
     // Dispatch on the magic: every push type shares the socket, in any order.
     if let Some(note) = FrameCapNote::decode(&buf[..len]) {
         apply_note(note);
+    } else if let Some(note) = RouteNote::decode(&buf[..len]) {
+        apply_route(note);
     } else if let Some(note) = VsyncNote::decode(&buf[..len]) {
         apply_vsync(note);
     } else if let Some(config) = LsfgConfig::decode(&buf[..len]) {
@@ -971,10 +1129,19 @@ pub(crate) fn poll_notes() {
 }
 
 /// Largest frame the daemon pushes unsolicited.
-const PUSH_LEN: usize = if LsfgConfig::LEN > BufferReleased::LEN {
-    LsfgConfig::LEN
-} else {
-    BufferReleased::LEN
+///
+/// Every push is decoded out of a buffer of this size, and `SEQPACKET` truncates
+/// rather than failing, so a push added to the channel must be covered here or it
+/// arrives short and decodes to nothing.
+const PUSH_LEN: usize = {
+    let mut max = BufferReleased::LEN;
+    if LsfgConfig::LEN > max {
+        max = LsfgConfig::LEN;
+    }
+    if RouteNote::LEN > max {
+        max = RouteNote::LEN;
+    }
+    max
 };
 
 #[cfg(test)]
@@ -1161,6 +1328,133 @@ mod tests {
             (*cmsg).cmsg_len = libc::CMSG_LEN(4) as usize;
             core::ptr::write(libc::CMSG_DATA(cmsg).cast::<RawFd>(), payload);
             assert_eq!(libc::sendmsg(fd, &msg, 0), bytes.len() as isize);
+        }
+    }
+
+    /// The route note is adopted in `seq` order only, and a replay is ignored: the
+    /// channel is a queue, so a note that was reaped and re-sent must not move the
+    /// route back under the shim.
+    #[test]
+    fn a_route_note_is_adopted_once_and_only_forward() {
+        assert!(apply_route(RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 1
+        }));
+        assert!(!route_is_direct());
+        assert_eq!(route_name_now(), "composited");
+
+        assert!(apply_route(RouteNote {
+            route: ROUTE_DIRECT,
+            seq: 2
+        }));
+        assert!(route_is_direct());
+        assert_eq!(route_name_now(), "direct");
+
+        // The same note again, and an older one: both ignored, and neither moves
+        // the route back.
+        assert!(!apply_route(RouteNote {
+            route: ROUTE_DIRECT,
+            seq: 2
+        }));
+        assert!(!apply_route(RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 1
+        }));
+        assert!(route_is_direct());
+
+        assert!(apply_route(RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 3
+        }));
+        assert!(!route_is_direct());
+    }
+
+    /// A `PresentRequest` carries its slot's fence as one `SCM_RIGHTS` descriptor,
+    /// and the descriptor arrives: on the direct route that transfer is the whole
+    /// present, and a frame whose fence was silently dropped would publish over
+    /// memory the guest had not finished writing.
+    #[test]
+    fn a_present_request_carries_its_fence() {
+        // SAFETY: a fresh socketpair and a fresh eventfd; both are closed below.
+        unsafe {
+            let mut fds = [-1 as RawFd; 2];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()),
+                0,
+                "socketpair: {}",
+                std::io::Error::last_os_error()
+            );
+            let (a, b) = (fds[0], fds[1]);
+            let sent_fd = libc::eventfd(0, 0);
+            assert!(sent_fd >= 0);
+
+            let req = PresentRequest::new(0x1234_5678, 77, 0).with_fence();
+            assert!(send_frame_fd(a, &req.encode(), sent_fd));
+            // The peer has its own reference now; ours is ours to close.
+            libc::close(sent_fd);
+
+            let mut buf = [0u8; PUSH_LEN];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut cbuf = [0u8; 64];
+            let mut msg: libc::msghdr = core::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = cbuf.len();
+            let n = libc::recvmsg(b, &mut msg, 0);
+            assert_eq!(n as usize, PresentRequest::LEN);
+            assert_eq!(PresentRequest::decode(&buf[..n as usize]), Some(req));
+
+            // Exactly one descriptor, and it is a live one.
+            let mut got = -1 as RawFd;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null(), "the fence did not arrive");
+            assert_eq!((*cmsg).cmsg_level, libc::SOL_SOCKET);
+            assert_eq!((*cmsg).cmsg_type, libc::SCM_RIGHTS);
+            core::ptr::copy_nonoverlapping(
+                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
+                &mut got,
+                1,
+            );
+            assert!(got >= 0, "no descriptor in the control message");
+            let mut one = 0u64;
+            assert_eq!(
+                libc::read(got, (&raw mut one).cast(), 8),
+                8,
+                "the transferred descriptor is usable"
+            );
+
+            libc::close(got);
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
+    /// A frame whose payload exceeds the control buffer is refused rather than
+    /// truncated: a descriptor-less present would look like success.
+    #[test]
+    fn a_present_request_without_a_fence_is_still_valid() {
+        // SAFETY: a fresh socketpair, closed below.
+        unsafe {
+            let mut fds = [-1 as RawFd; 2];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()),
+                0
+            );
+            let (a, b) = (fds[0], fds[1]);
+            let req = PresentRequest::new(0x99, 5, 0);
+            assert!(send_frame_fd(a, &req.encode(), -1));
+            let mut buf = [0u8; PUSH_LEN];
+            let n = libc::recv(b, buf.as_mut_ptr().cast(), buf.len(), 0);
+            assert_eq!(n as usize, PresentRequest::LEN);
+            let back = PresentRequest::decode(&buf[..n as usize]).expect("decodes");
+            assert_eq!(back, req);
+            assert!(!back.has_fence());
+            libc::close(a);
+            libc::close(b);
         }
     }
 

@@ -549,12 +549,18 @@ fn server_thread_inner(
     // 1. Build the presenter first; it is owned by this thread for the whole
     // session and released when `serve` returns. The shared handle is sent back
     // to `start` so a display power cycle can retarget the layer from JNI.
+    // The present route, shared by the presenter (which infers it), the serve
+    // thread (which validates commits against it) and the commit worker (which
+    // publishes). One instance per session, and a session that leaves the route
+    // never returns to it.
+    let route = Arc::new(gndrm_daemon::RouteState::new());
     let asc_state = Arc::new(Mutex::new(asc::AscState::new(
         window.0,
         i32::from(panel.width),
         i32::from(panel.height),
         i32::from(window_size.0),
         i32::from(window_size.1),
+        Arc::clone(&route),
     )));
     let presenter: Box<dyn gndrm_daemon::Presenter> =
         Box::new(asc::AscPresenter::new(Arc::clone(&asc_state)));
@@ -660,6 +666,10 @@ fn server_thread_inner(
     let scanout_thread = stop_fd.and_then(|signal| {
         let doorbell = Arc::clone(&doorbell);
         let fds = Arc::clone(&fds);
+        // The acceptor serves `PresentRequest` on the same presenter state the
+        // commit worker publishes through (both take the one lock), so the
+        // direct route's publish and a composited publish cannot interleave.
+        let asc_state = Arc::clone(&asc_state);
         thread::Builder::new()
             .name("gndrm-scanout".into())
             .spawn(move || {
@@ -757,7 +767,15 @@ fn server_thread_inner(
                             format_args!("scan-out channel connected (fd={fd})")
                         );
                         let outcome =
-                            asc::serve_scanout(fd, listener, signal, cap_fd, &pool, &doorbell);
+                            asc::serve_scanout(
+                                fd,
+                                listener,
+                                signal,
+                                cap_fd,
+                                &pool,
+                                &doorbell,
+                                &asc_state,
+                            );
                         // The channel is done with this fd: it is either gone or
                         // superseded by a newer connection. Clear the published fd
                         // BEFORE closing it, and close it exactly once here (this
@@ -847,6 +865,10 @@ fn server_thread_inner(
     // the container reaches this process (see `Device::set_always_logger`). The
     // probe applies its own rate limit, so this costs nothing per frame.
     dev.set_always_logger(Box::new(crate::log::daemon_always));
+    // The same route instance the presenter infers into: the serve thread reads
+    // it to decide whether a commit is a redundant re-commit, and the commit
+    // worker reads it to decide whether to publish at all.
+    dev.set_route_state(Arc::clone(&route));
     // Teach the pool the geometry of every framebuffer the client registers,
     // so a length-only scan-out request for a window-sized buffer resolves
     // even before that buffer is first published. This takes the pool's own

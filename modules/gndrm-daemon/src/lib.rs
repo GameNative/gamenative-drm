@@ -29,7 +29,7 @@ pub mod vblank;
 
 use std::collections::{HashSet, VecDeque};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -487,6 +487,44 @@ pub trait Presenter: Send {
     fn publish_cursor(&mut self, cursor: &CursorUpdate, src_fd: Option<RawFd>) {
         let _ = (cursor, src_fd);
     }
+
+    /// Publish a buffer the guest presented directly, without a commit.
+    ///
+    /// The direct route's whole present: `ino` is a buffer the pool handed out,
+    /// `ticket` is the shim's id for this frame and is what the answering
+    /// [`gndrm_uapi::wire::BufferReleased`] carries, and `id` is the guest's
+    /// present id (0 when it chained none). `fence` is the acquire fence, and
+    /// ownership transfers: the implementation must close it or hand it to the
+    /// composer, never drop it.
+    ///
+    /// The default does the only safe thing a presenter without the tile can do —
+    /// closes the fence and presents nothing — which is also how a presenter
+    /// refuses.
+    fn publish_direct(&mut self, ino: u64, ticket: u64, id: u64, fence: Option<RawFd>) -> DirectPresent {
+        let _ = (ino, ticket, id);
+        if let Some(fd) = fence {
+            close_fd(fd);
+        }
+        DirectPresent::Refused
+    }
+}
+
+/// What a presenter did with a [`Presenter::publish_direct`] call.
+///
+/// Three outcomes, not two, because the shim's fallback depends on which: a frame
+/// the daemon *held* for the next latch point must not be committed to the
+/// compositor instead (that would defeat the route and show the frame twice),
+/// while a frame the daemon *refused* must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectPresent {
+    /// Put on the panel now.
+    Published,
+    /// Held for the next latch point, superseding whatever was pending. The shim
+    /// treats this as presented: the slot stays parked and the release note
+    /// arrives when the frame the daemon actually keeps is done with.
+    Queued,
+    /// Not this route's frame. The shim commits it to the compositor instead.
+    Refused,
 }
 
 /// What the cursor layer last showed: the plane state, the buffer's identity
@@ -535,6 +573,281 @@ impl Presenter for NullPresenter {
 }
 
 type ClockFn = Box<dyn Fn() -> (u32, u32) + Send + Sync>;
+
+/// Which present route a session is on.
+///
+/// The direct route publishes the guest's own buffer from this process, without
+/// gamescope and without an atomic commit. It is *inferred*, never configured:
+/// a commit whose primary framebuffer resolves to a scan-out pool inode is
+/// gamescope scanning the guest's buffer out unmodified, which is the one
+/// configuration the direct route reproduces. Anything that makes gamescope
+/// composite — a look, a filter, HDR, rotation, a second window — produces a
+/// buffer the pool does not own, and the route never engages.
+///
+/// [`Route::Switching`] exists because the shim cannot switch instantly: it only
+/// stops committing after a `RouteNote` reaches it, and until it does the
+/// commits keep arriving. A design that went straight to `Direct` would compare
+/// each of those commits against `last_direct` — which the first
+/// `PresentRequest` has not set yet — and the rotating pool makes the very
+/// next commit name a different inode, so it would disengage itself two frames
+/// after engaging, every session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// gamescope composites (or scans out) and the daemon publishes its commit.
+    /// What every session starts on and what a session returns to.
+    Composited,
+    /// Engaged, waiting for the shim's first direct present. Every commit is
+    /// still published, whatever its inode: suppressing here would turn "the
+    /// shim never switched" into a black screen instead of a slow session.
+    Switching,
+    /// The shim presents directly. A commit naming the last direct inode is a
+    /// redundant re-commit and presents nothing; any other commit means the
+    /// compositor has something to show, and the session leaves for good.
+    Direct,
+}
+
+impl Route {
+    /// The [`gndrm_uapi::wire::RouteNote`] value for this route.
+    #[must_use]
+    fn wire(self) -> u32 {
+        match self {
+            Route::Direct => gndrm_uapi::wire::ROUTE_DIRECT,
+            Route::Composited | Route::Switching => gndrm_uapi::wire::ROUTE_COMPOSITED,
+        }
+    }
+
+    /// The name the log lines use.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Route::Composited => "composited",
+            Route::Switching => "switching",
+            Route::Direct => "direct",
+        }
+    }
+}
+
+/// How long a session may sit in [`Route::Switching`] before the daemon gives up
+/// and returns to the composited route.
+///
+/// Sixty periods at a 120 Hz panel, the same order as the release watch's own
+/// bound. A failed switch costs those frames at today's behaviour and nothing
+/// worse; the deadline exists because a shim that never reads its notes would
+/// otherwise leave the session engaged forever with the compositor still
+/// painting, which looks like a route that does nothing.
+pub const ROUTE_SWITCH_MAX_NS: u64 = 500_000_000;
+
+/// The route a session is on, shared between the serve thread (which validates
+/// commits), the commit worker (which publishes) and the presenter (which infers
+/// the verdict, because that is where the pool lookup already happens).
+///
+/// Atomics, not a mutex: it is read on the publish path of every frame, and
+/// written a handful of times per session.
+pub struct RouteState {
+    route: AtomicU32,
+    /// Bumped on every change. The shim ignores a note whose `seq` it has already
+    /// seen, so a push that was reaped and re-sent cannot move the route back.
+    seq: AtomicU32,
+    /// The inode the direct route last published, 0 for none.
+    last_direct: AtomicU64,
+    /// When [`Route::Switching`] gives up, in `CLOCK_MONOTONIC` ns; 0 when not
+    /// switching.
+    switch_deadline_ns: AtomicU64,
+    /// Whether this session has already left the route, or spent its one attempt
+    /// at it.
+    ///
+    /// The one-way rule lives here rather than in the callers because every
+    /// caller is on a per-frame path: without it, a session that disengaged
+    /// re-engages on the next qualifying commit and flaps between two writers,
+    /// and a session whose shim never switched re-engages every deadline,
+    /// pushing a note and logging a transition for the whole session while the
+    /// compositor paints throughout — a route that looks alive and does nothing.
+    spent: AtomicBool,
+}
+
+impl Default for RouteState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouteState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            route: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
+            last_direct: AtomicU64::new(0),
+            switch_deadline_ns: AtomicU64::new(0),
+            spent: AtomicBool::new(false),
+        }
+    }
+
+    /// The route now.
+    #[must_use]
+    pub fn route(&self) -> Route {
+        match self.route.load(Ordering::Relaxed) {
+            x if x == ROUTE_DIRECT_SLOT => Route::Direct,
+            x if x == ROUTE_SWITCHING_SLOT => Route::Switching,
+            _ => Route::Composited,
+        }
+    }
+
+    /// Whether the direct route is live.
+    #[must_use]
+    pub fn is_direct(&self) -> bool {
+        self.route() == Route::Direct
+    }
+
+    /// The inode the direct route last published, if any.
+    #[must_use]
+    pub fn last_direct(&self) -> Option<u64> {
+        match self.last_direct.load(Ordering::Relaxed) {
+            0 => None,
+            ino => Some(ino),
+        }
+    }
+
+    /// Whether a commit naming `ino` is a redundant re-commit of what the direct
+    /// route already put on the panel, and must therefore present nothing.
+    ///
+    /// Only true on [`Route::Direct`]: while switching, every commit is still
+    /// shown, because the shim may never arrive and the panel must not stop.
+    #[must_use]
+    pub fn suppresses(&self, ino: Option<u64>) -> bool {
+        if !self.is_direct() {
+            return false;
+        }
+        match (ino, self.last_direct()) {
+            (Some(ino), Some(last)) => ino == last,
+            _ => false,
+        }
+    }
+
+    /// Enter [`Route::Switching`] and arm the deadline. No-op unless the session
+    /// is on the composited route and has not spent its attempt: a session that
+    /// already left never returns.
+    ///
+    /// Returns whether it moved, so the caller can log the transition once.
+    pub fn engage(&self, now_ns: u64) -> bool {
+        if self.spent.load(Ordering::Acquire) {
+            return false;
+        }
+        let moved = self
+            .route
+            .compare_exchange(
+                ROUTE_COMPOSITED_SLOT,
+                ROUTE_SWITCHING_SLOT,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if moved {
+            self.switch_deadline_ns
+                .store(now_ns.saturating_add(ROUTE_SWITCH_MAX_NS), Ordering::Relaxed);
+            self.publish_note(Route::Switching);
+        }
+        moved
+    }
+
+    /// Give up on a switch whose deadline has passed. Returns the route it left,
+    /// or `None` when nothing happened.
+    pub fn timeout(&self, now_ns: u64) -> Option<Route> {
+        if self.route() != Route::Switching {
+            return None;
+        }
+        let deadline = self.switch_deadline_ns.load(Ordering::Relaxed);
+        if deadline == 0 || now_ns < deadline {
+            return None;
+        }
+        self.route
+            .store(ROUTE_COMPOSITED_SLOT, Ordering::Release);
+        self.switch_deadline_ns.store(0, Ordering::Relaxed);
+        // Spend the attempt: a shim that never read one note will not read the
+        // next, and re-engaging every deadline would flap for the session.
+        self.spent.store(true, Ordering::Release);
+        self.publish_note(Route::Composited);
+        Some(Route::Switching)
+    }
+
+    /// The shim served its first direct present: the switch is complete.
+    ///
+    /// Returns whether it moved. A session already `Direct` keeps the new inode
+    /// (the pool rotates) without a second note.
+    pub fn promote(&self, ino: u64) -> bool {
+        self.last_direct.store(ino, Ordering::Relaxed);
+        let moved = self
+            .route
+            .compare_exchange(
+                ROUTE_SWITCHING_SLOT,
+                ROUTE_DIRECT_SLOT,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if moved {
+            self.switch_deadline_ns.store(0, Ordering::Relaxed);
+            self.publish_note(Route::Direct);
+        }
+        moved
+    }
+
+    /// Leave for good. One-way for the session: a session that needed the
+    /// compositor once will need it again, and flapping per frame would be worse
+    /// than either route alone.
+    pub fn disengage(&self) -> bool {
+        let moved = self
+            .route
+            .swap(ROUTE_COMPOSITED_SLOT, Ordering::AcqRel)
+            != ROUTE_COMPOSITED_SLOT;
+        self.spent.store(true, Ordering::Release);
+        self.switch_deadline_ns.store(0, Ordering::Relaxed);
+        if moved {
+            self.publish_note(Route::Composited);
+        }
+        moved
+    }
+
+    /// Announce the route to every subscriber that declared
+    /// [`gndrm_uapi::wire::CAP_ROUTE_NOTE`].
+    fn publish_note(&self, route: Route) {
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        // A session's first note is 1: 0 is what `RouteNote::decode` refuses, so
+        // a zeroed buffer cannot be read as a verdict.
+        let seq = if seq == 0 { 1 } else { seq };
+        crate::pushes::push(
+            gndrm_uapi::wire::CAP_ROUTE_NOTE,
+            &gndrm_uapi::wire::RouteNote {
+                route: route.wire(),
+                seq,
+            }
+            .encode(),
+        );
+    }
+
+    /// The note describing the route in force now, for a connection that has
+    /// just declared [`gndrm_uapi::wire::CAP_ROUTE_NOTE`].
+    ///
+    /// A push reaches only the sinks registered when it was made, so a shim that
+    /// subscribes after the route moved (the usual case: the route is inferred
+    /// from gamescope's first scan-out commits, which happen before the guest
+    /// connects its scan-out channel) would otherwise wait for the next change
+    /// and never learn where it stands. `seq` is the next value a change will
+    /// take, so a note pushed after this one always sorts above it.
+    #[must_use]
+    pub fn current_note(&self) -> gndrm_uapi::wire::RouteNote {
+        gndrm_uapi::wire::RouteNote {
+            route: self.route().wire(),
+            seq: self.seq.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// `RouteState::route`'s encoding: an atomic cannot hold the enum directly.
+const ROUTE_COMPOSITED_SLOT: u32 = 0;
+const ROUTE_SWITCHING_SLOT: u32 = 1;
+const ROUTE_DIRECT_SLOT: u32 = 2;
+
 /// The event clock, shared between the [`Device`] and the commit worker, which
 /// re-stamps a page-flip event at emission (see [`commit_worker_loop`]); the
 /// indirection lets [`Device::set_clock`] (tests) reach the worker too.
@@ -599,6 +912,22 @@ pub struct Device {
     /// The cursor plane state last handed to the presenter (`None` = hidden or
     /// never shown), so only a commit that changes it reaches the cursor layer.
     pub(crate) presented_cursor: Option<CursorKey>,
+
+    /// Which present route the session is on.
+    ///
+    /// Shared with the presenter, which is where the verdict is inferred (it
+    /// already resolves every committed buffer against the pool), and read by
+    /// the commit path to decide whether a commit still needs publishing.
+    ///
+    /// Defaults to a state nothing infers on, i.e. `Composited` forever: an app
+    /// that builds a control arm simply does not call
+    /// [`Device::set_route_state`], and no route can engage.
+    route: Arc<RouteState>,
+
+    /// Whether the "a re-commit was suppressed" probe has printed. One-shot: the
+    /// suppression is per frame on an uncapped session, and the interesting fact
+    /// is that it started.
+    route_logged_suppress: bool,
 
     /// Which node type this connection impersonates. A card node carries the
     /// full KMS surface (gamescope); a render node carries only the
@@ -770,6 +1099,8 @@ impl Device {
             cap_writeback: false,
             cap_cursor_layer: false,
             presented_cursor: None,
+            route: Arc::new(RouteState::new()),
+            route_logged_suppress: false,
             node_kind: NODE_KIND_CARD,
             conn_crtc_id: 0,
             conn_colorspace: DRM_MODE_COLORIMETRY_DEFAULT,
@@ -815,6 +1146,24 @@ impl Device {
     /// container's `GNDRM_LOG_*` reaches only the guest.
     pub fn set_always_logger(&mut self, logger: LogFn) {
         self.always_logger = Some(logger);
+    }
+
+    /// Share the session's route state with the presenter that infers it.
+    ///
+    /// The app creates one [`RouteState`], gives it to the presenter (which sees
+    /// the pool lookup and therefore the verdict) and to this device (which
+    /// decides whether a commit still needs publishing). An app that does not
+    /// call this gets the device's own private state, which nothing ever moves
+    /// off `Composited` — that is the control arm, and it needs no other
+    /// mechanism.
+    pub fn set_route_state(&mut self, route: Arc<RouteState>) {
+        self.route = route;
+    }
+
+    /// The session's route state.
+    #[must_use]
+    pub fn route_state(&self) -> Arc<RouteState> {
+        Arc::clone(&self.route)
     }
 
     /// Emit the commit probe through the ungated sink, if one is installed.
@@ -2837,5 +3186,259 @@ mod tests {
             d.dispatch(DRM_IOCTL_GEM_MMAP, &body_of(&missing), None).ret,
             -errno::ENOENT
         );
+    }
+}
+
+/// The route's own rules, one test per transition.
+///
+/// These are the states a session actually passes through, and the ones a
+/// two-state design gets wrong: every case below was a live failure mode in the
+/// design record before it was a test.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    /// `now` values, in ns. The deadline is `ROUTE_SWITCH_MAX_NS` from the
+    /// engage, so "inside" and "past" are that apart.
+    const T0: u64 = 1_000_000_000;
+
+    /// Nothing is inferred before a commit arrives: a session opens on the
+    /// composited route, which is the one that always works.
+    #[test]
+    fn a_session_starts_on_the_composited_route() {
+        let r = RouteState::new();
+        assert_eq!(r.route(), Route::Composited);
+        assert!(!r.is_direct());
+        assert_eq!(r.last_direct(), None);
+        // Nothing is redundant on a route that has published nothing.
+        assert!(!r.suppresses(Some(7)));
+        assert!(!r.suppresses(None));
+    }
+
+    /// A commit whose buffer the pool owns is gamescope saying it had nothing
+    /// to do: the route moves to `Switching`, not to `Direct`, because the shim
+    /// has not been told yet.
+    #[test]
+    fn a_pool_commit_engages_switching() {
+        let r = RouteState::new();
+        assert!(r.engage(T0), "the first qualifying commit engages");
+        assert_eq!(r.route(), Route::Switching);
+        assert!(!r.is_direct(), "the shim has not presented yet");
+        assert_eq!(r.last_direct(), None);
+    }
+
+    /// **The regression a two-state design ships.** After engaging, the pool
+    /// rotates: the very next commit names a different inode, and `last_direct`
+    /// is still unset. The route must stay in `Switching` and the frame must be
+    /// presented, or the session disarms itself two frames after engaging.
+    #[test]
+    fn a_second_pool_commit_while_switching_still_presents() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        // Frame N+1's inode, which nobody has published: while switching it is
+        // still shown, and the route does not move.
+        assert!(
+            !r.suppresses(Some(1)),
+            "a commit inside the switch must still be presented"
+        );
+        assert!(
+            !r.suppresses(Some(2)),
+            "and so must the next one, whatever the inode"
+        );
+        assert_eq!(r.route(), Route::Switching, "and the route must not move");
+        // Engaging again is a no-op: a session already in flight never restarts.
+        assert!(!r.engage(T0 + 1_000), "engage is one-way out of composited");
+        assert_eq!(r.route(), Route::Switching);
+    }
+
+    /// The shim's first direct present completes the switch, and records the
+    /// buffer it put on the panel.
+    #[test]
+    fn the_first_direct_present_promotes() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42), "Switching -> Direct");
+        assert_eq!(r.route(), Route::Direct);
+        assert!(r.is_direct());
+        assert_eq!(r.last_direct(), Some(42));
+    }
+
+    /// On `Direct`, a commit naming the buffer the route already published
+    /// carries nothing new: it presents nothing — and that is the whole of the
+    /// coalescing the composited route got from its paint stage.
+    #[test]
+    fn a_recommit_of_the_published_buffer_is_suppressed() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42));
+        assert!(r.suppresses(Some(42)), "same inode: nothing to show");
+        assert!(
+            !r.suppresses(Some(43)),
+            "a different buffer is the compositor's turn, not a duplicate"
+        );
+        assert!(
+            !r.suppresses(None),
+            "a commit the pool does not own is never suppressed"
+        );
+    }
+
+    /// The pool rotates, so every direct present names a new inode. Promoting
+    /// again must keep the route and move the marker, not bounce to composited.
+    #[test]
+    fn promoting_again_follows_the_pool() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42));
+        assert!(!r.promote(43), "already direct: no second promotion");
+        assert_eq!(r.route(), Route::Direct);
+        assert_eq!(r.last_direct(), Some(43));
+        assert!(r.suppresses(Some(43)));
+        assert!(!r.suppresses(Some(42)), "the previous buffer is not redundant");
+    }
+
+    /// A commit the pool does not own means gamescope has something to show —
+    /// a dialog, a look, a second window. The session leaves for good, and the
+    /// frame is presented (the caller passes it on).
+    #[test]
+    fn a_foreign_commit_disengages_for_good() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42));
+        assert!(r.disengage(), "Direct -> Composited");
+        assert_eq!(r.route(), Route::Composited);
+        // Nothing is suppressed on the way out: that frame is shown.
+        assert!(!r.suppresses(Some(42)));
+        assert!(
+            !r.engage(T0 + 1),
+            "one-way for the session: a session that needed the compositor once              will need it again"
+        );
+        assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// Disengaging from a route that was never engaged changes nothing.
+    #[test]
+    fn disengaging_an_unengaged_session_is_a_no_op() {
+        let r = RouteState::new();
+        assert!(!r.disengage());
+        assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// Inside the deadline, a switch in flight is left alone: the shim may
+    /// still be about to read its note.
+    #[test]
+    fn a_switch_inside_its_deadline_is_left_alone() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS - 1), None);
+        assert_eq!(r.route(), Route::Switching);
+    }
+
+    /// Past the deadline the shim is not coming: give up, and say so once.
+    #[test]
+    fn a_switch_past_its_deadline_gives_up() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert_eq!(
+            r.timeout(T0 + ROUTE_SWITCH_MAX_NS),
+            Some(Route::Switching),
+            "the route it left"
+        );
+        assert_eq!(r.route(), Route::Composited);
+        assert_eq!(
+            r.timeout(T0 + ROUTE_SWITCH_MAX_NS + 1),
+            None,
+            "a timeout fires once, not every tick"
+        );
+    }
+
+    /// **A failed switch is spent.** Without this a session that cannot switch
+    /// re-engages every deadline, pushing a note each time and re-logging the
+    /// transition for the whole session, with the compositor painting throughout
+    /// — a route that looks alive and does nothing.
+    #[test]
+    fn a_failed_switch_is_not_retried() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert_eq!(
+            r.timeout(T0 + ROUTE_SWITCH_MAX_NS),
+            Some(Route::Switching)
+        );
+        assert!(
+            !r.engage(T0 + ROUTE_SWITCH_MAX_NS + 1),
+            "the session already spent its attempt"
+        );
+        assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// The timeout is only defined while switching: on the other two routes a
+    /// tick must not move anything.
+    #[test]
+    fn the_timeout_only_applies_while_switching() {
+        let fresh = RouteState::new();
+        assert_eq!(fresh.timeout(T0), None);
+        assert_eq!(fresh.route(), Route::Composited);
+
+        let direct = RouteState::new();
+        assert!(direct.engage(T0));
+        assert!(direct.promote(1));
+        assert_eq!(direct.timeout(T0 + ROUTE_SWITCH_MAX_NS * 10), None);
+        assert_eq!(direct.route(), Route::Direct);
+    }
+
+    /// A note carries a sequence number, and a zero is not one: the shim refuses
+    /// a zeroed buffer, so the first note a session sends must be at least 1.
+    #[test]
+    fn every_transition_publishes_a_note() {
+        let r = RouteState::new();
+        assert_eq!(r.route(), Route::Composited);
+        assert!(r.engage(T0));
+        assert_eq!(r.seq.load(Ordering::Relaxed), 1, "the engage's note");
+        assert!(r.promote(1));
+        assert_eq!(r.seq.load(Ordering::Relaxed), 2, "the promotion's note");
+        assert!(r.disengage());
+        assert_eq!(r.seq.load(Ordering::Relaxed), 3, "the exit's note");
+    }
+
+    /// `current_note` is what a shim that connects *after* the verdict is told:
+    /// the route in force, at the sequence a change will take next.
+    ///
+    /// Two properties make it usable in place of a push. The route it names is
+    /// the one the shim must act on — note that `Switching` reports as the
+    /// composited route, because the shim keeps committing until it is told
+    /// otherwise — and its `seq` sorts below every later push, so the push that
+    /// follows a subscription is never dropped as stale.
+    #[test]
+    fn current_note_describes_the_route_in_force() {
+        let fresh = RouteState::new();
+        let note = fresh.current_note();
+        assert_eq!(note.route, gndrm_uapi::wire::ROUTE_COMPOSITED);
+        // A fresh session's sequence is 0, which `RouteNote::decode` refuses:
+        // the subscribe path must not send it, and does not.
+        assert_eq!(note.seq, 0);
+        assert_eq!(gndrm_uapi::wire::RouteNote::decode(&note.encode()), None);
+
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let switching = r.current_note();
+        assert_eq!(
+            switching.route,
+            gndrm_uapi::wire::ROUTE_COMPOSITED,
+            "a switching shim keeps committing: only `Direct` stops it"
+        );
+        assert!(!switching.is_direct());
+
+        assert!(r.promote(9));
+        let direct = r.current_note();
+        assert_eq!(direct.route, gndrm_uapi::wire::ROUTE_DIRECT);
+        assert!(direct.is_direct());
+        assert_eq!(direct.seq, 2);
+        assert_eq!(
+            gndrm_uapi::wire::RouteNote::decode(&direct.encode()),
+            Some(direct)
+        );
+        // The note a later change pushes sorts above the one just handed out,
+        // so the shim's stale-replay guard cannot swallow it.
+        assert!(r.disengage());
+        assert!(r.current_note().seq > direct.seq);
     }
 }

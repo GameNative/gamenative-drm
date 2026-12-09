@@ -139,10 +139,11 @@ The daemon's receive side already parses `SCM_RIGHTS` and returns the descriptor
 ASCII magic and the direction):
 
 ```
-RouteNote      "GNR1"  daemon -> shim   route:u32, seq:u32              (12 B)
+RouteNote      "GNR1"  daemon -> shim   route:u32, seq:u32,
+                                        reserved:u32                    (16 B)
 PresentRequest "GNPR"  shim -> daemon   flags:u32, ino:u64, ticket:u64,
                                         id:u64                          (32 B)
-                                        + optional SCM_RIGHTS fd (fence)
+                                        + optional SCM_RIGHTS fd (reserved)
 ```
 
 `RouteNote` is the daemon *announcing* the route it inferred; nothing sets it from
@@ -205,11 +206,13 @@ impl, and the engagement test in `publish`).
      `lsfg_pacing()` → `Switching`, stash `direct_crtc`, arm
      `ROUTE_SWITCH_MAX = 500 ms`; present as today.
    - `Switching` + any commit → **present it**, always, whatever its ino (suppressing
-     here would turn "the shim never switched" into a black screen); a non-pool
-     commit or the deadline returns to `Composited`.
+     here would turn "the shim never switched" into a black screen). **The deadline is
+     its only exit**: a composite while switching is the ordinary case, not evidence.
    - first `PresentRequest` served → `Direct`, `last_direct = ino`.
-   - `Direct` + a commit resolving to `last_direct` → present nothing; any other →
-     `Composited`, present once, one-way for the session.
+   - `Direct` + a commit resolving to `last_direct` → present nothing (the redundant
+     re-commit); a commit resolving to a *different pool inode* → present it (the pool
+     rotates, and gamescope still has commits in flight from before the switch); a
+     commit resolving to **no** pool inode → `Composited`, present once, one-way.
    Every transition logged once, ungated. Full rules: `DESIGN.md` §7.2.
 5. **`publish_direct` coalesces to the panel's latch grid** (`DESIGN.md` §7.6). At most
    one publish per latch point, the same grid `gndrm-vsync` already tracks. A
@@ -220,13 +223,22 @@ impl, and the engagement test in `publish`).
    publishes 120.8/s (`publish=1208 vsyncs=1210` on the device capture), a 2.9:1
    coalesce that `publish_direct` does not inherit. A capped session never reaches the
    path (121/s in, 121 out), so the rule is a no-op there and costs nothing.
+   Every refusal and every supersede answers its ticket with a `BufferReleased`
+   (`RELEASE_REFUSED` / `RELEASE_SUPERSEDED`): the slot was parked on a release that
+   will not come, and the park timeout is the wrong answer to a decision the daemon
+   already made.
 6. While `Direct`, `ioctl_atomic` for a non-test commit **always returns the flip
    event and never an error** (`DRMBackend.cpp:4718` hangs on a refusal), and
-   presents nothing when the commit resolves to `last_direct`; otherwise it presents
-   once and disengages. `TEST_ONLY` still validates normally.
-7. `RouteNote` pushed on subscribe and on every change, with `seq`.
+   presents nothing when the commit resolves to `last_direct`; a non-pool commit
+   presents once and disengages. `TEST_ONLY` still validates normally.
+7. `RouteNote` pushed on subscribe and on every change, with `seq`; the subscribe
+   reply carries the route in force (`RouteState::current_note`), because the verdict
+   is usually reached before the guest connects its scan-out channel.
 8. Disengage on `nativeRetargetSurface` and `nativeStop`: the layer the buffers were
    fitted to is gone, and the pool is torn down.
+9. Disengage when a direct publish's buffer extent no longer matches the engaged plane
+   rect: `setGeometry` stretches into a frozen destination box (only the *mode*-to-window
+   fit letterboxes), so a mid-session resolution change would distort the panel.
 
 **Gate.**
 - `cargo test` in `gndrm-daemon` (host, no Android), one test per rule: a fake
@@ -235,11 +247,12 @@ impl, and the engagement test in `publish`).
   `Switching`; **a second pool commit while `Switching` still presents and stays in
   `Switching`** — the regression a two-state design ships; a `PresentRequest` moves
   `Switching → Direct`; `Switching` past its deadline returns to `Composited`; a
-  non-pool commit while `Switching` returns to `Composited`; on `Direct`, a commit
-  naming `last_direct` presents nothing **but still returns a flip**; a commit naming
-  anything else presents once and leaves the device on `Composited`. The "always
-  returns a flip" case is the one that hangs a session if it is wrong — assert it for
-  every branch of all three states.
+  composite while `Switching` **stays in `Switching`** (it is the ordinary case); on
+  `Direct`, a commit naming `last_direct` presents nothing **but still returns a
+  flip**; a commit naming a *different pool inode* presents and **keeps** the route;
+  a commit naming no pool inode presents once and leaves the device on `Composited`.
+  The "always returns a flip" case is the one that hangs a session if it is wrong —
+  assert it for every branch of all three states.
 - Coalescing, three cases: two `PresentRequest`s inside one period publish **once**,
   and the superseded one gets a `BufferReleased` for its ticket; a request in the next
   period publishes; a stream at exactly the panel rate publishes every one (the capped
@@ -255,7 +268,8 @@ freezes the panel on an old buffer; the route engaging in a session that does ne
 compositor; and `Switching` being omitted or exited too eagerly, which is the
 two-frame disarm described above. Mitigated by engagement requiring a positive fact
 (gamescope scanned out a pool buffer) rather than an absence, by `Switching` presenting
-everything while it waits, and by disengaging on the first contrary commit.
+everything while it waits and leaving only on its deadline, and by disengaging only on
+a commit the pool does not own.
 
 **Ship it engage-capable but with `PresentRequest` unserved** — inference on, publish
 off — so a regression in the inference shows as a wrong log line rather than a wrong
@@ -276,9 +290,15 @@ also what E5's control arm uses.
 `icd_shim/src/scanout.rs` (a `send_present_request` with the fd, and a route flag fed
 by `RouteNote`).
 
-**Change.** At the top of `present_dispatch`, if the route is direct and the slot's
-inode is pooled: `present_direct(sc, slot, idx)` → send `GNPR` with the slot's fence
-and return. It enters the same in-flight/queue discipline `present_fifo` uses
+**Change.** The branch goes where the wl commit is, not at the top of
+`present_dispatch`: in `commit_real`, after the render fence has been waited
+(`proxy.rs:2485`–`2493`) and the ticket minted, a direct-route frame sends `GNPR` and
+returns instead of committing to the surface. That placement is what makes the fence
+question disappear — a request that arrives after the wait describes a buffer the GPU
+has already finished, so **no descriptor is sent** (the `HAS_FENCE` flag stays reserved
+for a producer that can export one). The ticket minting was hoisted so both routes mint
+exactly one per frame; `send_present_mark` is now composited-only, because `GNPR`
+carries the same three fields. It enters the same in-flight/queue discipline `present_fifo` uses
 (`proxy.rs:3850`), so the park still happens in the present worker (`proxy.rs:8984`)
 and the acquire side is unchanged. On any failure — send error, route not direct, ino
 not pooled, or a `PresentRequest` the daemon refused — fall through to the existing
