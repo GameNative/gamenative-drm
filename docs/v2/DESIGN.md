@@ -980,6 +980,57 @@ What remains unexercised on hardware: everything downstream of engagement. No
 `PresentRequest` has ever been served, so §7.5's pacing, the superseded-release rule,
 `show_direct` and the extent guard have never run.
 
+### 9.4 E2–E4, run: it is a foreign buffer, and the reason is a padded length
+
+The ownership question §9.3 left open — is the guest's frame a daemon-pool AHB or a
+client dma-buf — is decisive, because an `AHardwareBuffer` cannot be rebuilt from a bare
+dma-buf fd (`wire.rs:195`). Turning on the C shim's own log gate (`GNDRM_LOG_SHIM`, which
+had never been enabled in any earlier run) answers it in one screen:
+
+```
+scanout: alloc len=3710976 -> length-only request
+scanout: heap alloc 8294400 B -> daemon buffer 1920x1080 fd=67 ino=6961 stride=7680
+scanout: alloc len=3710976 left to kernel -> fd ino=6946
+scanout: daemon allocated no 3710976 B buffer: unsupported geometry/format (errno 22)
+```
+
+**The guest's frames are foreign.** The pool serves the 1920×1080 allocations — those are
+gamescope's own output images, three of them, one per rotation slot — and refuses every
+frame-sized request the guest makes. So the direct route has no AHB to publish for the
+guest's buffer, and `show_direct` could never have run. The §9.3 gate (publishability) is
+irrelevant to this: the buffer is refused one layer earlier, at allocation.
+
+**And the cause is arithmetic, not architecture.** The guest asks for
+
+```
+3710976 B = 1280×720×4 (3686400) + 24576 (6 pages of UBWC metadata)
+```
+
+`DMA_HEAP_IOCTL_ALLOC` carries a length and nothing else. The shim's mode-matched path
+compares that length to exactly `w*h*4`, so a padded allocation falls through to the
+length-only path; the daemon then resolves it against `by_len`, which at start-up holds
+only the 1920×1080 mode — the guest's 1280×720 framebuffer is registered *after* the
+swapchain exists. `resolve_len` has a `row_padding_for` fallback, but it needs the
+geometry to be in the table already, and it is not.
+
+So the swapchain is allocated once, early, before the pool can know its geometry, and
+every buffer in it is foreign for the rest of the session. The premise is not wrong; the
+pool simply never learns the shape of the window in time.
+
+**The fix is one band of arithmetic in the shim**, and it changes what the guest renders
+into, so it is a design decision rather than a repair: when a dma-heap length falls in
+`[w*h*4, w*h*4 + slack]` for a geometry the shim already knows (a connector mode or
+`GNDRM_SCANOUT_NESTED`), send that geometry explicitly instead of the bare length. The
+daemon then hands out a pool buffer, the guest's swapchain becomes pool-owned, and the
+route's trigger becomes possible. The cost is that the guest would render into a pool
+`AHardwareBuffer` — gralloc's layout, not its own UBWC allocation — which is exactly the
+trade the pool already makes for gamescope's output, but it has never been made for the
+guest's swapchain.
+
+What remains unexercised on hardware: everything downstream of engagement. No
+`PresentRequest` has ever been served, so §7.5's pacing, the superseded-release rule,
+`show_direct` and the extent guard have never run.
+
 ---
 
 ## 10. What this does not buy

@@ -261,7 +261,15 @@ note that answers a dropped one).
 9. Disengage when a direct publish's buffer extent no longer matches the engaged plane
    rect: `setGeometry` stretches into a frozen destination box (only the *mode*-to-window
    fit letterboxes), so a mid-session resolution change would distort the panel.
-10. **Make the publishability gate route-aware.** `validate_commit` refuses a framebuffer
+10. **Make the publishability gate route-aware** — *lower priority than step 11, which
+    measured as the actual blocker: the buffer this step is about never reaches validate,
+    because the allocation is refused one layer earlier.* `validate_commit` refuses a
+    framebuffer `foreign::publishable` rejects, because the composited path copies rows out
+    of it. The direct route copies nothing: it publishes the guest's `AHardwareBuffer` and
+    lets SurfaceFlinger own the layout. So a buffer the guest presented must be **accepted**
+    at validate time even when its modifier is one the row copy cannot read
+    (`modifier=0x500000000000001`). Keep the refusal for every other buffer: it is what
+    prevents the black window, and it must still fire when the route is not direct. `validate_commit` refuses a framebuffer
     `foreign::publishable` rejects, because the composited path copies rows out of it. The
     direct route copies nothing: it publishes the guest's `AHardwareBuffer` and lets
     SurfaceFlinger own the layout. So a buffer the guest presented must be **accepted** at
@@ -269,10 +277,19 @@ note that answers a dropped one).
     single refusal that stops gamescope ever scanning out on this hardware (`DESIGN.md`
     §9.3, `modifier=0x500000000000001`). Keep the refusal for every other buffer: it is what
     prevents the black window, and it must still fire when the route is not direct.
-    **This is the step that decides whether the route is reachable at all**, so it goes
-    first in any future run, and its gate is the one that matters: `atomic: refused` must
-    stop appearing for a guest-presented inode, `direct: engaged` must appear, and the
-    panel must not go black.
+11. **Make the guest's swapchain pool-owned.** *This is the step that decides whether the
+    route is reachable at all.* `DESIGN.md` §9.4: the guest asks dma-heap for
+    `w*h*4 + metadata` (measured 3710976 B for 1280×720, i.e. +6 pages of UBWC metadata),
+    which matches no connector mode exactly, so the shim sends the bare length; the daemon
+    resolves lengths against `by_len`, which at swapchain-creation time holds only the mode,
+    so it refuses `EINVAL` and the buffer stays a foreign dma-buf for the session. Teach the
+    shim to send the geometry it already knows when a length falls in `[w*h*4, w*h*4+slack]`
+    for a connector mode or `GNDRM_SCANOUT_NESTED`, so the guest's swapchain is allocated
+    from the pool. **This changes what the guest renders into** — a pool `AHardwareBuffer`
+    under gralloc, not its own UBWC allocation — so it needs its own run and its own abort:
+    the failure mode is a guest that renders into a layout its shim cannot present, which is
+    a black window. Gate: `scanout: heap alloc … -> daemon buffer` for the *guest's* frame
+    size, then `guest_inos` intersecting a committed inode, then `direct: engaged`.
 
 **Gate.**
 - `cargo test` in `gndrm-daemon` (host, no Android), one test per rule: a fake
@@ -298,10 +315,14 @@ note that answers a dropped one).
   does not advance the latch; an unknown period publishes every frame; the first frame
   publishes at once; at most one frame ever waits; `reset` returns to the first frame.
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
-- On device — **four runs, in `DESIGN.md` §9.2–9.3. The route is unreachable, and the gate
-  that blocks it is `validate_commit`'s publishability check refusing the guest's UBWC
-  scan-out buffer (`modifier=0x500000000000001 unreadable by the row copy`). Fixing it is a
-  separate step, below.** The earlier runs were:
+- On device — **five runs, in `DESIGN.md` §9.2–9.4. The route is unreachable for a reason
+  none of them could see until the C shim's log gate was on: the guest's frames are
+  *foreign*, not pool-owned.** The pool serves the 1920×1080 allocations (gamescope's own
+  output) and refuses every frame-sized request the guest makes, because the guest asks for
+  `1280×720×4 + 6 pages of UBWC metadata` and neither the shim's mode-matched path nor the
+  daemon's `by_len` can resolve a padded length for a geometry that is not in the table yet.
+  Nothing downstream of engagement has run on hardware, and no `PresentRequest` has ever
+  been served. The earlier runs were:
   Run 1 (`pool.resolve`) engaged immediately and proved only that pool membership cannot
   refuse; run 2 (`guest_presented`) never engaged and its one-shot probe cannot say why.
   The switch's 500 ms deadline also expired 3.8 s before the shim's first note, now fixed

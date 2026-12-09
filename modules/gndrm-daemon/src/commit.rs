@@ -492,17 +492,37 @@ impl Device {
         // the refusal to the presenter is what turns it into a black window:
         // the row copy refuses the layout once per inode and then publishes
         // nothing for that inode for the rest of the session.
+        // The line carries the buffer's identity, not just the verdict, because
+        // the verdict alone could not answer the question the route turns on:
+        // whether the refused buffer is one the daemon allocated (so an
+        // `AHardwareBuffer` exists to publish, `wire.rs:195`) or one the client
+        // allocated and only imported (so no AHB can exist and the direct route
+        // is impossible for this title). The inode is what the app's own
+        // `guest_inos=` sample is a list of, so the two lines can be read
+        // against each other.
         let unpublishable = [(&primary, "primary"), (&cursor, "cursor")]
             .into_iter()
             .find_map(|(plane, name)| {
                 let fb = self.stores.fbs.get(&plane.fb_id)?;
-                (!crate::foreign::publishable(fb)).then_some((name, plane.fb_id, fb.modifier[0]))
+                if crate::foreign::publishable(fb) {
+                    return None;
+                }
+                let ino = self
+                    .stores
+                    .gems
+                    .get(fb.handles.first()?)
+                    .map(|g| g.ino)
+                    .unwrap_or(0);
+                Some((name, plane.fb_id, fb.modifier[0], fb.pixel_format, fb.width, fb.height, ino))
             });
-        if let Some((name, fb_id, modifier)) = unpublishable {
+        if let Some((name, fb_id, modifier, format, w, h, ino)) = unpublishable {
             self.reject(|| {
                 format!(
                     "{}",
-                    format_args!("atomic: reject EINVAL {name} fb={fb_id} modifier={modifier:#x} unreadable by the row copy")
+                    format_args!(
+                        "atomic: reject EINVAL {name} fb={fb_id} {w}x{h} format={format:#x} \
+                         modifier={modifier:#x} ino={ino} unreadable by the row copy"
+                    )
                 )
             });
             return Err(errno::EINVAL);
