@@ -312,8 +312,17 @@ note that answers a dropped one).
     a black window. Gate: `scanout: heap alloc … -> daemon buffer` for the *guest's* frame
     size, then `guest_inos` intersecting a committed inode, then `direct: engaged`.
 
-12. **Give the direct route a release source.** *This is the step that decides what the guest
-    can run at.* `DESIGN.md` §9.7: every slot is freed by `release_note_limit_ns()` — 98.7 %
+12. **RESOLVED — the release source was a dropped frame type.** The acceptor was alive
+    (renamed `Thread-56`, not missing), the completion callback fired, and `drain_retired`
+    had no branch for `PresentRequest`: every present from the guest's channel, after a
+    start-up supersede moved it to the retired list, was read and discarded. Fixed by
+    serving it where it arrives (`5868086`); closing the connection instead was measured
+    and costs the whole route. What remains is a different defect — the panel takes 94.8 of
+    120 latches/s with 27 % of intervals doubled, and a quarter of acquires still expire on
+    the park bound, because publishing is not phase-locked to the latch grid. Original text
+    follows.
+
+    *This is the step that decides what the guest can run at.* `DESIGN.md` §9.7: every slot is freed by `release_note_limit_ns()` — 98.7 %
     of parks — because the previous-release fence never arrives (`sf fence: done=1` in 80 s
     at 175 presents/s). Two candidates, and the probe already exists:
     - **Find the completion.** One completion in 80 s is not "no fence available", it is
@@ -366,11 +375,11 @@ note that answers a dropped one).
   `1280×720×4 + 6 pages of UBWC metadata` and neither the shim's mode-matched path nor the
   daemon's `by_len` can resolve a padded length for a geometry that is not in the table yet.
   Nothing downstream of engagement has run on hardware, and no `PresentRequest` has ever
-  been served.  What is still owed is E5, not reachability — and one live defect: the slot is freed by the
-  shim's park bound, not by a release note, because SurfaceFlinger delivers ~no transaction
-  completions to the presenter (`DESIGN.md` §9.7; `sf fence: done=1` in 80 s at 175
-  presents/s). Until that is fixed the guest's rate is chosen by `release_note_limit_ns()`
-  and no wall-power comparison at equal frame rate exists. The earlier runs were:
+  been served.  What is still owed is E5 plus a judder defect. The route is live and answered: every
+  present gets its release note (`rnotes` 1:1 with `direct`), the guest runs at 357 fps
+  and the panel is fed again. But the panel takes 94.8 of 120 latches/s, 27 % of intervals
+  are doubled, and a quarter of acquires still expire on the park bound — publishing is not
+  phase-locked to the latch grid (`DESIGN.md` §9.7.3). The earlier runs were:
   Run 1 (`pool.resolve`) engaged immediately and proved only that pool membership cannot
   refuse; run 2 (`guest_presented`) never engaged and its one-shot probe cannot say why.
   The switch's 500 ms deadline also expired 3.8 s before the shim's first note, now fixed
