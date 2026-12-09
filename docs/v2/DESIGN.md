@@ -1527,6 +1527,86 @@ The band's motion says the explanation is the deadline-vs-latch offset (§13.4),
 measurement that would settle it is the anchor compared against `--latency`'s present column
 directly — which would also let the lead be *derived* rather than swept.
 
+### 9.10 E5, run: the route's payoff is the composite, not the smoothness
+
+**The control needed no second APK.** E5 asked for a `FORCE_ROUTE_COMPOSITED` build. A cheaper
+control exists and is better matched: engagement requires the guest's pixmap to be a pool
+buffer, and `GNDRM_SCANOUT_LINEAR_ONLY` in the container's `envVars` is what makes Xwayland's
+pixmap linear — hence pool-ownable. Remove that one word and restart, and the census reads
+`dr=composited direct=0 commits=N` with **the same binary, the same ICD, the same daemon**. No
+build, no second APK, nothing to differ but the route.
+
+What that control confounds, stated rather than buried: dropping the flag also restores the
+guest's compressed (UBWC) pixmap, so any delta contains *both* "no composite" and "linear
+instead of UBWC". This measurement cannot separate them.
+
+**The first attempt was thrown away, because the arms were not matched.** Uncapped title
+screen, 60 s per arm, all three plausible numbers:
+
+```text
+arm           app+gamescope CPU    guest presents
+direct            1.65 pp of 8        245/s
+composited        3.61 pp of 8        355/s
+direct again      1.70 pp of 8        245/s
+```
+
+A 1.96 pp difference that reads as a win — and it is not one. The direct arm presents **31 %
+fewer frames**, because its slots are handed out by the panel and the guest parks for them. E5's
+own rule applies: *a route that is cheaper because it shows fewer frames is not cheaper.* The
+number is discarded, and the reason is recorded here so it does not get quoted.
+
+**`app.gamenative`'s total CPU was never a usable signal either.** Its two largest threads are
+`PrefDataStore` (0.7–1.3 pp of 8 across arms) and `HeapTaskDaemon` (0.2–0.4), neither of which
+touches the display path, and the process total moved from 1.6 to 8.6 pp between arms *of the
+same configuration*. Only `gamescope` — a process that does nothing but display — is clean, and
+it is reported on its own below.
+
+**The matched run: a 120 cap, so both arms present at the panel's rate.**
+
+```text
+                          direct        composited
+gamescope CPU           0.06 pp of 8    1.89 pp of 8
+GPU busy (mean of 60 s) 25.9 / 26.9 %   40.0 / 42.9 %
+guest presents          120.9/s         121.1/s
+```
+
+Two arms in each condition, interleaved, same menu, same save, `fpsLimiterTarget=120`. So at the
+panel's own rate: **the composite pass costs 1.83 pp of eight cores and 15 points of GPU busy.**
+That is what the direct route buys, and it is a GPU result more than a CPU one.
+
+**Smoothness is a tie, and that corrects the earlier framing.** `--latency` over the same two
+arms: direct 0.0 % doubled latches at 121.0/s, composited **0.1 %** at 120.8/s. The composited
+path is not juddery. §9.8's judder was the direct path's own publishing bug — period-anchored
+instead of grid-anchored — and until now the composited path had never been measured against the
+panel's clock at all. The route's justification is GPU work and gamescope CPU, not smoothness.
+
+**And the cap changed the direct arm's own behaviour, which is left open:**
+
+```text
+                      125 presents/s (uncapped)   121 presents/s (capped)
+park_timeouts         3 % of acquires            99.9 % of acquires
+notes received        121/s                      ~1 per 50 s
+doubled latches       0.0 %                      2.5 %
+```
+
+At 1:1 the guest and the pace run at the same rate, so every present waits a full two-period
+park and then times out instead of being woken by a release; at 2:1 the slots are there when the
+present arrives. Why 1:1 should be *worse* than 2:1 for both CPU and lateness is open question
+5 — it matters, because 1:1 is the configuration a capped product actually ships.
+
+**Not claimed: watts.** The device was on the charger throughout, so `current_now` was charge
+current, not draw, and `power_now` is not a usable figure on this platform. §10's warning stands:
+a 9-point CPU change here did not move a watt meter. A 15-point GPU-busy change is a better
+candidate and is **untested** — it needs an unplugged run, and until then this section reports
+CPU and GPU-busy points only.
+
+**Instrument, so the numbers can be re-derived:** CPU is `utime+stime` from `/proc/<pid>/stat`
+over 60 s, summed per process, with `CLK_TCK=100` (`getconf CLK_TCK`) and 8 cores (`nproc`)
+both checked on the device; GPU is the mean of one `gpu_busy_percentage` sample per second taken
+by a single on-device loop, because an `adb shell` round trip over Wi-Fi is ~5 s and does not
+belong inside a 1 Hz sampler. `gpubusy` is **not** monotonic on this SoC — one 60 s window
+returned a delta of `14906/-7195`, i.e. −207 % — so the cumulative pair cannot be used.
+
 ---
 
 ## 10. What this does not buy
@@ -1534,7 +1614,10 @@ directly — which would also let the lead be *derived* rather than swept.
 - **Not watts.** A 9-point CPU change on this stack produced *no* measurable watt
   change (title screen, cap on vs off: 16.1 % vs 25.1 % CPU, power inside a
   0.14–0.18 W standard error). One point is below the resolution of every power
-  measurement in `docs/v1/`. Do not sell this on battery.
+  measurement in `docs/v1/`. Do not sell this on battery. The route's own A/B (§9.10)
+  is 1.83 pp of CPU **and 15 points of GPU busy** at a matched rate; the GPU share is
+  the only part of that which plausibly moves a meter on this SoC, and it is
+  unmeasured — every arm so far ran on the charger.
 - **Not frame rate.** The gate and the panel set the rate; this removes work inside
   the period, not the period.
 - **Not the X tail.** Wine still needs an X server, so Xwayland stays, and the ~50
@@ -1577,16 +1660,14 @@ directly — which would also let the lead be *derived* rather than swept.
 
 1. **What fraction of the daemon's 3.7 pp is emulation?** (E0 — two `/proc`
    snapshots.) It bounds the whole estimate.
-2. **Does gamescope fall to near-idle with no commits arriving?** Its vblank timer
-   and `paint_all` (`steamcompmgr.cpp:3138`) may still run. If it does not idle, the
-   optimistic column is fiction and the route saves ~4.2 pp, not 9.6 — the single
-   biggest risk to the estimate. E5 measures it before anything is deleted.
-3. **Does SurfaceFlinger accept a layer whose buffer the guest wrote directly?**
-   Today gamescope imports the pool buffer, composites into it and commits, so the
-   buffer has an importer SF can see. On this route the writer is the guest's own
-   queue on the same dma-buf. Expectation is yes — it is what any app-drawn buffer
-   is — but it is the one hardware-level assumption in the design, and the first
-   engaged frame in E5 is its test.
+2. **Does gamescope fall to near-idle with no commits arriving?** — **yes, measured**
+   (§9.10). With the route carrying the frame its CPU is 0.06 pp of 8 cores against
+   1.89 pp when it composites, at the same 121 presents/s. Its vblank timer and
+   `paint_all` do not keep it busy.
+3. **Does SurfaceFlinger accept a layer whose buffer the guest wrote directly?** —
+   **yes, measured** (§9.6, §9.9). The route carries every frame: 0.0 % doubled
+   latches at 121.0/s against the panel's own record, which is the whole frame and not
+   a sample of it.
 4. **Why does the losing band of publish leads move between sessions?** (§9.9.) 1 ms of
    lead measured 0.0 % in one session and 21 % in the next, while 5-8 ms was clean in
    both. The band moving is the signature of a second clock: the grid's anchor is a
@@ -1594,3 +1675,13 @@ directly — which would also let the lead be *derived* rather than swept.
    Settling it needs the anchor compared against `--latency`'s present column directly,
    which would also let the lead be **derived** rather than swept — and would remove the
    70 %-of-a-period heuristic this route currently ships.
+5. **Why is the direct route worse at 1:1 than at 2:1?** (§9.10.) Capped at the panel's
+   121 presents/s, every present parks for its full two-period deadline and times out
+   (`park_timeouts` 99.9 % of `acquires`, one release note per 50 s) and doubled latches
+   rise from 0.0 % to 2.5 %; at 245 presents/s only 3 % time out and no latch is
+   doubled. 1:1 is what a capped product ships, so this is the configuration that
+   matters — and it is the one the release-note path was never exercised in. The
+   likeliest reading is that at 1:1 there is no spare slot when a present arrives, so
+   the present always waits for the *next* publish rather than finding a released slot,
+   putting the acquire after the latch it should have made; that needs the release
+   ticket and the present timestamp on one line to settle.

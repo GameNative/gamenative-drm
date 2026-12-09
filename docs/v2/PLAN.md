@@ -453,6 +453,37 @@ force a missing note and watch the session recover.
 
 ## E5 — the A/B gate
 
+**STATUS: RUN, 2026-12-10 — see `DESIGN.md` §9.10.** Measured, and the answer is yes with a
+caveat that changes the emphasis:
+
+```text
+                          direct        composited
+gamescope CPU           0.06 pp of 8    1.89 pp of 8
+GPU busy (mean of 60 s) 25.9 / 26.9 %   40.0 / 42.9 %
+guest presents          120.9/s         121.1/s
+```
+
+The control did **not** need the `FORCE_ROUTE_COMPOSITED` build this section called for.
+Dropping `GNDRM_SCANOUT_LINEAR_ONLY` from the container's `envVars` makes the guest's pixmap
+foreign again and the route cannot engage, on the *same* binary — a better-matched control than a
+second APK, at the cost of one confound (`DESIGN.md` §9.10 names it: the control also restores
+UBWC). The first, uncapped attempt is recorded there and **discarded**: the direct arm presented
+31 % fewer frames, so its CPU looked 1.96 pp cheaper for the wrong reason.
+
+**Outcome against the decision rule below:** 1.83 pp of CPU and 15 points of GPU busy, frame
+counts matched at 121 presents/s. That clears "≥ 0.6 pts and identical frame counts" → **E6
+proceeds.** Two things the run changed:
+
+- The prize is the **GPU**, not the CPU. The composite pass is 15 points of GPU busy at the
+  panel's own rate; the CPU share is 1.83 pp, and §10 already records that CPU points this small
+  have not moved a watt meter here.
+- **Smoothness is a tie** (0.0 % vs 0.1 % doubled latches), so the route must be justified on
+  GPU work and gamescope CPU, not on judder. The judder §9.8 chased was the direct path's own
+  publishing bug.
+
+Still open, and now the top item: at 1:1 the direct arm's parks all time out and 2.5 % of latches
+are doubled (§13.5). That is the configuration a capped product ships.
+
 **This step decides whether E6 happens.** It is a measurement, not a feature.
 
 **The arms are two APKs, not two settings.** The daemon runs inside
