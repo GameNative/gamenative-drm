@@ -1133,8 +1133,9 @@ direct: superseded ticket=1041 ino=19978 (published=317 superseded=720)
 present mode: … acquires=15878 commits=4 direct=15873 direct_fb=0 dr=direct
 ```
 
-**Every layer of the design is confirmed on hardware**, and the numbers are the ones §7.6
-predicted:
+**The outbound half of the design is confirmed on hardware**, and the numbers are the ones
+§7.6 predicted. The return half — releases — does not work yet: see §9.7 and §9.7.2, where
+the acceptor that would serve it turns out to have exited.
 
 | quantity | predicted | measured |
 |---|---|---|
@@ -1269,12 +1270,90 @@ source on this route. Two consequences follow:
    honest per-thread split is the one that isolates the route (gamescope 5.45 pp → 0.20 pp);
    the wall-power claim needs a matched-rate run and there has not been one.
 
+#### 9.7.1 The completion path is alive; the freeze is in the accounting
+
+The first reading of §9.7 was wrong on two counts, both found by instrumenting
+rather than reasoning:
+
+- **`sf fence: done=1` did not mean "one completion ever".** The line was gated on
+  `now - last >= 10 s` and printed **exactly once per session** — the same single
+  line `sf hold` produces — so a working path and a dead one looked identical. Re-gated
+  on a call count, and with the arm site counted too, the same session reads
+  `armed=6 done=5` two seconds in: **SurfaceFlinger does call back.** The looper
+  hypothesis this cost a device cycle chasing was wrong as well, and the NDK header
+  says so plainly — *"the transaction completed callback can be invoked on any
+  thread"* — so `setOnComplete` never depended on the applying thread having a looper.
+  (A looper is still attached per publishing thread; it is just not the mechanism.)
+
+- **The route stops accounting for its frames.** Sampled over 60 s on a live direct
+  session, with the panel visibly animating:
+
+  ```
+  T0   acquires=73772 direct=73766 notes=936 rnotes=1053 park_timeouts=72828
+  T+30 acquires=78886 direct=78880 notes=936 rnotes=1053 park_timeouts=77942
+  T+60 acquires=83998 direct=83992 notes=936 rnotes=1053 park_timeouts=83054
+  ```
+
+  `direct` and `park_timeouts` advance together at **170/s** — every present request
+  ends in a park timeout — while `notes` and `rnotes` are **frozen at their
+  two-second values**. The daemon sent no release note after the first ~320
+  publishes, and the shim has been freeing every slot on `release_note_limit_ns()`
+  ever since.
+
+  `published=321` in the census is not a frozen counter: it is the last value the
+  **supersede log** printed, and that line is rate-limited on `superseded`, which
+  stops growing when the coalescer publishes every frame. So the numbers that would
+  have shown publishing continuing were only ever printed when publishing *stopped*
+  being every-frame. That is the measurement bug that hid this.
+
+**What this means for the route's status.** §9.6's "the route works end to end" is
+true of *reachability* and of the scan-out path — gamescope commits 4 frames and stops,
+the guest's buffer reaches the panel, the picture is correct — but it is not true of
+*recycling*. The route presently runs at 170 fps because a timeout releases each slot,
+not because the panel did. Nothing about that is visible from the panel, and it is the
+one number that decides whether the route is cheaper than compositing.
+
+#### 9.7.2 The scan-out acceptor thread is gone
+
+The thread census answers it. On a live direct session the process carries
+`gndrm-render`, `gndrm`, `gndrm-vsync`, `gndrm-input`, `gndrm-warm`, `gndrm-diag`,
+`gndrm-rn0`, `gndrm-commit`, `gn-release` — and **no `gndrm-scanout`**. It was there at
+start-up, where it printed the handle-descriptor line (`asc: scan-out handle descriptors
+… ino=21357`), and it is not there afterwards. Sampling its CPU is not possible because
+there is nothing to sample.
+
+That single fact explains every other number measured on this route:
+
+| observation | explanation |
+|---|---|
+| `direct=` climbs at 133–170/s | the shim keeps sending `PresentRequest` |
+| daemon `published` stops at a few hundred | nobody is reading the channel to publish |
+| `notes` / `rnotes` frozen | the release note is pushed from the presenter that thread owns |
+| `park_timeouts` == `direct` | every slot is freed by `release_note_limit_ns()` |
+| `armed≈done` early on | the completion path works; its consumer is what went away |
+| no panic in logcat | the loop returned rather than unwound, or the reporting path did not run |
+
+So §9.7's premise — "the release fence never arrives" — was wrong, and §9.7.1's
+re-gating is what showed it: the fence arrives, the *acceptor* is not there to turn it
+into a note. The route still shows a correct, animating picture, which is why this
+survived a "the route works end to end" claim: the panel is fed by publishes that happen
+before the thread goes away, and a menu is forgiving of a frozen frame.
+
+**The next measurement is the acceptor's exit**, and it needs one probe rather than a
+theory: log the `ScanoutChannel` value `serve_scanout` returns and the accept loop's exit
+reason (`Closed` / `Superseded` / `Stop`), which today has no witness at all. `Stop` would
+mean the teardown signal fired; `Superseded` on every new connection would mean a
+connection churn that never settles; `Closed` would mean the shim's peer vanished and it
+is sending into a socket nobody holds.
+
 **What would fix it, and why neither is free.**
 
-- *Get the completion.* If SF delivered the callback, the fence would be the real signal and
-  §7.5 would hold as written. One sample says it delivers ~nothing; the reason is not yet
-  known. A blocked looper thread is the leading hypothesis and is testable by moving the
-  callback onto a looper the presenter owns.
+- *Get the completion to the shim.* SF delivers the callback (§9.7.1), so the break is
+  between `on_complete` and the note. The suspect list is short and each item is
+  observable: `watch_release` is skipped when `ino == 0` or when no subscriber declared
+  `CAP_RELEASE_NOTE` (`asc.rs:928`), and `report_release` only runs from the watcher. The
+  counters to add are one per drop site, because the shim's `notes`/`rnotes` cannot say
+  which one. §7.5 would then hold as written.
 - *Stop needing it.* The shim could reserve rather than park: the daemon names the inode it
   latched, the shim excludes that slot (and at most the one before it) and never waits. A
   4-deep pool then gives the guest 2-3 free slots instead of 0. This is cheap and needs no

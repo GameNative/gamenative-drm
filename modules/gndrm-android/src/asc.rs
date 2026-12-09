@@ -202,13 +202,23 @@ static HOLD_LAST_REPORT_NS: AtomicU64 = AtomicU64::new(0);
 /// stats name no surface control — measured on the Odin 3 direct route, where the
 /// shim fell back to its park bound on 98 % of acquires as a result.
 static COMPLETE_N: AtomicU64 = AtomicU64::new(0);
+/// Transactions that carried `ASurfaceTransaction_setOnComplete`.
+///
+/// `(armed, done)` is the whole question about the completion path: whether the
+/// platform calls back at all. Measured on device `armed=6 done=5` two seconds
+/// into a direct session, so it does — which retires the hypothesis that a
+/// missing looper was swallowing the callbacks (the NDK header agrees: "the
+/// transaction completed callback can be invoked on any thread").
+static ARMED: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_NOCTL: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_NOFENCE: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_NOPREV: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_DUPFAIL: AtomicU64 = AtomicU64::new(0);
 /// Completions that reached [`watch_release`]: the release path actually working.
 static COMPLETE_WATCH: AtomicU64 = AtomicU64::new(0);
-static COMPLETE_LAST_REPORT_NS: AtomicU64 = AtomicU64::new(0);
+/// Calls to [`report_completion_yield`], and the cadence of its line.
+static COMPLETE_CALLS: AtomicU64 = AtomicU64::new(0);
+const COMPLETE_LOG_EVERY: u64 = 1200;
 static COMPLETE_LAST_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// One measured hold: `latch_ns` is when SurfaceFlinger showed the frame the
@@ -909,7 +919,6 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     // cache and the next publish's release-fence wait key on.
     ctx.latched.store(true, Ordering::Release);
     diag::diag().set_role(Role::PresenterCallback, State::Idle);
-    report_completion_yield();
 }
 
 /// One ungated line per 10 s: how many completions arrived since the last one and
@@ -920,16 +929,25 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
 /// same cadence, so the two lines read together. `watch` is the only number that
 /// matters to the producer: every completion that does not reach it is a slot the
 /// shim has to free on its own park bound instead.
-fn report_completion_yield() {
-    let now = crate::vsync::now_ns();
-    let last = COMPLETE_LAST_REPORT_NS.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < 10_000_000_000 {
-        return;
+impl AscState {
+    /// The coalescer's counters, for [`report_completion_yield`].
+    fn pace_counts(&self) -> PaceCounts {
+        PaceCounts {
+            published: self.direct.published(),
+            superseded: self.direct.superseded(),
+            pending: u64::from(u8::from(self.direct.pending().is_some())),
+        }
     }
-    if COMPLETE_LAST_REPORT_NS
-        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-        .is_err()
-    {
+}
+
+fn report_completion_yield(pace: PaceCounts) {
+    // Counted, not timed. The 10 s time gate this replaced printed exactly once
+    // per session on device — the same single line `sf hold` produces — which
+    // read as "one completion ever" and cost a device cycle chasing a looper
+    // bug that did not exist. Something about that gate does not re-open; a
+    // counter cannot get stuck.
+    let calls = COMPLETE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !calls.is_multiple_of(COMPLETE_LOG_EVERY) {
         return;
     }
     let done = COMPLETE_N.load(Ordering::Relaxed);
@@ -937,14 +955,32 @@ fn report_completion_yield() {
     log_always!(
         "{}",
         format_args!(
-            "sf fence: done={done} +{in_window}/10s watch={} noctl={} nofence={} noprev={} dupfail={}",
+            "sf fence: armed={} done={done} +{in_window}/window watch={} noctl={} nofence={} noprev={} dupfail={} | pace published={} superseded={} pending={}",
+            ARMED.load(Ordering::Relaxed),
             COMPLETE_WATCH.load(Ordering::Relaxed),
             COMPLETE_NOCTL.load(Ordering::Relaxed),
             COMPLETE_NOFENCE.load(Ordering::Relaxed),
             COMPLETE_NOPREV.load(Ordering::Relaxed),
-            COMPLETE_DUPFAIL.load(Ordering::Relaxed)
+            COMPLETE_DUPFAIL.load(Ordering::Relaxed),
+            pace.published,
+            pace.superseded,
+            pace.pending
         )
     );
+}
+
+/// The coalescer's own counters, read at the report's cadence.
+///
+/// They answer a question the shim's census cannot: whether the daemon is still
+/// *publishing*. The shim's `direct=` counts present requests it sent, and
+/// `notes`/`rnotes` count releases, so a route that publishes every frame and a
+/// route that publishes none look identical from there once the supersede log
+/// goes quiet — which is exactly the confusion one device cycle was spent on.
+#[derive(Clone, Copy, Default)]
+struct PaceCounts {
+    published: u64,
+    superseded: u64,
+    pending: u64,
 }
 
 // ------------------------------------------------------- scan-out releases
@@ -2188,6 +2224,7 @@ impl AscState {
             return false;
         };
         apply_transaction(&api, tx);
+        report_completion_yield(self.pace_counts());
         self.last_shown_ctx = buf.ctx;
         // SAFETY: as above.
         unsafe {
@@ -2753,6 +2790,7 @@ impl AscState {
                     match build_show(&api, self.sc, ahb, ctx, rect, fence) {
                         Some(tx) => {
                             apply_transaction(&api, tx);
+                            report_completion_yield(self.pace_counts());
                             self.last_shown_ctx = ctx;
                             // SAFETY: `ctx` is the leaked mailbox of this slot.
                             unsafe {
@@ -4906,6 +4944,7 @@ fn build_show(
         }
         // The completion reports the previous release fence, which is what
         // gates re-publishing this buffer.
+        ARMED.fetch_add(1, Ordering::Relaxed);
         (api.st_set_on_complete)(tx, ctx.cast(), on_complete);
         Some(tx)
     }
