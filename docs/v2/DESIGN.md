@@ -1122,16 +1122,15 @@ legible, no tearing or shear, no disengage, no refused request, no abandoned swi
 
 Aggregate readings from the on-screen overlay, same scene, same container, composited vs
 direct: CPU 34 % → 8 %, GPU 52 % → 14 %, package power 8.6 W → 1.8 W. **Those are not a
-matched-rate comparison** — the guest ran at 357 fps composited and 172 fps direct, because
-a 3-deep swapchain whose slots are parked until the release note returns paces the producer
-(§7.5). The per-thread figures above are the ones that isolate the route; the overlay
-figures conflate it with the pacing.
+matched-rate comparison** — the guest ran at 357 fps composited and 172 fps direct. The
+per-thread figures above are the ones that isolate the route; the overlay figures conflate
+it with the frame rate, and §9.7 shows the rate is being set by something that should not be
+setting it.
 
-**A behaviour change worth stating plainly.** On this route the guest no longer free-runs:
-it is paced by the publish, 357 fps → 172 fps on an uncapped menu. That is the mechanism
-working, not a defect — the slots cannot be recycled faster than the panel consumes them —
-but it is a visible difference from the composited route and it is the thing to watch for in
-a game that renders just under the cap.
+**A behaviour change, and it is not the one this design intends.** On this route the guest
+no longer free-runs: 357 fps → 172 fps on an uncapped menu. §9.6 originally called that the
+mechanism working — slots cannot be recycled faster than the panel consumes them. That
+reading was wrong: the slots are recycled by a timeout, not by the panel. See §9.7.
 
 #### 9.6.1 `GNDRM_SCANOUT_LINEAR_ONLY=1` is what makes scan-out possible
 
@@ -1183,6 +1182,75 @@ lacks the properties entry point rather than proceed into a guaranteed failure.
   earlier captures. `logcat -G 64M` before a run, and clear *before* starting the reader —
   otherwise a run's log silently contains the previous session's lines and every count is
   wrong (`§9.5`'s 331 slot failures were 0 in the session that actually ran).
+
+### 9.7 The slot is freed by a timeout, not by a release note
+
+§9.6 reported the route working and left three numbers unexplained. Read together they
+describe a second defect, and it is the one that governs what the guest can do.
+
+**The counters, whole-session (450 s, Hades II menu, uncapped):**
+
+```
+acquires=77197  direct=77192  commits=4  age_s=450     -> 171.5 presents/s
+slot_waits=73509 (95.2 %)   notes=954   park_timeouts=76236   releases=2
+proxy park timeout: slot ino=19972 parked 16738 us ago; released=[19927 19974]
+sf hold: n=1 ... period=0us
+```
+
+- **`releases=2` is not a defect.** `REL_ALL_N` counts *compositor* releases, and the whole
+  point of this route is that no compositor is in it. Two releases for the four in-flight
+  commits is exactly right.
+- **`slot_waits=73509` of 77197 acquires, and `park_timeouts=76236`, are the defect.**
+  `notes=954` against 76 236 timeouts means 98.7 % of parks ended on
+  `release_note_limit_ns()`, not on a note. The one-shot probe names the bound exactly:
+  `parked 16738 us ago`, which is 2 panel periods at 120 Hz — the floor of that function.
+- **So the guest's rate is 4 slots / 16.7 ms ≈ 171 fps**, which is what the census and the
+  overlay both read. Not the panel's 120, not free-running: a *timeout* is choosing the
+  frame rate.
+
+**Where the note was supposed to come from, and why it does not.** The daemon has no
+independent view of the display on this route — SurfaceFlinger owns it — so the only
+end-of-use signal is the previous-release fence of the transaction that replaced the buffer,
+delivered to the `ASurfaceTransaction_setOnComplete` callback. That callback is the entire
+source. It does not run:
+
+```
+sf fence: done=1 +1/10s watch=0 noctl=0 nofence=1 noprev=0 dupfail=0
+```
+
+One completion in ~80 s of routing at 175 presents/s — and on that one, `previous_release`
+returned `-1` (`nofence`). The control lookup succeeded (`noctl=0`), so this is not the
+"stats name no surface control" branch and not a missing symbol: SurfaceFlinger is simply
+not delivering completions for these transactions, and had no fence to give for the one it
+did deliver. `HOLD_PERIOD_NS` is consequently 0, which is also why the hold distribution has
+never had a sample to bucket.
+
+**What this invalidates.** §7.5's rule — "the daemon's `BufferReleased`, keyed on the ticket,
+is the only thing that frees the slot" — is not in force. The mechanism it names has no
+source on this route. Two consequences follow:
+
+1. **The guest's frame rate is set by `release_note_limit_ns()`,** a bound intended as a
+   safety net for a missing note. Every acquire polls the channel until it expires.
+2. **The power figure in §9.6 is not a saving.** 1.8 W was measured at 171 fps against
+   8.6 W at 357 fps. Roughly half of that drop is fewer frames, not cheaper frames. The
+   honest per-thread split is the one that isolates the route (gamescope 5.45 pp → 0.20 pp);
+   the wall-power claim needs a matched-rate run and there has not been one.
+
+**What would fix it, and why neither is free.**
+
+- *Get the completion.* If SF delivered the callback, the fence would be the real signal and
+  §7.5 would hold as written. One sample says it delivers ~nothing; the reason is not yet
+  known. A blocked looper thread is the leading hypothesis and is testable by moving the
+  callback onto a looper the presenter owns.
+- *Stop needing it.* The shim could reserve rather than park: the daemon names the inode it
+  latched, the shim excludes that slot (and at most the one before it) and never waits. A
+  4-deep pool then gives the guest 2-3 free slots instead of 0. This is cheap and needs no
+  fence, but it is a *weaker* guarantee — it assumes SurfaceFlinger's hold is bounded by the
+  one period it was measured at, rather than knowing it. On a slow panel or a compositor
+  under load that assumption is exactly what tears.
+
+The measurement that decides between them is the completion rate under the leak-free
+condition, and it is one run.
 
 ---
 

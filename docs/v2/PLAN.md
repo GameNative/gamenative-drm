@@ -277,8 +277,14 @@ note that answers a dropped one).
     single refusal that stops gamescope ever scanning out on this hardware (`DESIGN.md`
     §9.3, `modifier=0x500000000000001`). Keep the refusal for every other buffer: it is what
     prevents the black window, and it must still fire when the route is not direct.
-11. **Make the guest's swapchain pool-owned.** *This is the step that decides whether the
-    route is reachable at all.* `DESIGN.md` §9.4: the guest asks dma-heap for
+11. **Make the guest's swapchain pool-owned.** *Superseded — do not implement.* The padded
+    length was the symptom, not the cause: the guest allocated UBWC because the plane's
+    `IN_FORMATS` advertised it, and with `GNDRM_SCANOUT_LINEAR_ONLY=1` the allocation is
+    `3686400 B`, mode-matches exactly and `scanout: alloc … -> mode-matched 1280x720`
+    (`DESIGN.md` §9.6.1). A shim-side padded match would have handed a UBWC guest a tight
+    linear buffer — out-of-bounds write — which is why the version of this step that was
+    written was reverted. Kept for the record and for a device where the plane must
+    advertise UBWC. Original text follows. `DESIGN.md` §9.4: the guest asks dma-heap for
     `w*h*4 + metadata` (measured 3710976 B for 1280×720, i.e. +6 pages of UBWC metadata),
     which matches no connector mode exactly, so the shim sends the bare length; the daemon
     resolves lengths against `by_len`, which at swapchain-creation time holds only the mode,
@@ -290,6 +296,25 @@ note that answers a dropped one).
     the failure mode is a guest that renders into a layout its shim cannot present, which is
     a black window. Gate: `scanout: heap alloc … -> daemon buffer` for the *guest's* frame
     size, then `guest_inos` intersecting a committed inode, then `direct: engaged`.
+
+12. **Give the direct route a release source.** *This is the step that decides what the guest
+    can run at.* `DESIGN.md` §9.7: every slot is freed by `release_note_limit_ns()` — 98.7 %
+    of parks — because the previous-release fence never arrives (`sf fence: done=1` in 80 s
+    at 175 presents/s). Two candidates, and the probe already exists:
+    - **Find the completion.** One completion in 80 s is not "no fence available", it is
+      "the callback is not being delivered". A blocked looper thread is the leading
+      hypothesis: `setOnComplete` posts to the looper the presenter prepared, and if that
+      thread is inside a blocking acquire the callbacks queue behind it. Test by giving the
+      callback its own looper, or by counting on the shim's side whether any `BufferReleased`
+      was ever sent with a fence-derived `source`.
+    - **Reserve instead of park.** The daemon names the inode it latched; the shim excludes
+      that slot and never waits. A 4-deep pool then leaves 2-3 slots free. Cheap, needs no
+      fence, and weaker: it assumes SurfaceFlinger's hold is bounded by one period instead of
+      knowing it, which is the assumption that tears.
+
+    Gate: a session at >300 presents/s with `slot_waits` under 5 % of `acquires` and
+    `park_timeouts` under 1 %. Only then is a wall-power comparison at equal frame rate
+    meaningful, and only then does E5 mean anything.
 
 **Gate.**
 - `cargo test` in `gndrm-daemon` (host, no Android), one test per rule: a fake
@@ -326,7 +351,11 @@ note that answers a dropped one).
   `1280×720×4 + 6 pages of UBWC metadata` and neither the shim's mode-matched path nor the
   daemon's `by_len` can resolve a padded length for a geometry that is not in the table yet.
   Nothing downstream of engagement has run on hardware, and no `PresentRequest` has ever
-  been served.  What is still owed is E5, not reachability. The earlier runs were:
+  been served.  What is still owed is E5, not reachability — and one live defect: the slot is freed by the
+  shim's park bound, not by a release note, because SurfaceFlinger delivers ~no transaction
+  completions to the presenter (`DESIGN.md` §9.7; `sf fence: done=1` in 80 s at 175
+  presents/s). Until that is fixed the guest's rate is chosen by `release_note_limit_ns()`
+  and no wall-power comparison at equal frame rate exists. The earlier runs were:
   Run 1 (`pool.resolve`) engaged immediately and proved only that pool membership cannot
   refuse; run 2 (`guest_presented`) never engaged and its one-shot probe cannot say why.
   The switch's 500 ms deadline also expired 3.8 s before the shim's first note, now fixed

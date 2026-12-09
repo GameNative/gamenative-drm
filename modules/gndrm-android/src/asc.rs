@@ -192,6 +192,25 @@ static HOLD_BUCKETS: [AtomicU64; 5] = [
 ];
 static HOLD_LAST_REPORT_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Completions the presenter received, and what each one yielded.
+///
+/// A publish transaction's completion is the only source of the previous-release
+/// fence, so this is the whole of the direct route's release path: `done` is how
+/// often SurfaceFlinger told us a transaction landed, and the rest are the four
+/// ways a completion can arrive with no fence to give the producer. A session
+/// whose `watch` is near zero and whose `noctl` is near `done` is one where the
+/// stats name no surface control — measured on the Odin 3 direct route, where the
+/// shim fell back to its park bound on 98 % of acquires as a result.
+static COMPLETE_N: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NOCTL: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NOFENCE: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NOPREV: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_DUPFAIL: AtomicU64 = AtomicU64::new(0);
+/// Completions that reached [`watch_release`]: the release path actually working.
+static COMPLETE_WATCH: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_LAST_REPORT_NS: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_LAST_DONE: AtomicU64 = AtomicU64::new(0);
+
 /// One measured hold: `latch_ns` is when SurfaceFlinger showed the frame the
 /// buffer carried, `released_ns` when its release fence signalled.
 fn note_hold(latch_ns: u64, released_ns: u64) {
@@ -762,6 +781,11 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     // release signal for this frame, so a snapshot must be able to say whether
     // a callback was running when a request stalled.
     diag::diag().set_role(Role::PresenterCallback, State::PresenterCallback);
+    // The completion is the only place the previous-release fence can come from,
+    // and a direct route whose fence never arrives runs on the shim's park bound
+    // instead — measurably, on every slot. So the yield is counted here rather
+    // than inferred later from a missing note.
+    COMPLETE_N.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `context` is the leaked ReleaseCtx this presenter handed to
     // setOnComplete; it outlives every callback by construction.
     let ctx = unsafe { &*context.cast::<ReleaseCtx>() };
@@ -790,6 +814,7 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
         // The stats name no control (an empty update): there is no previous
         // release fence to take this time. A normal outcome — the publish
         // completes without a fence instead of the query asserting.
+        COMPLETE_NOCTL.fetch_add(1, Ordering::Relaxed);
         -1
     };
     if !controls.is_null() {
@@ -803,10 +828,14 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     // one whose next publish waits on it, and whose scan-out inode names it to
     // the producer — and a copy goes to the watcher that reports the release.
     let prev = ctx.replaced_ctx.load(Ordering::Acquire);
+    if fd < 0 {
+        COMPLETE_NOFENCE.fetch_add(1, Ordering::Relaxed);
+    }
     if fd >= 0 {
         if prev.is_null() {
             // Nothing was on the layer before this transaction: there is no
             // buffer whose release the fence could describe.
+            COMPLETE_NOPREV.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `fd` is a valid descriptor owned by this call.
             unsafe { libc::close(fd) };
         } else {
@@ -816,7 +845,11 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
             // SAFETY: `prev` is a leaked mailbox, live for the session.
             unsafe {
                 let watch = libc::dup(fd);
+                if watch < 0 {
+                    COMPLETE_DUPFAIL.fetch_add(1, Ordering::Relaxed);
+                }
                 if watch >= 0 {
+                    COMPLETE_WATCH.fetch_add(1, Ordering::Relaxed);
                     watch_release(
                         (*prev).ino,
                         (*prev).release_ticket.load(Ordering::Acquire),
@@ -876,6 +909,42 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     // cache and the next publish's release-fence wait key on.
     ctx.latched.store(true, Ordering::Release);
     diag::diag().set_role(Role::PresenterCallback, State::Idle);
+    report_completion_yield();
+}
+
+/// One ungated line per 10 s: how many completions arrived since the last one and
+/// how many of them carried a release fence to the producer.
+///
+/// Ungated for the same reason as `sf hold` — the daemon runs inside
+/// `app.gamenative`, where a container's `GNDRM_LOG_*` never arrives — and at the
+/// same cadence, so the two lines read together. `watch` is the only number that
+/// matters to the producer: every completion that does not reach it is a slot the
+/// shim has to free on its own park bound instead.
+fn report_completion_yield() {
+    let now = crate::vsync::now_ns();
+    let last = COMPLETE_LAST_REPORT_NS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10_000_000_000 {
+        return;
+    }
+    if COMPLETE_LAST_REPORT_NS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let done = COMPLETE_N.load(Ordering::Relaxed);
+    let in_window = done.saturating_sub(COMPLETE_LAST_DONE.swap(done, Ordering::Relaxed));
+    log_always!(
+        "{}",
+        format_args!(
+            "sf fence: done={done} +{in_window}/10s watch={} noctl={} nofence={} noprev={} dupfail={}",
+            COMPLETE_WATCH.load(Ordering::Relaxed),
+            COMPLETE_NOCTL.load(Ordering::Relaxed),
+            COMPLETE_NOFENCE.load(Ordering::Relaxed),
+            COMPLETE_NOPREV.load(Ordering::Relaxed),
+            COMPLETE_DUPFAIL.load(Ordering::Relaxed)
+        )
+    );
 }
 
 // ------------------------------------------------------- scan-out releases
