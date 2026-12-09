@@ -19,6 +19,7 @@ mod edid;
 pub mod foreign;
 pub mod frame_cap;
 mod objects;
+pub mod pace;
 #[doc(hidden)] // exposed for integration tests; not public API
 pub mod pod;
 mod props;

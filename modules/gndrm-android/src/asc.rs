@@ -68,6 +68,7 @@ use gndrm_daemon::scanout::{
     serves_len, Geometry, Removed, Reservation as CacheReservation, ReusePool,
 };
 use gndrm_daemon::{CursorUpdate, FrameCap, Framebuffer, PlaneState, Presenter};
+use gndrm_daemon::pace::DirectFrame;
 use gndrm_uapi::wire::{
     scanout_ahb_format, BufferReleased, FrameAcquired, FrameCapSubscribe, LsfgConfig, PresentDone,
     PresentMark, PresentRequest, ScanoutAllocReq, ScanoutAllocResp, CAP_FRAME_CAP, CAP_PRESENT_ID,
@@ -1497,44 +1498,11 @@ type RectLogKey = (
     c_int,
 );
 
-/// The direct route's publish pacing.
-///
-/// The composited route publishes once per gamescope paint, and gamescope paints
-/// once per panel period however fast the guest commits: the measured session
-/// took 353 commits/s and published 120.8/s. The direct route has no paint stage,
-/// so without this it would publish at the guest's own rate — 2.9× the binder
-/// traffic, two thirds of every frame discarded by SurfaceFlinger, and every one
-/// of those publishes arming a release watch.
-///
-/// So at most one publish per latch point, and a frame that arrives inside a
-/// period already published in waits for the next one. It must be *answered*
-/// while it waits: the pool is three deep, and a request that is replaced without
-/// a release note starves the pool in three frames.
 /// How many superseded frames are logged per session before the line rate-limits,
 /// and then how often it prints. A coalescer that is working prints steadily; one
 /// that is not prints nothing at all, which is the case worth seeing.
 const SUPERSEDED_LOG_FIRST: u64 = 8;
 const SUPERSEDED_LOG_EVERY: u64 = 120;
-
-#[derive(Default)]
-struct DirectPace {
-    /// The frame that arrived inside a period already published in. Its ticket
-    /// has not been answered yet.
-    pending: Option<PendingDirect>,
-    /// `CLOCK_MONOTONIC` ns of the next allowed publish; 0 before the first.
-    next_latch_ns: u64,
-    /// Frames put on the panel, and frames replaced before they could be.
-    published: u64,
-    superseded: u64,
-}
-
-/// One direct present waiting for its latch point. Owns its fence.
-struct PendingDirect {
-    ino: u64,
-    ticket: u64,
-    id: u64,
-    fence: Option<RawFd>,
-}
 
 /// The last buffer actually put on the layer, with the geometry it went out
 /// with. A commit for an inode that is not registered re-publishes this rather
@@ -1598,9 +1566,15 @@ pub struct AscState {
     /// computed from the mode and the window alone gets wrong when the guest
     /// renders a smaller buffer into a larger mode.
     direct_crtc: (i32, i32, i32, i32),
-    /// The direct route's coalescing state: at most one publish per latch point,
-    /// with the frame that got superseded answered by its own release note.
-    direct: DirectPace,
+    /// The direct route's coalescing state, and the fence that belongs to the one
+    /// frame it is holding.
+    ///
+    /// The pace is a pure state machine in `gndrm_daemon::pace`, tested on the
+    /// host — this crate is `#![cfg(target_os = "android")]`, so nothing here
+    /// compiles on a build machine and no test in it would exist. What stays in
+    /// this struct is what the pace deliberately does not hold: the descriptor.
+    direct: gndrm_daemon::pace::DirectPace,
+    pending_fence: Option<RawFd>,
     /// Last `(fourcc, buffer_is_ten_bit, connector_hdr)` triple the HDR probe
     /// printed, so it prints when the decision or either of its inputs changes
     /// rather than every frame — and every [`PUBLISH_LOG_EVERY`]-th frame
@@ -1705,7 +1679,8 @@ impl AscState {
             last_rect_log: None,
             route,
             direct_crtc: (0, 0, 0, 0),
-            direct: DirectPace::default(),
+            direct: gndrm_daemon::pace::DirectPace::new(),
+            pending_fence: None,
             last_hdr_log: None,
             hidden: false,
             dump_n: 0,
@@ -1777,7 +1752,8 @@ impl AscState {
         }
         if self.route.engage(crate::vsync::now_ns()) {
             self.direct_crtc = (plane.crtc_x, plane.crtc_y, plane.crtc_w, plane.crtc_h);
-            self.direct = DirectPace::default();
+            self.direct.reset();
+            close_fence(self.pending_fence.take());
             asc_log!(
                 "{}",
                 format_args!(
@@ -1793,6 +1769,12 @@ impl AscState {
     /// `Queued` is not a failure: the frame is held for the next latch point and
     /// the one it replaced has already been answered with a release note, so the
     /// shim keeps its slot instead of falling back to the compositor.
+    ///
+    /// The decision belongs to [`gndrm_daemon::pace::DirectPace`] — a pure state
+    /// machine, and the only part of this path that can be tested at all, because
+    /// this crate compiles to nothing on a host. What stays here is the IO the
+    /// pace deliberately does not touch: which descriptor belongs to the frame
+    /// being held, the release note that answers a dropped frame, and the publish.
     pub fn publish_direct(
         &mut self,
         ino: u64,
@@ -1800,30 +1782,24 @@ impl AscState {
         id: u64,
         fence: Option<RawFd>,
     ) -> gndrm_daemon::DirectPresent {
+        use gndrm_daemon::pace::{Admit, DirectFrame};
         use gndrm_daemon::DirectPresent;
 
         // A route that is not (or no longer) direct owns nothing here: the shim
         // must commit this frame to the compositor instead.
         if !self.route.is_direct() && self.route.route() != gndrm_daemon::Route::Switching {
-            close_fence(fence);
             // The shim parked this slot when it sent the request, and on this
             // route there is no `wl_buffer` whose release could free it. Answer
             // the refusal here rather than leaving it to the shim's park
             // timeout: the daemon made the decision, so the daemon says so.
-            gndrm_daemon::pushes::push(
-                gndrm_uapi::wire::CAP_RELEASE_NOTE,
-                &gndrm_uapi::wire::BufferReleased {
-                    ticket,
-                    ino,
-                    latch_ns: 0,
-                    source: gndrm_uapi::wire::RELEASE_REFUSED,
-                }
-                .encode(),
+            self.release_frame(
+                DirectFrame::new(ino, ticket, id),
+                fence,
+                gndrm_uapi::wire::RELEASE_REFUSED,
             );
             return DirectPresent::Refused;
         }
 
-        let now = crate::vsync::now_ns();
         // The first direct present completes the switch: from here the shim is
         // the only writer and gamescope's re-commits present nothing.
         if self.route.promote(ino) {
@@ -1833,98 +1809,95 @@ impl AscState {
             );
         }
 
-        // Inside a period already published in: hold this frame, and answer the
-        // one it replaces. The note is what keeps a 3-deep pool from starving.
-        if now < self.direct.next_latch_ns {
-            if let Some(old) = self.direct.pending.take() {
-                self.release_superseded(old, ino);
-            }
-            self.direct.pending = Some(PendingDirect {
-                ino,
-                ticket,
-                id,
-                fence,
-            });
-            self.direct.superseded = self.direct.superseded.wrapping_add(1);
-            return DirectPresent::Queued;
-        }
-        // The period has elapsed: publish the frame that was waiting, or this one
-        // if nothing was. Either way at most one publish per period.
-        let frame = match self.direct.pending.take() {
-            Some(held) => {
-                self.release_superseded(
-                    PendingDirect {
-                        ino,
-                        ticket,
-                        id,
-                        fence,
-                    },
-                    held.ino,
-                );
-                held
-            }
-            None => PendingDirect {
-                ino,
-                ticket,
-                id,
-                fence,
-            },
-        };
-        // `show_direct` owns the fence from here: `build_show` hands it to
-        // SurfaceFlinger on success (`setBuffer` consumes it) and every failure
-        // path inside closes it. Closing it here as well would close a
-        // descriptor SF now owns — and, once SF has closed it, whatever fd
-        // reused the number.
-        let published = self.show_direct(&frame);
-        if published {
-            self.direct.next_latch_ns = now.saturating_add(crate::vsync::period_now_ns());
-            self.direct.published = self.direct.published.wrapping_add(1);
-            DirectPresent::Published
-        } else {
-            // Nothing reached the panel, so the shim's slot must come back now
-            // rather than at its park timeout (see [`RELEASE_REFUSED`]).
-            //
-            // [`RELEASE_REFUSED`]: gndrm_uapi::wire::RELEASE_REFUSED
-            gndrm_daemon::pushes::push(
-                gndrm_uapi::wire::CAP_RELEASE_NOTE,
-                &gndrm_uapi::wire::BufferReleased {
-                    ticket: frame.ticket,
-                    ino: frame.ino,
-                    latch_ns: 0,
-                    source: gndrm_uapi::wire::RELEASE_REFUSED,
+        let now = crate::vsync::now_ns();
+        let period = crate::vsync::period_now_ns();
+        let frame = DirectFrame::new(ino, ticket, id);
+        match self.direct.admit(frame, now, period) {
+            Admit::Hold { stale } => {
+                // The descriptor this state was holding belongs to the frame the
+                // pace just replaced, not to the one arriving now.
+                let held = self.pending_fence.take();
+                match stale {
+                    Some(stale) => self.release_frame(
+                        stale,
+                        held,
+                        gndrm_uapi::wire::RELEASE_SUPERSEDED,
+                    ),
+                    None => close_fence(held),
                 }
-                .encode(),
-            );
-            DirectPresent::Refused
+                self.pending_fence = fence;
+                DirectPresent::Queued
+            }
+            Admit::Publish {
+                frame,
+                stale,
+            } => {
+                // A frame that waited out its period is now too old to show; the
+                // newest request goes out instead of it.
+                let held = self.pending_fence.take();
+                match stale {
+                    Some(stale) => self.release_frame(
+                        stale,
+                        held,
+                        gndrm_uapi::wire::RELEASE_SUPERSEDED,
+                    ),
+                    None => close_fence(held),
+                }
+                // `show_direct` owns `fence` from here: `build_show` hands it to
+                // SurfaceFlinger on success (`setBuffer` consumes it) and every
+                // failure path inside closes it. Closing it here as well would
+                // close a descriptor SF now owns — and, once SF has closed it,
+                // whatever fd reused the number.
+                if self.show_direct(&frame, fence) {
+                    self.direct.on_published(now, period);
+                    DirectPresent::Published
+                } else {
+                    self.direct.on_failed();
+                    self.release_frame(
+                        frame,
+                        None,
+                        gndrm_uapi::wire::RELEASE_REFUSED,
+                    );
+                    DirectPresent::Refused
+                }
+            }
         }
     }
 
-    /// Answer a frame the coalescer dropped: the panel will never show it, so its
+    /// Answer a frame the shim parked on and this process did not show, so its
     /// slot comes back now rather than at the release watchdog.
-    fn release_superseded(&mut self, old: PendingDirect, kept_ino: u64) {
-        close_fence(old.fence);
+    ///
+    /// `fence` is whatever descriptor the frame still owns. A failed publish
+    /// passes `None`, because `show_direct` has already taken or closed it.
+    fn release_frame(&mut self, frame: DirectFrame, fence: Option<RawFd>, source: u64) {
+        close_fence(fence);
         gndrm_daemon::pushes::push(
             gndrm_uapi::wire::CAP_RELEASE_NOTE,
             &gndrm_uapi::wire::BufferReleased {
-                ticket: old.ticket,
-                ino: old.ino,
+                ticket: frame.ticket,
+                ino: frame.ino,
                 latch_ns: 0,
-                source: gndrm_uapi::wire::RELEASE_SUPERSEDED,
+                source,
             }
             .encode(),
         );
-        // Rate-limited like every other per-frame probe: the first few, then
-        // one every [`SUPERSEDED_LOG_EVERY`]-th, so a capture sees the pattern
-        // without the line becoming the cost of the route.
-        let n = self.direct.superseded;
-        if n <= SUPERSEDED_LOG_FIRST || n.is_multiple_of(SUPERSEDED_LOG_EVERY) {
-            asc_log!(
-                "{}",
-                format_args!(
-                    "direct: superseded ticket={} ino={} for ino={kept_ino} (published={} superseded={n})",
-                    old.ticket, old.ino, self.direct.published
-                )
-            );
+        // Rate-limited like every other per-frame probe: the first few, then one
+        // every [`SUPERSEDED_LOG_EVERY`]-th, so a capture sees the pattern
+        // without the line becoming the cost of the route. A refusal is a
+        // transition, not a rate, and is logged by its caller.
+        if source == gndrm_uapi::wire::RELEASE_SUPERSEDED {
+            let n = self.direct.superseded();
+            if n <= SUPERSEDED_LOG_FIRST || n.is_multiple_of(SUPERSEDED_LOG_EVERY) {
+                asc_log!(
+                    "{}",
+                    format_args!(
+                        "direct: superseded ticket={} ino={} (published={} superseded={n})",
+                        frame.ticket,
+                        frame.ino,
+                        self.direct.published()
+                    )
+                );
+            }
         }
     }
 
@@ -1940,13 +1913,13 @@ impl AscState {
     /// *next* publish's completion, which reports the fence of the buffer that
     /// transaction replaced — so what this function owes is the mailbox the
     /// callback will be asked about, named before the apply.
-    fn show_direct(&mut self, frame: &PendingDirect) -> bool {
+    fn show_direct(&mut self, frame: &DirectFrame, fence: Option<RawFd>) -> bool {
         let Some(api) = self.api else {
-            close_fence(frame.fence);
+            close_fence(fence);
             return false;
         };
         if self.sc.is_null() {
-            close_fence(frame.fence);
+            close_fence(fence);
             return false;
         }
         // The pool lock covers the resolve only: the gralloc work and the
@@ -1957,7 +1930,7 @@ impl AscState {
                 "{}",
                 format_args!("direct: ino={} is not pooled; refusing", frame.ino)
             );
-            close_fence(frame.fence);
+            close_fence(fence);
             return false;
         };
         let rect = self.direct_rects(buf.ahb);
@@ -1974,7 +1947,7 @@ impl AscState {
                 )
             );
             self.route.disengage();
-            close_fence(frame.fence);
+            close_fence(fence);
             return false;
         }
         // SAFETY: `buf.ctx` is the leaked completion mailbox of a pool buffer.
@@ -1993,9 +1966,9 @@ impl AscState {
                 (*prev).release_ticket.store(t, Ordering::Release);
             }
         }
-        let Some(tx) = build_show(&api, self.sc, buf.ahb, buf.ctx, rect, frame.fence) else {
+        let Some(tx) = build_show(&api, self.sc, buf.ahb, buf.ctx, rect, fence) else {
             // Nothing went out, so the acquire fence was not consumed.
-            close_fence(frame.fence);
+            close_fence(fence);
             return false;
         };
         apply_transaction(&api, tx);

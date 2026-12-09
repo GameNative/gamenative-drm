@@ -169,8 +169,11 @@ desynchronising — the rule the serve loop already follows (`asc.rs:3270`).
 ## E3 — daemon: `publish_direct` and the engagement rule
 
 **Files.** `modules/gndrm-daemon/src/lib.rs` (`Presenter` trait, `Device` route
-state), `modules/gndrm-android/src/asc.rs` (serve-loop dispatch, `AscPresenter`
-impl, and the engagement test in `publish`).
+state), `modules/gndrm-daemon/src/pace.rs` (**new**: the coalescer, and the only part
+of this step that can be tested on a host), `modules/gndrm-android/src/asc.rs`
+(serve-loop dispatch, `AscPresenter` impl, the engagement test in `publish`, and the
+IO the pace does not do — which descriptor belongs to the held frame, and the release
+note that answers a dropped one).
 
 **Change.**
 
@@ -214,15 +217,23 @@ impl, and the engagement test in `publish`).
      rotates, and gamescope still has commits in flight from before the switch); a
      commit resolving to **no** pool inode → `Composited`, present once, one-way.
    Every transition logged once, ungated. Full rules: `DESIGN.md` §7.2.
-5. **`publish_direct` coalesces to the panel's latch grid** (`DESIGN.md` §7.6). At most
-   one publish per latch point, the same grid `gndrm-vsync` already tracks. A
-   `PresentRequest` arriving inside the current period becomes the pending frame, and
-   the frame it superseded is answered with an immediate `BufferReleased` for its
-   ticket — without that note the 3-deep pool starves in three frames.
+5. **`publish_direct` coalesces to the panel's latch grid** (`DESIGN.md` §7.6), and the
+   rule lives in `gndrm-daemon/src/pace.rs` rather than in the presenter: `gndrm-android`
+   is `#![cfg(target_os = "android")]`, so presenter code has no host build and no host
+   tests. `DirectPace::admit(frame, now_ns, period_ns)` returns
+   `Admit::{Publish, Hold}`; the caller reports the outcome with `on_published` /
+   `on_failed`, because a failed publish must not advance the latch point.
+   At most one publish per latch point, and **the newest frame wins**: a frame that has
+   waited out its period is dropped for the request that just arrived, which costs no
+   latency and describes the same content sooner.
+   Every dropped frame is returned as `stale` and must be answered with an immediate
+   `BufferReleased` for its ticket — without that note the 3-deep pool starves in three
+   frames.
    This is measured, not defensive: the composited route takes 353 commits/s and
    publishes 120.8/s (`publish=1208 vsyncs=1210` on the device capture), a 2.9:1
    coalesce that `publish_direct` does not inherit. A capped session never reaches the
-   path (121/s in, 121 out), so the rule is a no-op there and costs nothing.
+   path (121/s in, 121 out), so the rule is a no-op there and costs nothing; a session
+   with no known panel period publishes every frame rather than guess one.
    Every refusal and every supersede answers its ticket with a `BufferReleased`
    (`RELEASE_REFUSED` / `RELEASE_SUPERSEDED`): the slot was parked on a release that
    will not come, and the park timeout is the wrong answer to a decision the daemon
@@ -253,10 +264,13 @@ impl, and the engagement test in `publish`).
   a commit naming no pool inode presents once and leaves the device on `Composited`.
   The "always returns a flip" case is the one that hangs a session if it is wrong —
   assert it for every branch of all three states.
-- Coalescing, three cases: two `PresentRequest`s inside one period publish **once**,
-  and the superseded one gets a `BufferReleased` for its ticket; a request in the next
-  period publishes; a stream at exactly the panel rate publishes every one (the capped
-  case must not lose frames).
+- Coalescing, nine cases in `pace.rs::tests` — host tests, because the presenter's own
+  crate compiles to nothing on a host: a capped stream publishes every frame; an
+  overproducing stream publishes at the panel's cadence within quantisation and every
+  frame is accounted for as published, superseded or pending; **a three-deep pool never
+  starves** (slot by slot); the newest frame wins at the latch point; a failed publish
+  does not advance the latch; an unknown period publishes every frame; the first frame
+  publishes at once; at most one frame ever waits; `reset` returns to the first frame.
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
 - On device, before E4 lands: the ICD still takes the wl path, the route engages and
   **times out after 500 ms** (no `PresentRequest` exists yet), and the session is

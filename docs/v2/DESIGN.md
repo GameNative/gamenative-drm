@@ -656,22 +656,46 @@ composited route: **at most one publish per latch point.**
 ```
 on PresentRequest(ino, ticket, id, fence):
     if now < next_latch_ns
-    then supersede: remember (ino, ticket, id, fence) as the pending frame
-                    push BufferReleased{ticket} for the frame just superseded
-    else publish now, next_latch_ns = now + panel period
+    then supersede: remember this frame as the pending one
+                    push BufferReleased for the frame it just replaced
+    else publish THIS frame,      # the newest one, not the one that was waiting
+         next_latch_ns = now + panel period
+         push BufferReleased for the frame that was waiting
 ```
 
 `next_latch_ns` is the same grid `gndrm-vsync` already tracks for the latch stamps
-(`vsync.rs`), so this adds no new clock. Two parts matter as much as the rule:
+(`vsync.rs`), so this adds no new clock.
 
-- **A superseded request is answered immediately.** Its slot was parked on a release
-  that will now never come; without a note the 3-deep pool starves within three frames.
-  This is exactly the `discard` outcome the shim already counts (`present.rs`), so the
-  vocabulary exists on both sides.
+**The newest frame wins at the latch point**, and that is the one choice here worth
+arguing. The frame that was waiting is at least one period old by definition; showing
+it instead of the request that just arrived would add a full period of latency to
+every overproduced frame — 8.3 ms at 120 Hz — to display the same content that a
+complete, newer buffer already describes.
+
+Three parts matter as much as the rule:
+
+- **A dropped request is answered immediately.** Its slot was parked on a release that
+  will now never come; without a note the 3-deep pool starves within three frames. Both
+  arms that drop a frame — `superseded` (replaced while waiting) and `refused` (the
+  route left, or the publish failed) — push a `BufferReleased` carrying the ticket. This
+  is the `discard` outcome the shim already counts (`present.rs`), so the vocabulary
+  exists on both sides.
 - **A capped session never reaches this path.** At the cap the guest presents at the
   panel rate already (121/s, measured), so there is nothing to coalesce and the rule is
   a no-op. It exists for the uncapped session, which is the one that would otherwise pay
-  for it.
+  for it. `a_capped_stream_publishes_every_frame` asserts it: no frame is lost at the
+  rate the product ships.
+- **An unknown panel period publishes every frame** rather than inventing one to
+  coalesce against. `period_now_ns` is 0 until either the latch grid is measured or the
+  panel declares a rate; guessing there would drop frames on a panel it might not match.
+
+The rule is a pure state machine in `gndrm_daemon::pace` — `DirectPace::admit`, which
+takes `now` and the period and returns a decision — rather than code in the presenter.
+That is not tidiness: `gndrm-android` is `#![cfg(target_os = "android")]`, so it
+compiles to **nothing** on a host, and a coalescing bug is exactly the kind that a
+device run reports as "some frames are missing" two days later. Nine tests cover it on
+the host, including `a_three_deep_pool_never_starves`, which models the pool slot by
+slot.
 
 What coalescing costs is latency: a frame arriving just after a latch waits a period.
 The composited route already pays exactly that, and it is the same trade the guest made
