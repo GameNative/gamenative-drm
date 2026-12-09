@@ -1005,9 +1005,28 @@ static SHOW_MAX_NS: AtomicU64 = AtomicU64::new(0);
 static GATE_ONESHOT: AtomicBool = AtomicBool::new(false);
 
 /// The instant the next direct publish may go out, and the grid it came from.
-fn next_direct_gate(now_ns: u64, period_ns: u64, spacing_ns: u64) -> (u64, Option<(u64, u64)>) {
+fn next_direct_gate(now_ns: u64, period_ns: u64) -> (u64, Option<(u64, u64)>) {
     let grid = gndrm_daemon::vblank::display_grid(now_ns).map(|g| (g.anchor_ns, g.period_ns));
-    (gndrm_daemon::pace::gate(now_ns, period_ns, spacing_ns, grid), grid)
+    let lead = direct_lead_ns(period_ns);
+    (
+        gndrm_daemon::pace::gate_with_lead(now_ns, period_ns, lead, grid),
+        grid,
+    )
+}
+
+/// The lead the gate places a publish before its latch.
+///
+/// `debug.gndrm.lead_us` overrides it, in microseconds, read per publish so a
+/// sweep costs a `setprop` instead of a build and an install. That is how the
+/// dead band in `gndrm_daemon::pace::lead_ns` was found: the grid's anchor is a
+/// Choreographer deadline rather than the panel's latch, so the right offset
+/// cannot be derived, only measured.
+fn direct_lead_ns(period_ns: u64) -> u64 {
+    if let Ok(us) = property(c"debug.gndrm.lead_us").parse::<u64>() {
+        // Never so long that the gate would sit past the latch it aims at.
+        return (us * 1_000).min(period_ns.saturating_sub(500_000));
+    }
+    gndrm_daemon::pace::lead_ns(period_ns)
 }
 
 /// UNGATED: whether the publish actually landed in its latch's lead window.
@@ -1016,14 +1035,8 @@ fn next_direct_gate(now_ns: u64, period_ns: u64, spacing_ns: u64) -> (u64, Optio
 /// the panel missed a quarter of them; this says *why*, and it is the only probe
 /// that separates "the grid is wrong" from "the gate is right and the publish is
 /// late anyway". One line per 1200 publishes, and one one-shot naming the grid.
-fn note_publish_phase(
-    now_ns: u64,
-    period_ns: u64,
-    grid: Option<(u64, u64)>,
-    show_ns: u64,
-    spacings: u64,
-) {
-    let lead = gndrm_daemon::pace::lead_ns(period_ns, spacings);
+fn note_publish_phase(now_ns: u64, period_ns: u64, grid: Option<(u64, u64)>, show_ns: u64) {
+    let lead = direct_lead_ns(period_ns);
     // Where the publish landed in its period: the buckets separate "late" (the
     // frame misses the latch it aimed at) from "early" (it waits), which one
     // in-window percentage cannot.
@@ -1057,10 +1070,9 @@ fn note_publish_phase(
         log_always!(
             "{}",
             format_args!(
-                "direct: publish grid={source} period={}us lead={}us spacing={}us",
+                "direct: publish grid={source} period={}us lead={}us",
                 period_ns / 1_000,
-                lead / 1_000,
-                spacings
+                lead / 1_000
             )
         );
     }
@@ -1871,16 +1883,6 @@ pub struct AscState {
     /// this struct is what the pace deliberately does not hold: the descriptor.
     direct: gndrm_daemon::pace::DirectPace,
     pending_fence: Option<RawFd>,
-    /// Smoothed interval between direct present requests, and the last arrival.
-    ///
-    /// The pace is request-driven, so the lead it needs depends on how often
-    /// requests come in: a publish lands anywhere in `[gate, gate + spacing]`, and
-    /// a lead shorter than the spacing straddles the latch. Measured once already
-    /// (`DESIGN.md` §9.8): a fixed half-period lead against a 4.2 ms spacing put
-    /// 65 % of publishes outside their window and doubled a quarter of the panel's
-    /// latches.
-    direct_spacing_ns: u64,
-    direct_last_ns: u64,
     /// Composited commits examined by the engagement rule, and the last reason it
     /// declined — the latch that keeps the refusal probe readable (see
     /// [`AscState::note_direct_refusal`]).
@@ -1992,8 +1994,6 @@ impl AscState {
             direct_crtc: (0, 0, 0, 0),
             direct: gndrm_daemon::pace::DirectPace::new(),
             pending_fence: None,
-            direct_spacing_ns: 0,
-            direct_last_ns: 0,
             direct_checks: 0,
             direct_reason: None,
             last_hdr_log: None,
@@ -2172,19 +2172,6 @@ impl AscState {
 
         let now = crate::vsync::now_ns();
         let period = crate::vsync::period_now_ns();
-        // The request interval the lead has to clear, smoothed: one interval is
-        // not a measurement, and it moves with the guest's own frame rate.
-        if self.direct_last_ns != 0 {
-            let gap = now.saturating_sub(self.direct_last_ns);
-            if gap != 0 && gap < 100_000_000 {
-                self.direct_spacing_ns = if self.direct_spacing_ns == 0 {
-                    gap
-                } else {
-                    (self.direct_spacing_ns * 7 + gap) / 8
-                };
-            }
-        }
-        self.direct_last_ns = now;
         let frame = DirectFrame::new(ino, ticket, id);
         match self.direct.admit(frame, now, period) {
             Admit::Hold { stale } => {
@@ -2228,15 +2215,9 @@ impl AscState {
                     // pool buffer and applies a transaction, and a gate that
                     // assumed it was free would be measuring the wrong thing.
                     let done = crate::vsync::now_ns();
-                    let (gate, grid) = next_direct_gate(done, period, self.direct_spacing_ns);
+                    let (gate, grid) = next_direct_gate(done, period);
                     self.direct.on_published(done, gate.saturating_sub(done));
-                    note_publish_phase(
-                        done,
-                        period,
-                        grid,
-                        done.saturating_sub(now),
-                        self.direct_spacing_ns,
-                    );
+                    note_publish_phase(done, period, grid, done.saturating_sub(now));
                     DirectPresent::Published
                 } else {
                     self.direct.on_failed();

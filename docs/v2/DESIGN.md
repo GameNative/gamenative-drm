@@ -1443,6 +1443,58 @@ visible. Two components are known:
   latch record (`dumpsys SurfaceFlinger --latency`), which is the only clock in the
   system known to be the panel's.
 
+### 9.9 The lead sweep: an instrument that lied twice, and a dead band
+
+§9.8 left the remaining doubling unexplained and blamed the grid's source
+(`choreographer-deadline`, not the latch). That is still true, but it was not the
+whole story, and finding the rest needed the *panel's* clock — so the sweep the
+report called for was built. Two things then went wrong before anything was learned.
+
+**Instrument bug 1: `--latency` is a rolling buffer, not a log.** It returns the last
+127 latches — about 1.2 s at 105/s. Sampling it four times inside that window
+re-reads the same latches with an arbitrary overlap, so a "4-sample window" is one
+window counted several times. The first sweep was therefore noise: 2 ms scored better
+than 3 ms and 4 ms scored worse than both, with no pattern. Fixed by accumulating
+**unique timestamps** across many samples into one continuous stream, and clearing
+with `--latency-clear` before each arm.
+
+**Instrument bug 2: one row per buffer is a sentinel.** Exactly one row is the frame
+still pending, and SurfaceFlinger writes `INT64_MAX` into its present column. One
+such row adds a 292-year "interval": every span-derived number read `0.0/s` and the
+`doubled` statistic was computed over a polluted set. Fixed by rejecting anything
+`>= 2^62`.
+
+With both fixed, arms became reproducible — the same lead three times in a row read
+0.0 %, 0.0 %, 0.0 % at n≈1150 each — and the sweep then produced something a rule
+could not have guessed:
+
+```text
+lead     100us  500us  1000us  2000us  3000us  4000us  5000us  6000us  7000us
+doubled   0.0%   0.0%    0.0%    0.0%    3.7%   17.3%    0.2%   0.0%    0.0%
+latches   121.1  121.1   121.0   120.9   116.8   103.2   120.9  121.1   121.1
+```
+
+**A dead band at ~0.48 of a period**, reproducible (17.3 %, 17.9 %, 18.6 % on three
+separate arms at 4 ms) and 24 pp wide in outcome. Both sides are clean. The rule's
+first default was `period / 2` — *the middle of the band* — so a rule that looked
+obviously right measured 19-24 % doubled latches. `period / 8` is now the default:
+it sits at 1.03 ms at 120 Hz, clear of the band at every refresh rate a handheld
+reports, and it has the most margin to either edge.
+
+**Two claims from §9.8 are withdrawn on this evidence:**
+
+- *"The lead must clear the request spacing."* Contradicted: 1 ms of lead with a
+  5.4 ms request spacing reads 0.0 %. The spacing is no longer consulted at all, and
+  the EWMA field it needed is gone.
+- *"The far side of the band is better because a short lead costs a period of
+  latency."* Not measurable: `present - posted` read 13.2-15.1 ms across every arm,
+  including two arms of the *same* lead (13.6 and 15.1), so the spread is
+  arm-to-arm noise. Latency does not choose between the regions.
+
+What is **not** claimed: the mechanism. Nothing here explains why a publish 4 ms
+before the grid anchor should lose its vsync while 1 ms does not. The number is
+measured, the window is measured, and the mechanism is an open question in §13.
+
 ---
 
 ## 10. What this does not buy
@@ -1503,3 +1555,11 @@ visible. Two components are known:
    queue on the same dma-buf. Expectation is yes — it is what any app-drawn buffer
    is — but it is the one hardware-level assumption in the design, and the first
    engaged frame in E5 is its test.
+4. **Why is there a dead band at ~0.48 of a period?** (§9.9.) A publish 4 ms before
+   the grid anchor loses its vsync 17-19 % of the time; 1 ms and 6 ms lose it never.
+   Two clean regions either side of a bad one is the signature of aliasing against a
+   second clock, and the grid's anchor is a Choreographer *deadline* rather than the
+   panel's latch — so the likeliest answer is that the two are offset by roughly that
+   amount and the band is where the publish window straddles the offset. Settling it
+   needs the anchor compared against `--latency`'s present column directly, which
+   would also let the lead be *derived* instead of swept.
