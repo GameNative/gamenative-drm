@@ -163,7 +163,7 @@ nine, plus the two the route adds.
 | `LsfgConfig` | `GNL1` | shim → daemon | once per swapchain, plus on change | **out of scope, not removed** | only a generating session asks for it, and a generating session never engages (§3.4, §7.2) |
 | `PresentMark` | `GNPM` | shim → daemon | per frame | **removed** | it exists to tell the daemon which ticket a *compositor* commit belongs to; on this route there is no compositor commit |
 | `FrameAcquired` | `GNAQ` | shim → daemon | per frame | **removed** | `{count, generated}` is cumulative (`wire.rs:583`) |
-| `PresentDone` | `GNPD` | daemon → shim | per transaction, `CAP_PRESENT_ID` only | **removed** | its answer is derivable from `BufferReleased` |
+| `PresentDone` | `GNPD` | daemon → shim | per transaction, `CAP_PRESENT_ID` only | **kept, then removable in E6** | `publish_direct` must feed the latch report, or `vkWaitForPresentKHR` falls to the grace path (§7.3) |
 | **`RouteNote`** | `GNR1` | daemon → shim | on subscribe, on change | **added** | the shim has to learn which way its frames are going |
 | **`PresentRequest`** | `GNPR` | shim → daemon | per frame, +1 fd | **added** | the only way to ask for a publish |
 
@@ -193,11 +193,16 @@ the three messages it removes.
   calls `notify_frame_published` once per produced frame (`gndrm-android/src/lib.rs:317`).
   A ring needs a rate, not a per-frame message, so a periodic report carries the same
   information.
-- **`PresentDone` (`GNPD`).** It reports the latch time of the transaction carrying a
-  present id, and it is what answers `vkWaitForPresentKHR` for a guest that chains
-  ids (`present.rs:418`). `BufferReleased` already carries `latch_ns` and the ticket
-  (`asc.rs:879`), and `PresentRequest` carries the id, so the same answer is derivable
-  from a message that is sent anyway.
+- **`PresentDone` (`GNPD`) — last, and only after a rewiring.** It reports the latch
+  time of the transaction carrying a present id, and it is what answers
+  `vkWaitForPresentKHR` for a guest that chains ids (`present.rs:418`).
+  `BufferReleased` already carries `latch_ns` and the ticket (`asc.rs:879`), and
+  `PresentRequest` carries the id, so the answer is derivable from a message that is
+  sent anyway — but **not yet**. On the direct route the latch report has to keep
+  working through `publish_direct`'s own completion (§7.3), and the removal is only
+  safe once the wait has been rewired to the release ticket and measured. Order in
+  E6: rewire, verify `waitans=` still reports `commit`/`fb` rather than `grace`,
+  then delete.
 
 All three belong to E6 in `PLAN.md`, not to the first ship. The route works with them
 still flowing; deleting them is the payoff in complexity, and doing it early turns a
@@ -381,10 +386,20 @@ payload and the daemon in `jniLibs`, and the two ship apart.
 
 ### 7.2 Engagement: gamescope's own verdict
 
-The daemon holds one enum, `Route::{Composited, Direct}`, starting at `Composited`.
-It changes on evidence produced where the commit is already being resolved — inside
-`AscPresenter::publish` (`asc.rs:1699`), which holds the pool, the plane state and
-the last publish:
+The daemon holds one enum, `Route::{Composited, Switching, Direct}`, starting at
+`Composited`. It changes on evidence produced where the commit is already being
+resolved — inside `AscPresenter::publish` (`asc.rs:1699`), which holds the pool, the
+plane state and the last publish.
+
+**`Switching` is not optional, and it is the state a two-state design gets wrong.**
+Engaging cannot be instantaneous: the shim only stops committing after it has received
+`RouteNote` (§7.1), which is asynchronous. A design that goes straight from
+`Composited` to `Direct` compares every ensuing commit against `last_direct` — and
+`last_direct` is only set by the first `PresentRequest`. The pool rotates, so the very
+next commit names a *different* pool inode, fails that comparison, and disarms the
+route two frames after engaging it. Every session, every time.
+
+So the rule is by **provenance, not identity**, until the switch completes:
 
 ```
 on publish(fb, plane, ino, ...):
@@ -394,14 +409,44 @@ on publish(fb, plane, ino, ...):
         if resolved.is_some()                       # the guest's own buffer
            and no cursor plane in this commit       # nothing on top of it
            and not lsfg_pacing()                    # the generator owns the layer
-        then engage Direct                          # one-way, logged once
+        then route = Switching                      # one-way, logged once
+             switch_deadline = now + ROUTE_SWITCH_MAX
+             direct_crtc = plane's crtc rect        # see §7.3
         present as today                            # the commit is still shown
+
+    elif route == Switching:
+        if resolved.is_none()
+        then route = Composited                     # gamescope had something to show
+        present as today                            # always present while switching
 
     else:  # Direct
         if resolved.is_some() and ino == last_direct
         then present nothing                        # gamescope re-committed what is up
-        else disengage to Composited and present it  # gamescope has something to show
+        else route = Composited                     # anything else: the compositor's turn
+             present it                             # one-way for the session
+
+on PresentRequest served:
+    if route == Composited
+    then refuse it                                  # RouteNote(1) was revoked; §7.4 falls back
+    route = Direct
+    last_direct = ino
+
+every tick:
+    if route == Switching and now > switch_deadline
+    then route = Composited                         # the shim never switched; logged once
 ```
+
+`ROUTE_SWITCH_MAX` is 500 ms — the same order as `RELEASE_WATCH_MAX` (`asc.rs:820`),
+i.e. sixty frame periods at a 120 Hz panel. A failed switch costs those frames at
+today's behaviour and nothing worse; the alternative (present nothing while switching)
+would freeze the panel for a shim that never switches.
+
+**What `Switching` presents while it waits.** gamescope's commit, exactly as today. It
+is the same content — the guest's own buffer — so a frame that is both committed by
+gamescope and then requested directly publishes the same pixels twice. One extra
+binder transaction, no visible effect, and it stops the moment the shim switches.
+Suppressing instead would be the tempting optimisation and is the wrong trade: it
+turns "the shim did not switch" from a slow session into a black screen.
 
 Three properties follow, and they are the reason for choosing this over a
 configured route:
@@ -422,6 +467,17 @@ configured route:
   non-pool framebuffer, presents it once and leaves the route. No re-engagement for
   that session: a session that needed the compositor once will need it again, and
   flapping per frame is worse than either route alone.
+
+**Two guests, one presenter.** `AscPresenter` sees `ino` and the pool, not the surface
+a commit came from — so the route cannot tell one guest's buffer from another's. In a
+session with two `SHIM` clients (a launcher plus a game), the second guest's commit
+resolves to a pool inode that is not `last_direct`, which is precisely the condition
+that disarms. The session therefore falls back to the composited route for the rest of
+its life. That is the correct outcome — the direct route is defined for one
+full-screen surface — but it is a behaviour change for such a session and it belongs
+in the release note rather than in a bug report. A per-surface route would need the
+surface identity on the commit, which the presenter does not have today; that is the
+extension if two-guest sessions ever matter.
 
 The cursor is the one term worth spelling out, because A55 makes it subtle: with
 `cv_drm_cursor_plane` on, a cursor rides its own plane and the *primary*
@@ -452,10 +508,31 @@ refuses by doing nothing, exactly like `publish_cursor`'s default
 (`lib.rs:481`–`489`). **`gndrm-daemon` stays Android-free**: the trait lives there,
 the `HardwareBuffer` implementation lives in `gndrm-android`.
 
-`AscPresenter::publish_direct` = resolve the ino, build the dst rect from the mode
-and the window, one `ASurfaceTransaction_setBuffer` + `apply`, then
-`watch_release(ino, ticket, fence, 0)`. It reuses `publish`'s rect and logging
-rather than copying them, and sets `last_direct = Some(ino)`.
+`AscPresenter::publish_direct` = resolve the ino, build the dst rect, one
+`ASurfaceTransaction_setBuffer` + `apply`, arm the completion that feeds the latch
+report (below), then `watch_release(ino, ticket, fence, 0)`. It reuses `publish`'s
+rect arithmetic and logging rather than copying them, and sets
+`last_direct = Some(ino)`.
+
+**The rect is not the mode-window fit.** `layer_rect` takes three inputs —
+`(crtc rect, mode, window)` (`scanout.rs:64`) — and the first one is the box the
+buffer occupies *in mode pixels*, which is the plane's `crtc_x/y/w/h` from the commit
+that engaged. For a guest rendering 720p into an 800p mode, gamescope had already
+placed that buffer with a plane scale; computing the rect from mode and window alone
+would publish the buffer into the wrong box, at the wrong scale. So the engaging
+commit stashes `direct_crtc` (§7.2), and `publish_direct` passes it to `layer_rect`
+unchanged. The rect is stable for the session: the guest's swapchain extent does not
+change under it, and a change re-enters `Switching` through the ordinary commit path.
+
+**The latch report still has to be produced.** `PresentDone` is not a compositor
+artefact — it is queued by the presenter's own completion callback (`asc.rs:644`,
+`note_present_done`), keyed on the present id the frame carried. `publish_direct` is
+handed the same `id` on `PresentRequest`, so it must feed that same callback on its
+own transaction's completion; otherwise `vkWaitForPresentKHR` has nothing to answer
+with on this route and falls to the two-period grace (`present.rs:418`) — a 16.7 ms
+stall per wait at 120 Hz. §3.2 therefore overstates the case: `PresentDone` is not
+*removed* by this route, it is kept working by it, and its removal is E6's job after
+the wait is rewired to the release ticket.
 
 The serve loop dispatches it next to `PresentMark::decode` (`asc.rs:3265`), before
 the allocator fallthrough.
@@ -503,6 +580,13 @@ or an unpooled inode, the frame takes the existing wl path. A failure of the dir
 route degrades to gamescope, never to a dropped frame. Each fallback is counted and
 logged once.
 
+**A refused `PresentRequest` is a fallback, not an error.** The daemon's route is
+authoritative and the shim's flag lags it: when the daemon disengages it pushes
+`RouteNote(0)`, but frames already queued can arrive as `PresentRequest` first. The
+daemon refuses those (§7.2) and the shim commits that frame through the wl path
+instead — the same per-frame fallback as a send error, and the reason it must exist
+before the route ever engages.
+
 The wl path stays in the binary — it is the route every other session uses.
 
 ### 7.5 Pacing and release
@@ -527,22 +611,33 @@ which is the strongest back-pressure the stack can express.
   session start
        |
        v
-  Route::Composited  <----------------------------------+
-   ICD: wl commit (unchanged)                            |
-   gamescope: paint                                      |
-        |                                                |
-        |  commit whose primary FB is a pool inode,      |
-        |  no cursor plane, no generated frame           |
-        v                                                |
-  Route::Direct                                          |
-   daemon: RouteNote(1) -> ICD sends PresentRequest      |
-   daemon: publish_direct + watch_release                |
-   gamescope: no commits, no paint                       |
-        |                                                |
-        |  commit whose primary FB is NOT a pool inode   |
-        +------------------------------------------------+
+  Route::Composited  <----------------------------------------+
+   ICD: wl commit (unchanged)                                  |
+   gamescope: paint                                            |
+        |                                                      |
+        |  commit whose primary FB is a pool inode,            |
+        |  no cursor plane, no generated frame                 |
+        v                                                      |
+  Route::Switching                                             |
+   daemon: RouteNote(1) pushed to the shim                     |
+   present EVERY commit as today, whatever its ino             |
+   bound: ROUTE_SWITCH_MAX = 500 ms, or a non-pool commit      |
+        |                          |                          |
+        | first PresentRequest     | deadline, or a           |
+        | served                   | non-pool commit          |
+        v                          +--------------------------+
+  Route::Direct                                               |
+   daemon: publish_direct + watch_release + latch report      |
+   gamescope: no commits, no paint                            |
+        |                                                     |
+        |  any commit that is not the last direct ino          |
+        +-----------------------------------------------------+
            (once per session: presented, then never re-engaged)
 ```
+
+Two transitions are the ones a two-state design gets wrong, and both are drawn:
+`Composited → Switching` (not straight to `Direct`), and `Switching → Composited` on a
+deadline (the shim may never honour `RouteNote`).
 
 ---
 
@@ -555,7 +650,9 @@ are **ungated**, like `gndrm-daemon: commit #N` (`commit.rs:201`).
 
 | symptom | cause | line | recovery |
 |---|---|---|---|
-| black screen, guest still rendering | engaged, but `publish_direct` never reached the presenter | `direct: engaged but no publish (#N)` | disengage on 500 ms timeout |
+| route engages then reverts within a frame or two | `Switching` missing, or `last_direct` used before the switch completed | `direct: engaged` immediately followed by `direct: disengaged` | the state machine in §7.2 — this is the bug a two-state design has |
+| route engages, nothing changes, frames still composite | the shim never honoured `RouteNote` | `direct: switching timed out after 500 ms` | automatic: back to `Composited`, one-way |
+| black screen, guest still rendering | `Direct`, but `publish_direct` never reached the presenter | `direct: engaged but no publish (#N)` | disengage on 500 ms timeout |
 | one frozen frame | published, release note never came | `direct: release watch expired ino=` | slot watchdog, 500 ms |
 | soft or blurred output | engaged in a session gamescope would have scaled | `direct: published 1280x720 into mode 1920x1080` | disengage on rect mismatch |
 | effect silently missing | engaged while gamescope had work | `direct: commit fb= not pooled, disengaging` | automatic, one-way |
@@ -586,6 +683,10 @@ acquire, the second submit.
 **Headline: 0.9–1.2 points of 8-core CPU, 3–5 % of the session, 0.6–0.8 ms of the
 8.33 ms period.** Against the stack it deletes it is −50 to −65 % of the display
 path's own CPU per frame.
+
+`Switching` does not change these numbers: it lasts a few frames, presents what the
+composited route presents anyway, and is bounded at 500 ms, so its cost is a constant
+of the session rather than a rate.
 
 All of it is **modelled** from two measured inputs, with one unknown: how much of
 the daemon's 3.7 pp is emulation rather than publish. E0 in `PLAN.md` measures that
@@ -630,7 +731,9 @@ with two `/proc` snapshots and no build, and closes the range to ±0.2 pts.
 - Changing the pool's depth, layout or ownership.
 - Changing the cap. `GameNativeDrm.nativeSetFpsLimit` (`:152`) is untouched.
 - Any app-side setting, JNI entry point or container option. **The route has no
-  user-visible surface at all.**
+  user-visible surface at all.** The one app-side knob is a compile-time constant
+  (`FORCE_ROUTE_COMPOSITED`, `PLAN.md` E3) that exists only to build a control arm —
+  it is not a setting, is never read at runtime, and ships in no product build.
 - Anything that requires a gamescope patch. This design needs none — so it does not
   consume the `0052` patch slot and does not make the payload incompatible with a
   stock gamescope build.

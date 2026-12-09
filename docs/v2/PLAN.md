@@ -154,18 +154,40 @@ impl, and the engagement test in `publish`).
    that closes the fence (mirroring `publish_cursor`'s default, `lib.rs:481`–`489`).
    **`gndrm-daemon` stays Android-free**: the trait lives there, the
    `HardwareBuffer` implementation lives in `gndrm-android`.
-2. `AscPresenter::publish_direct` = resolve ino (`pool.resolve`), build the rect from
-   mode and window (`scanout::layer_rect`), one `ASurfaceTransaction_setBuffer` +
-   `apply`, then `watch_release(ino, ticket, fence, 0)`. Reuse the existing `publish`
-   body's rect and logging, not a copy. Sets `last_direct = Some(ino)`.
+2. `AscPresenter::publish_direct` = resolve ino (`pool.resolve`), build the rect with
+   `scanout::layer_rect(direct_crtc, mode, window)`, one
+   `ASurfaceTransaction_setBuffer` + `apply`, arm the completion that queues
+   `note_present_done(id, latch_ns)`, then `watch_release(ino, ticket, fence, 0)`.
+   Reuse the existing `publish` body's rect arithmetic and logging, not a copy. Sets
+   `last_direct = Some(ino)`.
+   - **`direct_crtc` is not optional.** `layer_rect`'s first argument is the plane's
+     `crtc_x/y/w/h` in mode pixels (`scanout.rs:64`), not the mode. A guest rendering
+     720p into an 800p mode reaches scan-out with a plane scale; a rect computed from
+     mode and window alone publishes the buffer into the wrong box at the wrong
+     scale. Stash the engaging commit's plane rect in step 4 and pass it through.
+   - **The latch report is load-bearing.** `PresentDone` is queued by the presenter's
+     own completion (`asc.rs:644`), not by the compositor. Without it
+     `vkWaitForPresentKHR` falls to the two-period grace (`present.rs:418`), i.e. a
+     16.7 ms stall per wait at 120 Hz. `PresentRequest` already carries `id`.
 3. Serve-loop dispatch next to `PresentMark::decode` (`asc.rs:3265`), before the
    allocator fallthrough.
-4. **The engagement rule**, in `AscPresenter::publish` where `pool.resolve(ino)`
-   already happens (`asc.rs:1831`): engage `Direct` on the first commit that
-   resolves to a pool inode **and** carries no cursor plane **and** has no generated
-   frame in flight; disengage when, on `Direct`, a commit resolves to something other
-   than `last_direct`. Both transitions logged once, ungated. Full rules:
-   `DESIGN.md` §7.2.
+4. **The engagement rule — three states, not two.** `Route::{Composited, Switching,
+   Direct}` in `AscPresenter::publish`, where `pool.resolve(ino)` already happens
+   (`asc.rs:1831`). `Switching` is required because the shim only stops committing
+   after `RouteNote` arrives asynchronously: going straight to `Direct` compares each
+   commit against `last_direct`, which the first `PresentRequest` has not yet set, and
+   the rotating pool makes the very next commit name a different inode — the route
+   disarms itself two frames after engaging. So:
+   - `Composited` + a commit resolving to a pool inode, no cursor plane, no
+     `lsfg_pacing()` → `Switching`, stash `direct_crtc`, arm
+     `ROUTE_SWITCH_MAX = 500 ms`; present as today.
+   - `Switching` + any commit → **present it**, always, whatever its ino (suppressing
+     here would turn "the shim never switched" into a black screen); a non-pool
+     commit or the deadline returns to `Composited`.
+   - first `PresentRequest` served → `Direct`, `last_direct = ino`.
+   - `Direct` + a commit resolving to `last_direct` → present nothing; any other →
+     `Composited`, present once, one-way for the session.
+   Every transition logged once, ungated. Full rules: `DESIGN.md` §7.2.
 5. While `Direct`, `ioctl_atomic` for a non-test commit **always returns the flip
    event and never an error** (`DRMBackend.cpp:4718` hangs on a refusal), and
    presents nothing when the commit resolves to `last_direct`; otherwise it presents
@@ -177,28 +199,38 @@ impl, and the engagement test in `publish`).
 **Gate.**
 - `cargo test` in `gndrm-daemon` (host, no Android), one test per rule: a fake
   `Presenter` records `publish_direct`; a `PresentRequest` repeating a served ticket
-  publishes nothing and closes its fence; a commit resolving to a pool inode engages;
-  a commit that does not, never engages; a cursor-plane commit does not engage; on
-  `Direct`, a commit naming `last_direct` presents nothing **but still returns a
-  flip**; a commit naming anything else presents once and leaves the device on
-  `Composited`. The "always returns a flip" case is the one that hangs a session if
-  it is wrong — assert it for every branch.
+  publishes nothing and closes its fence; a commit resolving to a pool inode enters
+  `Switching`; **a second pool commit while `Switching` still presents and stays in
+  `Switching`** — the regression a two-state design ships; a `PresentRequest` moves
+  `Switching → Direct`; `Switching` past its deadline returns to `Composited`; a
+  non-pool commit while `Switching` returns to `Composited`; on `Direct`, a commit
+  naming `last_direct` presents nothing **but still returns a flip**; a commit naming
+  anything else presents once and leaves the device on `Composited`. The "always
+  returns a flip" case is the one that hangs a session if it is wrong — assert it for
+  every branch of all three states.
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
-- On device, before E4 lands: the ICD still takes the wl path, the route may engage
-  (the daemon sees gamescope scanning out a pool buffer) but `PresentRequest` never
-  arrives, and the session is otherwise unchanged. This is the state that proves the
-  inference without changing what anyone sees.
+- On device, before E4 lands: the ICD still takes the wl path, the route engages and
+  **times out after 500 ms** (no `PresentRequest` exists yet), and the session is
+  otherwise unchanged. That is the intended state for this step: it proves the
+  inference *and* the timeout, in one run, with nothing user-visible changed.
 
-**Risk.** Three: a refusal hangs the compositor; a commit dropped as "redundant"
-freezes the panel on an old buffer; and the route engaging in a session that does
-need the compositor. Mitigated by the fact that engagement requires a positive fact
-(gamescope scanned out a pool buffer) rather than an absence, and by disengaging on
-the first contrary commit. **Ship it engage-capable but with `PresentRequest` unserved**
-— i.e. inference on, publish off — so a regression in the inference is visible as a
-wrong log line rather than a wrong frame.
+**Risk.** Four: a refusal hangs the compositor; a commit dropped as "redundant"
+freezes the panel on an old buffer; the route engaging in a session that does need the
+compositor; and `Switching` being omitted or exited too eagerly, which is the
+two-frame disarm described above. Mitigated by engagement requiring a positive fact
+(gamescope scanned out a pool buffer) rather than an absence, by `Switching` presenting
+everything while it waits, and by disengaging on the first contrary commit.
 
-**Revert.** `GNDRM_DIRECT=0` (diagnostic, see E5) forces `Composited` for the whole
-session; a build that never engages is the old code plus an idle message handler.
+**Ship it engage-capable but with `PresentRequest` unserved** — inference on, publish
+off — so a regression in the inference shows as a wrong log line rather than a wrong
+frame.
+
+**Revert.** A **compile-time** constant, `FORCE_ROUTE_COMPOSITED`, which pins the
+state machine at `Composited` and never pushes `RouteNote(1)`. It cannot be an
+environment variable: the daemon runs inside `app.gamenative`, and no container
+`GNDRM_LOG_*`-style env reaches it (that is why §8 of `DESIGN.md` makes the daemon's
+log lines ungated). Two APKs from the same source, differing in that one constant, are
+also what E5's control arm uses.
 
 ---
 
@@ -213,7 +245,10 @@ inode is pooled: `present_direct(sc, slot, idx)` → send `GNPR` with the slot's
 and return. It enters the same in-flight/queue discipline `present_fifo` uses
 (`proxy.rs:3850`), so the park still happens in the present worker (`proxy.rs:8984`)
 and the acquire side is unchanged. On any failure — send error, route not direct, ino
-not pooled — fall through to the existing dispatch for that frame.
+not pooled, or a `PresentRequest` the daemon refused — fall through to the existing
+dispatch for that frame. The refusal path matters from the first day the route can
+engage: the daemon disengages before the shim learns of it, so a frame already queued
+as `GNPR` must degrade to the wl commit rather than be dropped.
 
 **The wl path stays.** Both routes live in the binary; the direct one is a branch.
 
@@ -221,8 +256,9 @@ not pooled — fall through to the existing dispatch for that frame.
 - `cargo test -p adrenotools_gamescope` — the existing swapchain tests must pass
   unchanged; add one that a direct present with an unpooled ino falls back to the wl
   path rather than dropping the frame.
-- On device with the route forced to `Composited` by `GNDRM_DIRECT=0`: identical to
-  today's session.
+- On device with the app built `FORCE_ROUTE_COMPOSITED` (E3's revert constant): no
+  `RouteNote(1)` is ever pushed, the shim never switches, and the session is identical
+  to today's.
 - On device with the route engaged: `proxy commit:` lines stop, the new
   `proxy direct:` line counts per second, and `wl_buffer.release` disappears from the
   census while `presented/s` still reads 120.
@@ -236,18 +272,26 @@ force a missing note and watch the session recover.
 
 ## E5 — the A/B gate
 
-**This step decides whether E6 happens.** It is a measurement, not a feature: the
-arms differ only by `GNDRM_DIRECT`, which exists as a **diagnostic** env var — the
-same class as `GNDRM_LOG_*`, documented as diagnostic-only, never surfaced in the app
-and never a container option.
+**This step decides whether E6 happens.** It is a measurement, not a feature.
 
-Two control arms, because one is not enough:
+**The arms are two APKs, not two settings.** The daemon runs inside
+`app.gamenative`, so no container env var and no per-session setting can reach it —
+that is the same fact that makes `DESIGN.md` §8's daemon log lines ungated. So the
+control is the compile-time constant from E3: the **same source**, two builds, one of
+them arriving at `Route::Composited` and never pushing `RouteNote(1)`. The ICD binary
+is byte-identical across both arms, and it cannot take the direct branch in the
+control because the note never arrives. That is what makes the arms comparable: the
+only difference is which route the daemon chose.
 
 | arm | how it is produced | what it proves |
 |---|---|---|
-| **direct** | a plain 1:1 session, route engages | the thing being measured |
-| **composited, same session** | `GNDRM_DIRECT=0` | the baseline, with everything else identical |
-| **composited by nature** | a scaled or effect session | that the inference refuses when it should |
+| **direct** | plain 1:1 session, route engages; shim switches | the thing being measured |
+| **control** | the same commit built with `FORCE_ROUTE_COMPOSITED` | the baseline, everything else identical, including the ICD |
+| **refused by nature** | a scaled or effect session on the *direct* build | that the inference refuses when it should — no build needed |
+
+**Same payload, same APK version string, same device, same room and save.** A rebuild
+between the arms makes the build the variable; if the two APKs differ in anything but
+the constant, say the pair is unmatched and do not publish the delta.
 
 Adjacent pair, plateau-gated, same room and save, 240 s each at the 120 cap, on
 battery if the question is power and on the charger with a fixed order and 3
@@ -271,6 +315,13 @@ Measure, in this order:
    windowed dialog raised mid-session (must disengage once and appear, `DESIGN.md`
    §7.2); a cursor in mouse mode (must stay composited); suspend and resume.
 
+One more reading the arms must produce, because the estimate depends on it and nothing
+else measures it: **the number of frames presented twice during `Switching`.** The
+state deliberately presents gamescope's commit and then the daemon's direct publish for
+the same content, so a switch that never completes would show as a steady duplicate
+rate rather than as a fault. Expect it to be a handful per session; a rate that grows
+across the window means the shim is not honouring `RouteNote`.
+
 **Decision rule, written before the run:**
 
 - ≥ 0.6 pts of 8 cores and identical frame counts → E6 proceeds.
@@ -285,23 +336,44 @@ Measure, in this order:
 **Only after E5 passes.** Nothing here is required for the route to work; it is the
 payoff in complexity, not in CPU.
 
-On the direct route, `PresentMark` and `FrameAcquired` are subsumed by
-`PresentRequest` (`DESIGN.md` §7.1):
+Three changes, and **the order between them is not free** — the third can break
+`vkWaitForPresentKHR` if it lands before the first.
 
-- `scanout.rs` no longer sends `PresentMark` on the direct route (`:662`);
-- `FrameAcquired` (`:641`) becomes a periodic counter instead of a per-frame message
-  — it is a cumulative `{count, generated}`, so a rate is enough;
-- the daemon's `note_present_mark` / `note_produced` stay for the composited route.
+**6a — `PresentMark` retires from the direct route** (`scanout.rs:662` stops sending it
+there). It is subsumed by `PresentRequest` (`DESIGN.md` §7.1). Keep the message: both
+routes ship in one binary and the composited route still needs it.
 
-**Do not** remove the messages. Both routes ship in one binary and the composited
-route needs them.
+**6b — `FrameAcquired` becomes periodic** (`scanout.rs:641`). It is a cumulative
+`{count, generated}`, so a rate carries the same information as a per-frame message;
+the app's frame ring (`note_produced` → `notify_frame_published`,
+`gndrm-android/src/lib.rs:317`) consumes deltas, not messages.
+
+**6c — `PresentDone` is rewired, then removed — in that order.**
+1. **Rewire first.** Teach the shim's present-wait path to answer from the release
+   ticket (`scanout.rs:915`, `take_released_ticket`) instead of from
+   `note_present_done` (`asc.rs:644`). Both carry the ticket and `latch_ns`
+   (`asc.rs:879`), so the wait's answer is the same fact from a message already sent.
+2. **Verify before deleting.** In the census, `waitans=` must still report
+   `commit`/`fb` for the great majority of waits. If it drifts toward
+   `grace`/`release`, the rewire is wrong: `grace` at 120 Hz is a two-period fallback
+   (`present.rs:418`), i.e. a 16.7 ms stall per wait, and it would look like a
+   rendering problem rather than a protocol one.
+3. **Then delete** the `PresentDone` send and the `CAP_PRESENT_ID` bit. Not before —
+   on the direct route `publish_direct` is what produces the latch report
+   (`DESIGN.md` §7.3), so removing the message while the wait still depends on it turns
+   every present-wait into the grace path.
+
+**Do not** remove any of the three messages from the *composited* route. Both routes
+ship in one binary.
 
 **Gate.** The census on the direct route reads the same presented rate with `notes=`
-reduced; the composited route is byte-identical in behaviour.
+reduced; `waitans=` after 6c shows the same `commit`/`fb` split as before it; the
+composited route is byte-identical in behaviour.
 
-**Risk.** The pairing key changes: today a release is paired by `ticket` from
-`PresentMark`, tomorrow by `ticket` from `PresentRequest`. Same value, same source —
-verify it in the log (`notelag=` buckets unchanged).
+**Risk.** The pairing key moves from `PresentMark`'s ticket to `PresentRequest`'s.
+Same value, same source (`TICKET_SEQ`, `proxy.rs:2651`) — verify it in the log
+(`notelag=` buckets unchanged), and treat a shift in `notelag` or `waitans` as a
+regression rather than noise.
 
 ---
 
