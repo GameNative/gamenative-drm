@@ -1443,57 +1443,89 @@ visible. Two components are known:
   latch record (`dumpsys SurfaceFlinger --latency`), which is the only clock in the
   system known to be the panel's.
 
-### 9.9 The lead sweep: an instrument that lied twice, and a dead band
+### 9.9 The lead sweep: two instrument bugs, a moving band, and what survived
 
-§9.8 left the remaining doubling unexplained and blamed the grid's source
-(`choreographer-deadline`, not the latch). That is still true, but it was not the
-whole story, and finding the rest needed the *panel's* clock — so the sweep the
-report called for was built. Two things then went wrong before anything was learned.
+§9.8 left the remaining doubling unexplained and guessed at the grid's source. Finding
+the rest needed the *panel's* clock, so the sweep was built. Four things came out of it,
+and the last two are corrections of the first two.
 
-**Instrument bug 1: `--latency` is a rolling buffer, not a log.** It returns the last
-127 latches — about 1.2 s at 105/s. Sampling it four times inside that window
-re-reads the same latches with an arbitrary overlap, so a "4-sample window" is one
-window counted several times. The first sweep was therefore noise: 2 ms scored better
-than 3 ms and 4 ms scored worse than both, with no pattern. Fixed by accumulating
-**unique timestamps** across many samples into one continuous stream, and clearing
-with `--latency-clear` before each arm.
+**Instrument bug 1: `--latency` is a rolling buffer, not a log.** It returns the last 127
+latches — about 1.2 s at 105/s. Sampling it four times inside that window re-reads the
+same latches with an arbitrary overlap, so the first sweep was noise: 2 ms scored better
+than 3 ms and 4 ms worse than both, with no pattern. Fixed by accumulating **unique
+timestamps** across many samples into one stream, and clearing per arm.
 
-**Instrument bug 2: one row per buffer is a sentinel.** Exactly one row is the frame
-still pending, and SurfaceFlinger writes `INT64_MAX` into its present column. One
-such row adds a 292-year "interval": every span-derived number read `0.0/s` and the
-`doubled` statistic was computed over a polluted set. Fixed by rejecting anything
+**Instrument bug 2: one row per buffer is a sentinel.** Exactly one row is the frame still
+pending, and SurfaceFlinger writes `INT64_MAX` in its present column. One such row adds a
+292-year "interval": every span-derived number read `0.0/s`. Fixed by rejecting anything
 `>= 2^62`.
 
-With both fixed, arms became reproducible — the same lead three times in a row read
-0.0 %, 0.0 %, 0.0 % at n≈1150 each — and the sweep then produced something a rule
-could not have guessed:
+With both fixed, arms reproduced within a session (one lead three times: 0.0 %, 0.0 %,
+0.0 %, n≈1150 each), and a first sweep produced a clean-looking picture:
 
 ```text
-lead     100us  500us  1000us  2000us  3000us  4000us  5000us  6000us  7000us
-doubled   0.0%   0.0%    0.0%    0.0%    3.7%   17.3%    0.2%   0.0%    0.0%
-latches   121.1  121.1   121.0   120.9   116.8   103.2   120.9  121.1   121.1
+lead     1000us  2000us  3000us  4000us  5000us  6000us  7000us
+dbl(s1)   0.0%    0.0%    3.7%   17.3%    0.2%    0.0%    0.0%
 ```
 
-**A dead band at ~0.48 of a period**, reproducible (17.3 %, 17.9 %, 18.6 % on three
-separate arms at 4 ms) and 24 pp wide in outcome. Both sides are clean. The rule's
-first default was `period / 2` — *the middle of the band* — so a rule that looked
-obviously right measured 19-24 % doubled latches. `period / 8` is now the default:
-it sits at 1.03 ms at 120 Hz, clear of the band at every refresh rate a handheld
-reports, and it has the most margin to either edge.
+**Correction 1: the bad region is not fixed — it moves between sessions.** The next
+session measured `period / 8` (1.03 ms), the same lead that had been 0.0 %, at **21.0 %**;
+and 5.2 ms / 5.8 ms stayed clean in both:
 
-**Two claims from §9.8 are withdrawn on this evidence:**
+```text
+lead     1033us  5200us  5786us  1033us
+dbl(s2)   21.0%    3.3%    1.5%   17.7%
+```
 
-- *"The lead must clear the request spacing."* Contradicted: 1 ms of lead with a
-  5.4 ms request spacing reads 0.0 %. The spacing is no longer consulted at all, and
-  the EWMA field it needed is gone.
-- *"The far side of the band is better because a short lead costs a period of
-  latency."* Not measurable: `present - posted` read 13.2-15.1 ms across every arm,
-  including two arms of the *same* lead (13.6 and 15.1), so the spread is
-  arm-to-arm noise. Latency does not choose between the regions.
+So a rule built on avoiding a *fixed* band is worthless, and the `period / 8` default
+committed on session 1's evidence was wrong. It follows from the grid's anchor being a
+Choreographer **deadline** rather than the panel's latch: the offset between them changes,
+and a lead that only just precedes the anchor lands on the wrong side of the latch once it
+does.
 
-What is **not** claimed: the mechanism. Nothing here explains why a publish 4 ms
-before the grid anchor should lose its vsync while 1 ms does not. The number is
-measured, the window is measured, and the mechanism is an open question in §13.
+**Correction 2: what is stable is publishing early.** 5-7 ms of an 8.27 ms period was clean
+in *both* sessions, because a long lead means the frame is queued before the vsync whatever
+the anchor error is. The default is now **70 % of a period** (5.8 ms at 120 Hz, 11.7 ms at
+60 Hz).
+
+Two costs that argued against a long lead are measured and absent:
+
+- *Latency.* `present - posted` read 13.2-15.1 ms across every arm — including two arms of
+  the same lead (13.6 and 15.1) — so the spread is noise, not signal.
+- *Staleness.* The pace publishes the newest frame at the gate, so a frame that waits is
+  never the stale one.
+
+A third claim, withdrawn earlier and still withdrawn: that the lead must exceed the request
+spacing because the pace publishes on the first request after the gate. 1 ms of lead with a
+5.4 ms spacing reads 0.0 % in session 1. The spacing is not consulted.
+
+**Verified on the shipped rule.** The 70 % default was then measured on device against the
+panel's own latch record, two arms of each, interleaved, with the override cleared so the
+build's own rule was what ran:
+
+```text
+lead        doubled   cadence     arm
+default        0.0%   121.1/s     s3-a      (5.79 ms at an 8.27 ms period)
+4.0 ms        24.7%    97.1/s     s3-b      (the moving band, still there)
+default        0.0%   121.1/s     s3-c
+4.0 ms        23.7%    97.8/s     s3-d
+```
+
+Every panel latch gets a frame the rule can serve, at the panel's own 121/s, and the band
+this replaced costs a quarter of them.
+
+**The instrument needed a third correction to say that honestly.** An `adb shell` round trip
+over Wi-Fi costs ~5 s while the layer's buffer holds only ~1.05 s of latches, so consecutive
+samples do not overlap — the gaps *between* them are latches nobody saw, and treating them as
+intervals reported a "panel cadence" of 30/s for a panel running at 122/s. Statistics are now
+computed over contiguous runs only, with the unseen gaps counted separately. Any earlier
+figure that came from a multi-second gap is suspect for the same reason, including this
+section's own session-2 columns.
+
+**Not claimed: the mechanism.** Nothing here explains why any particular lead loses a vsync.
+The band's motion says the explanation is the deadline-vs-latch offset (§13.4), and the
+measurement that would settle it is the anchor compared against `--latency`'s present column
+directly — which would also let the lead be *derived* rather than swept.
 
 ---
 
@@ -1555,11 +1587,10 @@ measured, the window is measured, and the mechanism is an open question in §13.
    queue on the same dma-buf. Expectation is yes — it is what any app-drawn buffer
    is — but it is the one hardware-level assumption in the design, and the first
    engaged frame in E5 is its test.
-4. **Why is there a dead band at ~0.48 of a period?** (§9.9.) A publish 4 ms before
-   the grid anchor loses its vsync 17-19 % of the time; 1 ms and 6 ms lose it never.
-   Two clean regions either side of a bad one is the signature of aliasing against a
-   second clock, and the grid's anchor is a Choreographer *deadline* rather than the
-   panel's latch — so the likeliest answer is that the two are offset by roughly that
-   amount and the band is where the publish window straddles the offset. Settling it
-   needs the anchor compared against `--latency`'s present column directly, which
-   would also let the lead be *derived* instead of swept.
+4. **Why does the losing band of publish leads move between sessions?** (§9.9.) 1 ms of
+   lead measured 0.0 % in one session and 21 % in the next, while 5-8 ms was clean in
+   both. The band moving is the signature of a second clock: the grid's anchor is a
+   Choreographer *deadline*, not the panel's latch, and the offset between them drifts.
+   Settling it needs the anchor compared against `--latency`'s present column directly,
+   which would also let the lead be **derived** rather than swept — and would remove the
+   70 %-of-a-period heuristic this route currently ships.

@@ -71,34 +71,35 @@ pub enum Admit {
 
 /// How far ahead of a latch a publish must go out.
 ///
-/// **The measured picture, and it is not the one the first two rules assumed.**
-/// Swept on Odin 3 at 120 Hz with `dumpsys SurfaceFlinger --latency` (10 s per arm,
-/// 1150-1210 unique latches each, `--latency-clear` before every arm; see
-/// `DESIGN.md` §9.8 for the instrument's own bugs, which had to be fixed first):
+/// **The rule, and the two wrong ones it replaced.** Measured on Odin 3 at 120 Hz
+/// with `dumpsys SurfaceFlinger --latency` (10 s per arm, ~1150 unique latches
+/// each, cleared per arm):
 ///
 /// ```text
-/// lead     100us  500us  1000us  2000us  3000us  4000us  5000us  6000us  7000us
-/// doubled   0.0%   0.0%    0.0%    0.0%    3.7%   17.3%    0.2%   0.0%    0.0%
-/// latches   121.1  121.1   121.0   120.9   116.8   103.2   120.9  121.1   121.1
+/// lead     1000us  2000us  3000us  4000us  5000us  6000us  7000us
+/// dbl(s1)   0.0%    0.0%    3.7%   17.3%    0.2%    0.0%    0.0%
+/// dbl(s2)  21.0%      -       -       -      3.3%    1.5%      -
 /// ```
 ///
-/// Two clean regions and one bad one, centred on `0.48 * period` and reproducible
-/// (17.3 %, 17.9 %, 18.6 % on three separate arms at 4 ms). The first default was
-/// `period / 2` — the middle of it — which is why a rule that looked obviously
-/// right measured 19-24 % doubled latches on device.
+/// Session 1 made `period / 8` (1.03 ms) look perfect; session 2 measured the same
+/// lead at 21 %. So **the bad region moves between sessions** — which follows from
+/// the grid's anchor being a Choreographer *deadline*, not the panel's latch: the
+/// offset between the two changes, and a lead that only just precedes the anchor
+/// lands on the wrong side of the latch once it does.
 ///
-/// **The mechanism is not established.** What follows from the numbers is only
-/// where *not* to put the lead, so the rule stays at `period / 8`: it is in the
-/// near clean region at every refresh rate a handheld uses, and it has the most
-/// margin to the band on both sides (1.9 ms below it, 1.9 ms above at 120 Hz,
-/// against 1.2 ms for the far clean region). Display latency does not separate the
-/// two regions — `present - posted` read 13.6-15.1 ms across every arm, which is
-/// more arm-to-arm noise than signal.
+/// What is stable is the other end. Every session measured 5-7 ms clean, because a
+/// long lead means the frame is queued well before the vsync *whatever* the anchor
+/// error is. So the rule publishes early: **70 % of a period**, which is 5.8 ms at
+/// 120 Hz and 11.7 ms at 60 Hz.
 ///
-/// A second constraint that seemed obviously true — that the lead must exceed the
-/// request spacing, because the pace publishes on the first request after the gate
-/// — is **contradicted** by the same sweep: 1 ms of lead with a 5.4 ms request
-/// spacing reads 0.0 %. The spacing is therefore not consulted.
+/// The costs that argued against a long lead are both measured and absent:
+/// `present - posted` read 13.2-15.1 ms across every arm (including two arms of the
+/// same lead), so latency does not distinguish them; and a frame that waits at the
+/// gate is the newest one at the gate, so it is never stale.
+///
+/// A further claim, since withdrawn: that the lead must exceed the request spacing
+/// because the pace publishes on the first request after the gate. 1 ms of lead with
+/// a 5.4 ms spacing reads 0.0 % in session 1. The spacing is not consulted.
 #[must_use]
 pub fn lead_ns(period_ns: u64) -> u64 {
     if period_ns == 0 {
@@ -107,17 +108,7 @@ pub fn lead_ns(period_ns: u64) -> u64 {
     // Never so long that the gate would still be open when the latch it aims at
     // arrives: at worst the publish needs a moment to be composed.
     let ceiling = period_ns.saturating_sub(period_ns / 6).max(1_000_000);
-    let lead = (period_ns / 8).clamp(1_000_000, ceiling);
-    // Keep clear of the dead band. `period / 8` cannot land inside it at any
-    // refresh rate, but the guard is the reason a future tuning of the divisor
-    // cannot reintroduce the defect: 3 ms of lead — what a 4 ms request spacing
-    // used to produce — is the worst measured value.
-    let band_lo = period_ns * 36 / 100;
-    let band_hi = period_ns * 55 / 100;
-    if (band_lo..=band_hi).contains(&lead) {
-        return (period_ns * 70 / 100).clamp(1_000_000, ceiling);
-    }
-    lead
+    (period_ns * 70 / 100).clamp(1_000_000, ceiling)
 }
 
 /// The instant the next publish may go out.
@@ -340,7 +331,7 @@ mod tests {
     fn a_gate_lands_a_lead_before_the_next_latch() {
         // Anchored on 0, so the latches are 0, GRID, 2*GRID...
         let lead = lead_ns(GRID);
-        assert_eq!(lead, GRID / 8, "an eighth of a period when the spacing is unknown");
+        assert_eq!(lead, GRID * 70 / 100, "70 % of a period");
 
         // A request arriving with a lead still to spare catches this latch.
         assert_eq!(gate(0, GRID, Some((0, GRID))), GRID - lead);
@@ -384,33 +375,32 @@ mod tests {
     #[test]
     fn the_lead_does_not_depend_on_the_request_spacing() {
         let lead = lead_ns(GRID);
-        assert_eq!(lead, GRID / 8);
-        // Shorter than the 4.2-5.4 ms spacings this route actually sees, and still
-        // the measured-best region.
-        assert!(lead < 4_200_000);
+        assert_eq!(lead, GRID * 70 / 100);
+        // Longer than the 4.2-5.4 ms spacings this route actually sees, which is the
+        // point: the frame is queued before the vsync whatever the anchor error is.
+        assert!(lead > 5_400_000);
     }
 
-    /// The rule's third constraint, and the one a plausible-looking rule failed:
-    /// a lead inside the dead band misses the vsync it aimed at. Every spacing a
-    /// guest can plausibly produce must therefore land outside it.
+    /// The property that survived both sessions: the lead keeps the publish early,
+    /// in the far region, at every refresh rate a handheld reports.
+    ///
+    /// A *fixed* band cannot be asserted — session 1 measured 1 ms clean and session
+    /// 2 measured the same lead at 21 %, so the band moves with the grid anchor's
+    /// offset from the latch. What is stable is that 60-75 % of a period was clean in
+    /// both sessions.
     #[test]
-    fn no_derived_lead_lands_in_the_dead_band() {
-        let lo = GRID * 36 / 100;
-        let hi = GRID * 55 / 100;
-        // Every refresh rate a handheld plausibly reports.
+    fn the_lead_stays_in_the_far_clean_region_at_every_refresh_rate() {
         for period in (5_000_000..=17_000_000).step_by(250_000) {
             let lead = lead_ns(period);
-            let (plo, phi) = (period * 36 / 100, period * 55 / 100);
             assert!(
-                !(plo..=phi).contains(&lead),
-                "period {period} gives a lead of {lead}, inside its dead band {plo}..{phi}"
+                lead >= period * 60 / 100 && lead <= period * 75 / 100,
+                "period {period} gives a lead of {lead}, outside 0.60-0.75 of it"
             );
         }
-        // And the band is real in this panel's numbers: 4 ms, the worst measured
-        // value, is inside it — which is why 2 ms and 6 ms are the good answers.
-        assert!((lo..=hi).contains(&4_000_000));
-        assert!(!(lo..=hi).contains(&2_000_000));
-        assert!(!(lo..=hi).contains(&6_000_000));
+        // And the two values the device measured as clean in *both* sessions fall in
+        // that region: 5.2 ms and 5.8 ms of an 8.27 ms period.
+        let lead = lead_ns(GRID);
+        assert!((5_200_000..=5_900_000).contains(&lead), "lead {lead}");
     }
 
     /// A lead can never be so long that the gate closes after the latch it aims
@@ -463,19 +453,31 @@ mod tests {
     /// corrected by the next gate, not inherit its lateness forever.
     #[test]
     fn a_late_publish_does_not_push_every_later_one() {
-        // The grid runs at GRID from 0. Every publish lands 3 ms after its latch.
-        let lateness = 3_000_000u64;
-        let mut gates = Vec::new();
-        for k in 0..4u64 {
-            let publish = k * GRID + lateness;
-            gates.push(gate(publish, GRID, Some((0, GRID))));
-        }
-        // Each gate is the same phase of a later period, so the lateness never
-        // accumulates: every publish lands 3 ms after a latch, for ever.
+        let lead = lead_ns(GRID);
+        // Every publish lands 700 us after its latch, whatever the previous one did.
+        let lateness = 700_000u64;
+        let gates: Vec<u64> = (0..6u64)
+            .map(|k| gate(k * GRID + lateness, GRID, Some((0, GRID))))
+            .collect();
+
+        // Every gate sits a lead before *some* latch...
         for (k, g) in gates.iter().enumerate() {
-            let k = k as u64;
-            assert_eq!(*g, (k + 1) * GRID - lead_ns(GRID), "gate {k} drifted");
+            assert_eq!(
+                (g + lead) % GRID,
+                0,
+                "gate {k} is not a lead before a latch"
+            );
         }
+        // ...and consecutive gates are exactly one period apart, so the 700 us of
+        // lateness is never accumulated into the placement.
+        for w in gates.windows(2) {
+            assert_eq!(
+                w[1] - w[0],
+                GRID,
+                "the gate drifted instead of re-anchoring on the grid"
+            );
+        }
+
         // Period-anchored instead — `now + period` — the same publish would walk
         // 3 ms later every period until it crossed a vsync and missed a latch.
         let mut lateness_of = Vec::new();
