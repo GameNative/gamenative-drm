@@ -1068,6 +1068,10 @@ pub struct Device {
     /// comparing against it logs every change, not just the rate policy's
     /// samples. Empty until the first commit.
     pub(crate) plane_census: String,
+    /// The `TEST_ONLY` verdict cache (see `commit.rs`): the digest of the last
+    /// accepted commit, so the test a client runs before the commit it is about
+    /// to make does not re-validate the same properties every frame.
+    pub(crate) test_cache: commit::TestCache,
 }
 
 impl Device {
@@ -1188,7 +1192,14 @@ impl Device {
             logged_commit_state: None,
             commit_count: 0,
             plane_census: String::new(),
+            test_cache: commit::TestCache::new(),
         }
+    }
+
+    /// What the `TEST_ONLY` cache has answered this session, as `(hits, misses)`.
+    #[must_use]
+    pub fn test_cache_counts(&self) -> (u64, u64) {
+        self.test_cache.counts()
     }
 
     /// Install a diagnostics logger (rejections only; see commit.rs).
@@ -1376,6 +1387,8 @@ impl Device {
 
     pub(crate) fn set_conn_crtc(&mut self, crtc: u32) {
         self.conn_crtc_id = crtc;
+        // The connector's routing is part of every verdict formed against it.
+        self.test_cache.invalidate();
     }
 
     pub(crate) fn set_conn_colorspace(&mut self, value: u64) {
@@ -1403,6 +1416,9 @@ impl Device {
 
     pub(crate) fn set_crtc_mode(&mut self, blob_id: u32) {
         self.crtc.mode_id = blob_id;
+        // A mode change re-scales every plane's limits and the connector's
+        // timings, so no verdict formed against the old mode survives it.
+        self.test_cache.invalidate();
     }
 
     /// Apply one property to plane `idx` (0 = primary, 1 = cursor).
@@ -1653,6 +1669,9 @@ impl Device {
             }
             _ => return DispatchResult::err(errno::EINVAL),
         }
+        // A capability decides which checks run at all (`cap_cursor_layer`
+        // changes the cursor limit), so it invalidates every verdict.
+        self.test_cache.invalidate();
         DispatchResult::ok(Vec::new())
     }
 
@@ -2440,6 +2459,9 @@ impl Device {
                     .map_or(0, |gem| gem.ino),
             },
         );
+        // A new framebuffer can be one no verdict has ever seen — and the
+        // cursor limit and the publishability rule both read this table.
+        self.test_cache.invalidate();
         // UNGATED, first N: every framebuffer the client registers, with the
         // dma-buf inode it was built from.
         //

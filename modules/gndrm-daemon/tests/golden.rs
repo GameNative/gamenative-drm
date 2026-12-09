@@ -1845,6 +1845,197 @@ fn compressed_fb_is_refused_at_the_atomic_check() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// E1: the `TEST_ONLY` verdict cache
+// ---------------------------------------------------------------------------
+//
+// Every composited frame carries two atomic requests: libliftoff test-commits on
+// each `liftoff_output_apply`, and gamescope then commits the same request for
+// real. The test is pure verification, so it is the same work done twice at the
+// client's frame rate. These four tests are the cache's correctness argument:
+// it answers the repeated test, it does not answer a changed one, and it drops
+// the verdict whenever something outside the request could have changed it —
+// including the one case that must never be waved through, a compressed
+// framebuffer whose `FB_ID` is excluded from the digest on purpose.
+
+#[test]
+fn a_repeated_test_only_is_answered_from_the_cache() {
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_handle, fb, fd) = import_fb(&mut d);
+    let sets = modeset_sets(&d, blob, fb);
+
+    // Accepted for real: this is the shape the cache remembers. A commit is not
+    // a test, so nothing is counted yet.
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(&sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+    ));
+    assert_eq!(d.test_cache_counts(), (0, 0));
+
+    // The test this frame runs, and the one the next frame runs.
+    let test = atomic_req(
+        &sets,
+        DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+        0,
+    );
+    ok(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &test));
+    ok(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &test));
+    assert_eq!(
+        d.test_cache_counts(),
+        (2, 0),
+        "both tests were answered from the verdict"
+    );
+
+    // SAFETY: caller's fd.
+    unsafe { libc::close(fd) };
+}
+
+#[test]
+fn a_one_property_change_is_not_a_cache_hit() {
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_handle, fb, fd) = import_fb(&mut d);
+    let sets = modeset_sets(&d, blob, fb);
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(&sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+    ));
+
+    // One property value differs — a second blob holding the same mode — and
+    // the request is otherwise identical. It is still valid, so it is `ok`; the
+    // assertion is that the *verdict* was not reused for it.
+    let blob2 = create_mode_blob(&mut d).0;
+    let changed = modeset_sets(&d, blob2, fb);
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(
+            &changed,
+            DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+            0,
+        ),
+    ));
+    assert_eq!(d.test_cache_counts(), (0, 1), "a changed property is a miss");
+
+    // SAFETY: caller's fd.
+    unsafe { libc::close(fd) };
+}
+
+#[test]
+fn a_refused_commit_drops_the_verdict() {
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_handle, fb, fd) = import_fb(&mut d);
+    let sets = modeset_sets(&d, blob, fb);
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(&sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+    ));
+
+    // Modeset properties without `ALLOW_MODESET`: refused.
+    is_err(
+        &call(&mut d, DRM_IOCTL_MODE_ATOMIC, &atomic_req(&sets, 0, 0)),
+        errno::EINVAL,
+    );
+
+    // The verdict was formed before a refusal, so it is not carried forward.
+    let test = atomic_req(
+        &sets,
+        DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+        0,
+    );
+    ok(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &test));
+    assert_eq!(
+        d.test_cache_counts(),
+        (0, 1),
+        "the verdict did not survive the refusal"
+    );
+
+    // SAFETY: caller's fd.
+    unsafe { libc::close(fd) };
+}
+
+#[test]
+fn a_new_framebuffer_drops_the_verdict() {
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_h1, fb, fd1) = import_fb(&mut d);
+    let sets = modeset_sets(&d, blob, fb);
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(&sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+    ));
+
+    // Registration can change the answer to both framebuffer checks, so it
+    // drops the verdict even though the request is untouched.
+    let (_h2, _fb2, fd2) = import_fb(&mut d);
+    let test = atomic_req(
+        &sets,
+        DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+        0,
+    );
+    ok(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &test));
+    assert_eq!(d.test_cache_counts(), (0, 1));
+
+    // SAFETY: caller's fds.
+    unsafe {
+        libc::close(fd1);
+        libc::close(fd2);
+    };
+}
+
+#[test]
+fn a_cached_verdict_still_refuses_a_compressed_framebuffer() {
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_h1, linear_fb, fd1) = import_fb(&mut d);
+    // Registered *before* the accepted commit, so the framebuffer's
+    // registration is not what invalidates the verdict: the only thing that
+    // differs between the cached request and this one is `FB_ID`.
+    let (_h2, ubwc_fb, fd2) = import_fb_with(
+        &mut d,
+        DRM_MODE_FB_MODIFIERS,
+        [DRM_FORMAT_MOD_QCOM_COMPRESSED, 0, 0, 0],
+    );
+
+    let linear_sets = modeset_sets(&d, blob, linear_fb);
+    ok(&call(
+        &mut d,
+        DRM_IOCTL_MODE_ATOMIC,
+        &atomic_req(&linear_sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+    ));
+
+    // `FB_ID` is excluded from the digest — a new buffer every frame is what
+    // the cache is for — so this hits, and the framebuffer-dependent half of
+    // the check is what has to refuse it. Without that, libliftoff keeps a
+    // compressed client image on the plane and nothing can publish it.
+    let ubwc_test = atomic_req(
+        &modeset_sets(&d, blob, ubwc_fb),
+        DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+        0,
+    );
+    is_err(
+        &call(&mut d, DRM_IOCTL_MODE_ATOMIC, &ubwc_test),
+        errno::EINVAL,
+    );
+    assert_eq!(
+        d.test_cache_counts(),
+        (1, 0),
+        "the hit path refused it, not a full validation"
+    );
+
+    // SAFETY: caller's fds.
+    unsafe {
+        libc::close(fd1);
+        libc::close(fd2);
+    };
+}
+
 #[test]
 fn atomic_rejections() {
     let mut d = dev();

@@ -106,17 +106,17 @@ though the fix belongs to the other route.
 through `reuse_previous_alloc` (`alloc.c:851`) and the full solve once per candidate
 step (`:532`). gamescope then commits for real itself (`DRMBackend.cpp:4642`). The
 first request is pure verification — the daemon parses, validates, closes the fence
-and returns `ok` without touching a store (`commit.rs:121`–`127`).
+and returns `ok` without touching a store (`commit.rs:352`–`358`).
 
-**What the test actually does.** `validate_commit` (`commit.rs:383`) is six checks:
+**What the test actually does.** `validate_commit` (`commit.rs:617`) is six checks:
 
-1. an immutable property is set → `EPERM` (`:385`–`398`);
-2. a modeset property without `ALLOW_MODESET` → `EINVAL` (`:400`–`409`);
-3. every value in range for its property (`:412`–`426`);
-4. a plane carrying an FB with no CRTC (`:439`–`450`);
+1. an immutable property is set → `EPERM` (`:618`–`631`);
+2. a modeset property without `ALLOW_MODESET` → `EINVAL` (`:633`–`642`);
+3. every value in range for its property (`:644`–`657`);
+4. a plane carrying an FB with no CRTC (`:661`–`672`);
 5. the cursor plane's rectangle and framebuffer size, under the GNCL limit
-   (`:452`–`477`);
-6. the framebuffer's modifier is publishable by the row copy (`:489`–`503`).
+   (`:704`–`737`);
+6. the framebuffer's modifier is publishable by the row copy (`:739`–`772`).
 
 Checks 1–3 read only the property list. **Checks 4–6 read the framebuffer.**
 
@@ -130,7 +130,7 @@ rate high — steady-state scan-out differs frame to frame almost only in it —
 excluding it is also what makes the cache dangerous: it would skip checks 5 and 6 on
 exactly the frames where the framebuffer changed. Check 6 exists because deferring
 that refusal to the presenter "turns it into a black window" (`commit.rs`
-`:487`–`:489`, in its own words): a compressed client image would be admitted by the
+`:742`–`:746`, in its own words): a compressed client image would be admitted by the
 test, kept on the plane by libliftoff, and then published by nothing.
 
 So the split is: **digest everything except `FB_ID`, and on a hit still run checks 5
@@ -138,10 +138,43 @@ and 6** — two table lookups into `stores.fbs`. That keeps the expensive part (
 range validation, the simulate-onto-copies pass) off the second request and keeps the
 framebuffer-dependent checks on every request. `PLAN.md` E1 specifies it this way.
 
-**What it is worth.** Half the composited path's atomic RPCs and one of its two full
-validations. On the **direct route it is worth nothing**, because steps 7–8 are gone.
-The CPU is unmeasured: E0's split says how much of the daemon's 3.7 pp the atomics
-were, and this is the fraction of that which is the second validation.
+**As built** (`gndrm-daemon/src/commit.rs`). `TestCache` holds one digest — the shape of
+the last *accepted* commit — and `digest_atomic` computes the same value from a wire
+payload before parsing. The digest covers every `(object, property, value)` triple except
+the two whose value is not a value: `FB_ID` and `IN_FENCE_FD`. Of the flags only
+`ALLOW_MODESET` is digested, because `TEST_ONLY` and `PAGE_FLIP_EVENT` differ *between the
+two requests the cache exists to join* — digesting them would make the pair never match.
+`digest_sets` reaches the same digest from an already-parsed commit, so recording costs
+nothing. The verdict is dropped on a new framebuffer, a client capability, a connector
+routing or mode change, and any refused commit: the things that can change a verdict
+without appearing in the request. `GNDRM_TEST_CACHE=0` turns it off for a session.
+
+**Measured on device** — Hades II menu, composited route, 346 commits/s, 120 s:
+
+```
+atomic: test cache hits=11992 misses=8 (99.9% of 12000)
+```
+
+The second validation is gone in 99.9 % of frames, and the eight misses are the session's
+real transitions (framebuffer registrations, the mode set, the one refused commit).
+
+**The CPU saving is not measurable, and that is the finding.** Three consecutive 30 s
+windows read `gndrm` **1.13 pp** and the daemon **1.87–1.90 pp**, against E0's 1.03 / 1.73
+at the same frame rate — 0.10 pp *higher*, not lower. Per-frame work added since E0 sits
+on the same serve thread and more than covers the difference: `note_guest_ino` records
+every present mark into a set behind a mutex, once per frame.
+
+So the honest statement is stronger than "no regression" and weaker than "a win": **a
+parse plus four range checks of thirteen properties is below this measurement's
+resolution at 350 requests/s.** E1 is worth landing because it deletes work and costs
+nothing, not because it buys CPU. On the **direct route it is worth nothing at all**,
+because steps 7–8 are gone.
+
+One caveat on the comparison: it is a run-to-run comparison against E0, not a paired A/B.
+The cache's own off-arm (`GNDRM_TEST_CACHE=0`) cannot be reached from a container — the
+daemon reads its environment inside `app.gamenative` — so a paired arm needs the same
+one-line forwarding the scan-out modifier switch already has. Given the size of the
+effect, that build is not worth it.
 
 ---
 
@@ -808,7 +841,7 @@ are **ungated**, written through the sink `Device::set_always_logger` installs
 
 The mechanism is verified on device: `gndrm-daemon: vsync: check`, `sf mark` and
 `sf hold` all appear in `logcat` with no gate set. The commit probe
-(`gndrm-daemon: commit #N`, `commit.rs:201`) does **not** appear in the build measured
+(`gndrm-daemon: commit #N`, `commit.rs:435`) does **not** appear in the build measured
 for this design even though it prints through the same sink — treat it as unproven, and
 do not build an E5 reading on it until it is seen.
 

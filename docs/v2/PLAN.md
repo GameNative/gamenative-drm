@@ -83,7 +83,7 @@ and the run exposed the missing coalescing rule that §7.6 and E3 step 5 now car
 test-commits on **every** `liftoff_output_apply`, including the warm path
 (`alloc.c:851`), and gamescope then commits for real (`DRMBackend.cpp:4642`). The
 first is pure verification — the daemon parses, validates and returns
-`DispatchResult::ok` without touching state (`commit.rs:121`–`127`).
+`DispatchResult::ok` without touching state (`commit.rs:352`–`358`).
 
 This step is **not part of the route**. It is the one piece of work here that
 improves the path the route leaves behind — effect sessions, HDR sessions, windowed
@@ -94,17 +94,18 @@ sessions — and it lands first because it is free.
 **Change.** After `validate_commit` succeeds on a non-test commit, store a digest of
 the accepted request (property ids + values, **minus `FB_ID`**). A `TEST_ONLY` whose
 digest matches returns `ok` immediately, skipping the parse and checks 1–3
-(`commit.rs:385`–`426`). Invalidate on: mode change, connector change, client-cap
+(`commit.rs:618`–`657`). Invalidate on: mode change, connector change, client-cap
 change, cursor-plane change, `ALLOW_MODESET`, `fbs` table growth, and any failed
 commit.
 
 **`FB_ID` is excluded from the digest but not from the checks.** On every hit the two
-framebuffer-dependent checks still run — the cursor size limit (`commit.rs:452`–`477`)
-and `foreign::publishable` (`:489`–`503`). Skipping the second is what its own comment
+framebuffer-dependent checks still run — the cursor size limit (`commit.rs:704`–`737`)
+and `foreign::publishable` (`:739`–`772`), both now in `Device::fb_checks` (`:703`). Skipping the second is what its own comment
 calls "a black window": a compressed client image would pass the test, libliftoff
 would keep it on the plane, and nothing would publish it. Both are table lookups into
 `stores.fbs`, so a hit costs two lookups instead of a parse, four range validations
-and a simulate-onto-copies pass. Full reasoning: `DESIGN.md` §2.1.
+and a simulate-onto-copies pass — which the device run then priced at **nothing
+measurable** (§2.1). Full reasoning: `DESIGN.md` §2.1.
 
 Explicitly **not** a cache of "the answer is ok" — a digest of the exact request
 that was validated. A request that differs in any property falls through.
@@ -116,6 +117,20 @@ that was validated. A request that differs in any property falls through.
 - On device: `ATOMIC heartbeat` unchanged in count (the shim still sees two),
   `hits=N misses=M` on a new ungated line, and the paint thread's wall time per
   frame down.
+
+**Done.** Five host tests in `tests/golden.rs` (`a_repeated_test_only_is_answered…`,
+`a_one_property_change_is_not_a_cache_hit`, `a_refused_commit_drops_the_verdict`,
+`a_new_framebuffer_drops_the_verdict`, and the one that must never fail —
+`a_cached_verdict_still_refuses_a_compressed_framebuffer`, which asserts `(1, 0)`, i.e.
+the *hit* path refused it rather than a full validation). Device, composited route:
+`atomic: test cache hits=11992 misses=8 (99.9% of 12000)`.
+
+**The third gate failed, and that changes what this step is worth.** `gndrm` read
+1.13 pp against E0's 1.03 at a matched 346 commits/s, with the daemon at 1.87–1.90
+against 1.73 — 0.10 pp *higher*. Per-frame work added since E0 (`note_guest_ino`, one
+mutex and one set insert per present mark, on the same thread) more than covers it. So
+the second validation is below this measurement's resolution: E1 deletes work and buys
+no measurable CPU. See `DESIGN.md` §2.1. Do not cite E1 as a performance win.
 
 **Risk.** A stale verdict admitting an invalid state. Bounded by the invalidation
 list, and by the fact that the real commit still validates — the cache answers the

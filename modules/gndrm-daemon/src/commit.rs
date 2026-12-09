@@ -42,6 +42,221 @@ struct ParsedCommit {
     wants_fence: bool,
 }
 
+// ---------------------------------------------------------------------------
+// TEST_ONLY cache
+// ---------------------------------------------------------------------------
+//
+// Every *composited* frame carries two atomic requests: libliftoff test-commits
+// on each `liftoff_output_apply`, and gamescope then commits for real. The test
+// is pure verification — it parses, validates and returns `ok` without touching
+// state — so on a session whose commit shape is steady it is the same work done
+// twice, at the client's frame rate.
+//
+// The cache answers exactly that, and nothing more: a digest of the last
+// **accepted** commit, and a `TEST_ONLY` carrying the same properties is `ok`
+// without the parse and the property checks. It is not a cache of "the answer is
+// ok" — a request differing in any property falls through to the real checks —
+// and anything that can change a verdict without appearing in the request (a new
+// framebuffer, a client cap, a mode) drops the verdict entirely.
+//
+// `FB_ID` is excluded from the digest, because a new buffer every frame is the
+// whole point. The two framebuffer-dependent checks are therefore *not* cached:
+// [`Device::fb_checks`] runs on every hit with the ids the request names.
+//
+// One ungated line per [`TEST_CACHE_LOG_EVERY`] test commits reports what it is
+// worth; `GNDRM_TEST_CACHE=0` turns it off for a session, which is both the A/B
+// arm and the revert.
+
+/// How many `TEST_ONLY` requests between the cache's counter lines. Six
+/// thousand is a little under nine seconds at two per frame and 353 fps.
+const TEST_CACHE_LOG_EVERY: u64 = 6000;
+
+/// The rule, in one place: which properties a `TEST_ONLY` verdict depends on.
+///
+/// `wants_fence` is kept out of the hash on purpose — an fd number is not a
+/// value — but it is returned, because the fence/commit agreement check has to
+/// run on a hit too.
+#[derive(Debug, Clone, Copy)]
+struct TestDigest {
+    hash: u64,
+    /// `FB_ID` of the primary plane, when the request names one.
+    primary_fb: Option<u32>,
+    /// `FB_ID` of the cursor plane, when the request names one.
+    cursor_fb: Option<u32>,
+    /// The request promises an `IN_FENCE_FD` (a value other than the `-1`
+    /// sentinel), so exactly one descriptor must have arrived with it.
+    wants_fence: bool,
+}
+
+/// The last accepted commit's digest, plus what the cache has been worth.
+#[derive(Debug, Default)]
+pub(crate) struct TestCache {
+    on: bool,
+    verdict: Option<u64>,
+    hits: u64,
+    misses: u64,
+}
+
+impl TestCache {
+    /// Off unless `GNDRM_TEST_CACHE` says otherwise: unlike the log gates this
+    /// one is read as a value, so `0` disables and anything else enables.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        let on = match std::env::var_os("GNDRM_TEST_CACHE") {
+            None => true,
+            Some(v) => v != "0",
+        };
+        Self {
+            on,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn on(&self) -> bool {
+        self.on
+    }
+
+    /// A digest matched: answer the test from it.
+    pub(crate) fn hit(&mut self, digest: u64) -> bool {
+        if self.verdict == Some(digest) {
+            self.hits += 1;
+            true
+        } else {
+            self.misses += 1;
+            false
+        }
+    }
+
+    /// A payload that could not be digested at all.
+    pub(crate) fn miss(&mut self) {
+        self.misses += 1;
+    }
+
+    /// Remember an accepted commit's shape.
+    pub(crate) fn record(&mut self, digest: u64) {
+        if self.on {
+            self.verdict = Some(digest);
+        }
+    }
+
+    /// Drop the verdict: anything that could change a verdict without appearing
+    /// in the request goes through here.
+    pub(crate) fn invalidate(&mut self) {
+        self.verdict = None;
+    }
+
+    pub(crate) fn seen(&self) -> u64 {
+        self.hits + self.misses
+    }
+
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
+/// Mix one value into a digest.
+///
+/// Not a cryptographic hash and does not need to be: the input is a kernel ABI
+/// from a trusted client, and the failure mode of a collision is bounded by the
+/// real commit still validating in full. It only has to separate requests that
+/// differ in one property value.
+fn mix(mut h: u64, v: u64) -> u64 {
+    h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 29;
+    h = h.rotate_left(27).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 32)
+}
+
+/// Digest a wire payload, and report the framebuffer ids it names.
+///
+/// `None` when the payload does not have the shape [`Device::parse_atomic`]
+/// requires — the caller then falls through and gets the precise errno from the
+/// real parse. Only the bits of `flags` that change a verdict are digested:
+/// `TEST_ONLY` because the test and the commit it anticipates must match, and
+/// `PAGE_FLIP_EVENT`/`NONBLOCK`/`ASYNC` because they never affect one.
+fn digest_atomic(payload: &[u8], flags: u32) -> Option<TestDigest> {
+    const HDR: usize = core::mem::size_of::<DrmModeAtomic>();
+    let a = pod_read::<DrmModeAtomic>(payload)?;
+    let n = a.count_objs as usize;
+    if n == 0 || n > 64 {
+        return None;
+    }
+    let objs_at = HDR;
+    let counts_at = objs_at + 4 * n;
+    let prop_ids_at = counts_at + 4 * n;
+    let mut total = 0usize;
+    let mut counts_off = counts_at;
+    for _ in 0..n {
+        let c = take_u32(payload, &mut counts_off)?;
+        if c > 64 {
+            return None;
+        }
+        total += c as usize;
+    }
+    let values_at = prop_ids_at + 4 * total;
+    if payload.len() < values_at + 8 * total {
+        return None;
+    }
+    let mut d = TestDigest {
+        hash: mix(
+            mix(0, total as u64),
+            u64::from(flags & DRM_MODE_ATOMIC_ALLOW_MODESET),
+        ),
+        primary_fb: None,
+        cursor_fb: None,
+        wants_fence: false,
+    };
+    let mut objs_off = objs_at;
+    let mut c_off = counts_at;
+    let mut p_off = prop_ids_at;
+    let mut v_off = values_at;
+    for _ in 0..n {
+        let obj_id = take_u32(payload, &mut objs_off)?;
+        let count = take_u32(payload, &mut c_off)?;
+        for _ in 0..count {
+            let prop_id = take_u32(payload, &mut p_off)?;
+            let value = take_u64(payload, &mut v_off)?;
+            let index = props::resolve(obj_id, prop_id)?;
+            if index == props::P_PLANE_FB_ID {
+                if obj_id == PLANE_PRIMARY_ID {
+                    d.primary_fb = Some(value as u32);
+                } else if obj_id == PLANE_CURSOR_ID {
+                    d.cursor_fb = Some(value as u32);
+                }
+                continue;
+            }
+            if index == props::P_PLANE_IN_FENCE_FD {
+                d.wants_fence |= value != u64::MAX;
+                continue;
+            }
+            d.hash = mix(mix(mix(d.hash, u64::from(obj_id)), index as u64), value);
+        }
+    }
+    Some(d)
+}
+
+/// The same digest, from an already-parsed commit.
+///
+/// Two ways to reach one rule: the payload before parsing (a `TEST_ONLY` asking
+/// "have I seen this?") and the parse when a commit is accepted (which costs
+/// nothing, because the sets are already resolved). They must agree, so both
+/// seed with the property count and both walk the request in wire order.
+fn digest_sets(sets: &[PropSet], flags: u32) -> u64 {
+    let mut h = mix(
+        mix(0, sets.len() as u64),
+        u64::from(flags & DRM_MODE_ATOMIC_ALLOW_MODESET),
+    );
+    for s in sets {
+        if s.prop_index == props::P_PLANE_FB_ID || s.prop_index == props::P_PLANE_IN_FENCE_FD {
+            continue;
+        }
+        h = mix(mix(mix(h, u64::from(s.obj_id)), s.prop_index as u64), s.value);
+    }
+    h
+}
+
+
 impl Device {
     pub(crate) fn ioctl_atomic(
         &mut self,
@@ -75,12 +290,24 @@ impl Device {
         // presents nothing).
         if a.flags & DRM_MODE_ATOMIC_TEST_ONLY != 0 && a.flags & DRM_MODE_PAGE_FLIP_EVENT != 0 {
             self.diag(|| "atomic: reject EINVAL TEST_ONLY+EVENT".to_string());
+            self.test_cache.invalidate();
             return DispatchResult::err(errno::EINVAL);
+        }
+        // The test a client runs before the commit it is about to make. If the
+        // shape is the one already accepted, the properties are known-valid and
+        // only the buffers are new — answer it without parsing.
+        if a.flags & DRM_MODE_ATOMIC_TEST_ONLY != 0 {
+            if let Some(r) = self.test_cache_answer(payload, &a, &mut fd_in) {
+                return r;
+            }
         }
 
         let mut parsed = match self.parse_atomic(&a, payload) {
             Ok(p) => p,
-            Err(e) => return e,
+            Err(e) => {
+                self.test_cache.invalidate();
+                return e;
+            }
         };
         // An always-signalled emulated fence — our own exported sync object,
         // which is a bare eventfd — is already signalled, so as far as the
@@ -116,6 +343,9 @@ impl Device {
             if let Some(fd) = fd_in {
                 crate::close_fd(fd);
             }
+            // A refusal is news about the state the cache's verdict was formed
+            // against, so it is not carried forward.
+            self.test_cache.invalidate();
             return DispatchResult::err(e);
         }
         if a.flags & DRM_MODE_ATOMIC_TEST_ONLY != 0 {
@@ -146,6 +376,10 @@ impl Device {
         // queue the present + flip event for the worker.
         let prev_primary_fb = self.primary_state().fb_id;
         self.apply_commit(&parsed, fd_in);
+        // Recorded *after* the apply: the verdict says "this shape, in this
+        // state", and the apply is what makes the state current — including any
+        // invalidation a mode or connector change performed inside it.
+        self.test_cache.record(digest_sets(&parsed.sets, parsed.flags));
         if !self.logged_first_commit {
             self.logged_first_commit = true;
             self.diag(|| {
@@ -449,6 +683,24 @@ impl Device {
                 return Err(errno::EINVAL);
             }
         }
+        self.fb_checks(&primary, &cursor)
+    }
+
+    /// The framebuffer-dependent half of a commit check.
+    ///
+    /// Split out of [`Device::validate_commit`] because a `TEST_ONLY` cache hit
+    /// skips the property checks but must still run these two. `FB_ID` is
+    /// excluded from the cache's digest — a new buffer every frame is exactly
+    /// what the cache is for — so the buffers are the one part of the request a
+    /// hit does not already know. Both checks are table lookups into
+    /// `stores.fbs`; the parse, the range validations and the
+    /// simulate-onto-copies pass are what the cache actually saves.
+    ///
+    /// `primary` and `cursor` are the **post-commit** plane states: the caller
+    /// simulates them from the request, or, on a cache hit, takes the live state
+    /// (which the last accepted commit already put there) and substitutes the
+    /// ids this request names.
+    fn fb_checks(&mut self, primary: &PlaneState, cursor: &PlaneState) -> Result<(), i32> {
         // The cursor plane takes a cursor-sized rectangle and nothing larger.
         // A client driving the cursor layer (GNCL) is also held to a
         // cursor-sized framebuffer: a game-sized buffer with a cropped source
@@ -500,7 +752,7 @@ impl Device {
         // is impossible for this title). The inode is what the app's own
         // `guest_inos=` sample is a list of, so the two lines can be read
         // against each other.
-        let unpublishable = [(&primary, "primary"), (&cursor, "cursor")]
+        let unpublishable = [(primary, "primary"), (cursor, "cursor")]
             .into_iter()
             .find_map(|(plane, name)| {
                 let fb = self.stores.fbs.get(&plane.fb_id)?;
@@ -522,6 +774,86 @@ impl Device {
             return Err(errno::EINVAL);
         }
         Ok(())
+    }
+
+    /// Answer a `TEST_ONLY` from the cache, or `None` to run the real checks.
+    ///
+    /// A hit is a request whose digest equals the last **accepted** commit's, so
+    /// the properties are known-valid and the state they produce is the state
+    /// the device is already in. What is left is the part that varies frame to
+    /// frame — the buffers — which [`Device::fb_checks`] re-runs.
+    ///
+    /// `fd_in` is taken on a hit: the real path's `TEST_ONLY` branch closes the
+    /// fence it was handed, and this one must not leak it.
+    fn test_cache_answer(
+        &mut self,
+        payload: &[u8],
+        a: &DrmModeAtomic,
+        fd_in: &mut Option<RawFd>,
+    ) -> Option<DispatchResult> {
+        if !self.test_cache.on() {
+            return None;
+        }
+        let Some(d) = digest_atomic(payload, a.flags) else {
+            self.test_cache.miss();
+            return None;
+        };
+        if !self.test_cache.hit(d.hash) {
+            self.maybe_report_test_cache();
+            return None;
+        }
+        // The fence/commit agreement check is not cached: it compares the
+        // request against what actually arrived beside it.
+        if d.wants_fence != fd_in.is_some() {
+            if let Some(fd) = fd_in.take() {
+                crate::close_fd(fd);
+            }
+            self.test_cache.invalidate();
+            self.maybe_report_test_cache();
+            return Some(DispatchResult::err(errno::EINVAL));
+        }
+        if let Some(fd) = fd_in.take() {
+            crate::close_fd(fd);
+        }
+        let mut primary = self.primary_state();
+        let mut cursor = self.cursor_state();
+        if let Some(fb) = d.primary_fb {
+            primary.fb_id = fb;
+        }
+        if let Some(fb) = d.cursor_fb {
+            cursor.fb_id = fb;
+        }
+        if let Err(e) = self.fb_checks(&primary, &cursor) {
+            // The verdict admitted a buffer it should not have: drop it so the
+            // next attempt is validated in full and refused with its reason.
+            self.test_cache.invalidate();
+            self.maybe_report_test_cache();
+            return Some(DispatchResult::err(e));
+        }
+        self.maybe_report_test_cache();
+        Some(DispatchResult::ok(Vec::new()))
+    }
+
+    /// One ungated line per [`TEST_CACHE_LOG_EVERY`] test commits.
+    ///
+    /// Ungated for the same reason every other route probe is: the daemon runs
+    /// inside `app.gamenative`, where a container's `GNDRM_LOG_*` never arrives,
+    /// so a gated counter cannot be read on a device at all. `hits` is what the
+    /// step is worth: a session whose requests change every frame reads near
+    /// zero and the cache is doing nothing.
+    fn maybe_report_test_cache(&self) {
+        let seen = self.test_cache.seen();
+        if seen == 0 || !seen.is_multiple_of(TEST_CACHE_LOG_EVERY) {
+            return;
+        }
+        let (hits, misses) = self.test_cache.counts();
+        let percent = (hits as f64) * 100.0 / (seen as f64);
+        self.always_log(|| {
+            format!(
+                "{}",
+                format_args!("atomic: test cache hits={hits} misses={misses} ({percent:.1}% of {seen})")
+            )
+        });
     }
 
     fn apply_commit(&mut self, commit: &ParsedCommit, fence_fd: Option<RawFd>) {
