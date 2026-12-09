@@ -983,6 +983,109 @@ struct PaceCounts {
     pending: u64,
 }
 
+// ------------------------------------------------------ direct publish phase
+//
+// The coalescer decides *whether* a frame goes out this period; this decides
+// *when* inside it, which is a separate question and was the judder. Publishing
+// one period after the previous publish anchors on that publish's own phase, so a
+// frame that lands late drags every later frame with it and the panel misses a
+// latch each time the offset crosses a vsync. Anchoring on the panel's latch grid
+// instead makes the phase absolute.
+
+/// Publishes, and how many of them landed inside the lead window before a latch.
+static GATE_N: AtomicU64 = AtomicU64::new(0);
+static GATE_IN_WINDOW: AtomicU64 = AtomicU64::new(0);
+/// Where each publish landed in its period, by distance to the next latch:
+/// `[<1 ms, 1-2, 2-4, 4-6, >=6 ms, no grid]`.
+static PHASE_BUCKETS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// How long `show_direct` took: the gate is set from the instant the request was
+/// admitted, so a publish path that is not fast is a gate that is already stale.
+static SHOW_SUM_NS: AtomicU64 = AtomicU64::new(0);
+static SHOW_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static GATE_ONESHOT: AtomicBool = AtomicBool::new(false);
+
+/// The instant the next direct publish may go out, and the grid it came from.
+fn next_direct_gate(now_ns: u64, period_ns: u64, spacing_ns: u64) -> (u64, Option<(u64, u64)>) {
+    let grid = gndrm_daemon::vblank::display_grid(now_ns).map(|g| (g.anchor_ns, g.period_ns));
+    (gndrm_daemon::pace::gate(now_ns, period_ns, spacing_ns, grid), grid)
+}
+
+/// UNGATED: whether the publish actually landed in its latch's lead window.
+///
+/// The outcome (latches per second, from `dumpsys SurfaceFlinger --latency`) says
+/// the panel missed a quarter of them; this says *why*, and it is the only probe
+/// that separates "the grid is wrong" from "the gate is right and the publish is
+/// late anyway". One line per 1200 publishes, and one one-shot naming the grid.
+fn note_publish_phase(
+    now_ns: u64,
+    period_ns: u64,
+    grid: Option<(u64, u64)>,
+    show_ns: u64,
+    spacings: u64,
+) {
+    let lead = gndrm_daemon::pace::lead_ns(period_ns, spacings);
+    // Where the publish landed in its period: the buckets separate "late" (the
+    // frame misses the latch it aimed at) from "early" (it waits), which one
+    // in-window percentage cannot.
+    let bucket = match grid {
+        Some((anchor_ns, grid_period_ns)) if grid_period_ns != 0 => {
+            let off = now_ns.wrapping_sub(anchor_ns) % grid_period_ns;
+            // 0 at the latch, rising to one period just before the next one.
+            let to_latch = (grid_period_ns - off) % grid_period_ns;
+            let ms = to_latch / 1_000_000;
+            match ms {
+                0 => 0,          // on the latch or within a millisecond after it
+                1 => 1,
+                2..=3 => 2,      // inside a 4 ms lead: the window this aims at
+                4..=5 => 3,
+                _ => 4,          // early: waiting more than half a period
+            }
+        }
+        _ => 5,
+    };
+    PHASE_BUCKETS[bucket].fetch_add(1, Ordering::Relaxed);
+    SHOW_MAX_NS.fetch_max(show_ns, Ordering::Relaxed);
+    SHOW_SUM_NS.fetch_add(show_ns, Ordering::Relaxed);
+    let in_window = bucket == 1 || bucket == 2;
+    let n = GATE_N.fetch_add(1, Ordering::Relaxed) + 1;
+    if in_window {
+        GATE_IN_WINDOW.fetch_add(1, Ordering::Relaxed);
+    }
+    if !GATE_ONESHOT.swap(true, Ordering::Relaxed) {
+        let source = gndrm_daemon::vblank::display_grid(now_ns)
+            .map_or("none", |g| g.source.name());
+        log_always!(
+            "{}",
+            format_args!(
+                "direct: publish grid={source} period={}us lead={}us spacing={}us",
+                period_ns / 1_000,
+                lead / 1_000,
+                spacings
+            )
+        );
+    }
+    if n.is_multiple_of(1200) {
+        let hits = GATE_IN_WINDOW.load(Ordering::Relaxed);
+        let b = |i: usize| PHASE_BUCKETS[i].load(Ordering::Relaxed);
+        log_always!(
+            "{}",
+            format_args!(
+                "direct: published {n}, {hits} in the lead window ({:.1}%); to-latch \
+                 [<1ms:{} 1-2:{} 2-4:{} 4-6:{} >6:{} nogrid:{}] show avg={}us max={}us",
+                (hits as f64) * 100.0 / (n as f64),
+                b(0),
+                b(1),
+                b(2),
+                b(3),
+                b(4),
+                b(5),
+                (SHOW_SUM_NS.load(Ordering::Relaxed) / n) / 1_000,
+                SHOW_MAX_NS.load(Ordering::Relaxed) / 1_000
+            )
+        );
+    }
+}
+
 // ------------------------------------------------------- scan-out releases
 //
 // A compositor hands a buffer back when it has finished *compositing* with it.
@@ -1768,6 +1871,16 @@ pub struct AscState {
     /// this struct is what the pace deliberately does not hold: the descriptor.
     direct: gndrm_daemon::pace::DirectPace,
     pending_fence: Option<RawFd>,
+    /// Smoothed interval between direct present requests, and the last arrival.
+    ///
+    /// The pace is request-driven, so the lead it needs depends on how often
+    /// requests come in: a publish lands anywhere in `[gate, gate + spacing]`, and
+    /// a lead shorter than the spacing straddles the latch. Measured once already
+    /// (`DESIGN.md` §9.8): a fixed half-period lead against a 4.2 ms spacing put
+    /// 65 % of publishes outside their window and doubled a quarter of the panel's
+    /// latches.
+    direct_spacing_ns: u64,
+    direct_last_ns: u64,
     /// Composited commits examined by the engagement rule, and the last reason it
     /// declined — the latch that keeps the refusal probe readable (see
     /// [`AscState::note_direct_refusal`]).
@@ -1879,6 +1992,8 @@ impl AscState {
             direct_crtc: (0, 0, 0, 0),
             direct: gndrm_daemon::pace::DirectPace::new(),
             pending_fence: None,
+            direct_spacing_ns: 0,
+            direct_last_ns: 0,
             direct_checks: 0,
             direct_reason: None,
             last_hdr_log: None,
@@ -2057,6 +2172,19 @@ impl AscState {
 
         let now = crate::vsync::now_ns();
         let period = crate::vsync::period_now_ns();
+        // The request interval the lead has to clear, smoothed: one interval is
+        // not a measurement, and it moves with the guest's own frame rate.
+        if self.direct_last_ns != 0 {
+            let gap = now.saturating_sub(self.direct_last_ns);
+            if gap != 0 && gap < 100_000_000 {
+                self.direct_spacing_ns = if self.direct_spacing_ns == 0 {
+                    gap
+                } else {
+                    (self.direct_spacing_ns * 7 + gap) / 8
+                };
+            }
+        }
+        self.direct_last_ns = now;
         let frame = DirectFrame::new(ino, ticket, id);
         match self.direct.admit(frame, now, period) {
             Admit::Hold { stale } => {
@@ -2095,7 +2223,20 @@ impl AscState {
                 // close a descriptor SF now owns — and, once SF has closed it,
                 // whatever fd reused the number.
                 if self.show_direct(&frame, fence) {
-                    self.direct.on_published(now, period);
+                    // The instant the transaction reached SurfaceFlinger, not the
+                    // instant the request was admitted: `show_direct` resolves a
+                    // pool buffer and applies a transaction, and a gate that
+                    // assumed it was free would be measuring the wrong thing.
+                    let done = crate::vsync::now_ns();
+                    let (gate, grid) = next_direct_gate(done, period, self.direct_spacing_ns);
+                    self.direct.on_published(done, gate.saturating_sub(done));
+                    note_publish_phase(
+                        done,
+                        period,
+                        grid,
+                        done.saturating_sub(now),
+                        self.direct_spacing_ns,
+                    );
                     DirectPresent::Published
                 } else {
                     self.direct.on_failed();

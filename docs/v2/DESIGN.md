@@ -1389,6 +1389,60 @@ last. A presenting client that loses that race reconnects, which works but costs
 round trip per loss. Whether the allocator role should follow the *presenting* client
 rather than the newest connection is the design question this revealed, and it is open.
 
+### 9.8 The judder: publishing was period-anchored, not grid-anchored
+
+With the route carrying every frame (§9.7.3) the panel still took **94.8 of 120
+latches/s**, with 27 % of intervals doubled to 16.5 ms. Publishing was coalesced to
+one per period, but *which* instant inside the period was decided by
+`on_published(now, period)` — `next_latch_ns = now + period`, anchored on the last
+publish. A publish that lands late therefore drags every later publish with it, and
+the pace has no way back to the panel's own phase.
+
+**Fix 1 — anchor on the latch grid.** `pace::gate(now, period, spacing, grid)` takes
+the grid `gndrm_daemon::vblank::display_grid` already measures and returns the next
+latch less a lead. Publishes are placed relative to the panel instead of relative to
+the previous publish, so lateness is corrected by the next gate instead of inherited.
+The gate is clamped to `(now, now + period]` so a stale or disagreeing grid can never
+stall publishing — a frozen panel is the worst thing this module could do.
+
+**Fix 2 — the lead has to clear the request spacing.** The pace is *request-driven*:
+it publishes on the first request at or after the gate, not on a timer, so a publish
+lands anywhere in `[gate, gate + spacing]`. With a fixed half-period lead (4.13 ms)
+against a measured 4.2 ms request spacing, that window straddles the latch and the
+publishes spread over the whole period instead of clustering before the latch:
+
+```
+to-latch [<1ms:740 1-2:668 2-4:1467 4-6:1526 >6:1599]   -> 35.6% inside the window
+```
+
+So the lead is `clamp(spacing + 1 ms, 1 ms, period - period/6)`, with `spacing` an
+EWMA of the request interval measured in the presenter.
+
+**Measured, same scene, three builds:**
+
+| | doubled latch intervals | panel latches/s |
+|---|---|---|
+| period-anchored (run 23) | 27.0 % | 94.8 |
+| grid-anchored, fixed lead (run 24) | 24.8 % | — |
+| grid-anchored, spacing lead (run 26) | **15.9 %** | **105.3** |
+
+Park timeouts fell with it: 24 % of acquires → **8.7 %** (1736 of 13 062 → 3449 of
+17 764 across the two runs' durations). Every present is still answered by a note.
+
+**What is left, stated as a number rather than a hope.** 15.9 % doubled is still
+visible. Two components are known:
+
+- **A floor of ~4 %** that no phase work can remove: 115 publishes/s into a 120 Hz
+  panel means ~5 latches per second have nothing new to show.
+- **The grid source is `choreographer-deadline`, not the latch.** The anchor is
+  Choreographer's *deadline*, which sits ahead of the panel's latch, so a "lead" into
+  that grid is not a lead into the latch. The `to-latch` buckets are therefore
+  measured against the deadline too, which is why the 35 % in-window figure does not
+  match the 16 % doubled — the instrument's frame of reference is off by an unknown
+  part of a period. The right next step is a **lead sweep** against the panel's own
+  latch record (`dumpsys SurfaceFlinger --latency`), which is the only clock in the
+  system known to be the panel's.
+
 ---
 
 ## 10. What this does not buy

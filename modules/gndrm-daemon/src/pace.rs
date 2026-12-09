@@ -69,6 +69,80 @@ pub enum Admit {
     Hold { stale: Option<DirectFrame> },
 }
 
+/// How far ahead of a latch a publish must go out, given how often requests come in.
+///
+/// Two constraints, and the second one is the one that was missed the first time:
+///
+/// 1. the transaction must reach SurfaceFlinger while it still has time to compose
+///    it into that vsync — about half a period is plenty; and
+/// 2. **the pace is request-driven**. It publishes on the first request at or
+///    after the gate, not on a timer, so a publish actually lands anywhere in
+///    `[gate, gate + spacing]`. If the lead does not exceed the request spacing,
+///    that window straddles the latch and roughly half the publishes arrive a
+///    period late.
+///
+/// Measured, with a fixed half-period lead and a 4.2 ms request spacing: publishes
+/// spread evenly over the whole period (`to-latch [<1ms:533 1-2:550 2-4:1149
+/// 4-6:1255 >6:1313]`), 35 % inside the lead window, and a quarter of panel
+/// latches doubled. The spacing has to be in the lead.
+///
+/// `spacing_ns` 0 (nothing measured yet) falls back to the half-period lead.
+#[must_use]
+pub fn lead_ns(period_ns: u64, spacing_ns: u64) -> u64 {
+    if period_ns == 0 {
+        return 0;
+    }
+    // Never so long that the gate would still be open when the latch it aims at
+    // arrives: at worst the publish needs a moment to be composed.
+    let ceiling = period_ns.saturating_sub(period_ns / 6).max(1_000_000);
+    let base = if spacing_ns == 0 {
+        period_ns / 2
+    } else {
+        spacing_ns.saturating_add(1_000_000)
+    };
+    base.clamp(1_000_000, ceiling)
+}
+
+/// The instant the next publish may go out.
+///
+/// With a measured latch grid this is **the next latch minus [`lead_ns`]**, taken
+/// from the grid rather than from the last publish. That is the whole point:
+/// anchoring to the grid means a publish that lands late is corrected by the next
+/// gate instead of dragging every later publish with it.
+///
+/// `grid` is `(anchor_ns, period_ns)` from `gndrm_daemon::vblank::display_grid`.
+/// `None`, or a grid with no period, degrades to one period from `now_ns` — the
+/// behaviour before the grid was consulted, and correct for a caller that has no
+/// latch measurement. A zero `period_ns` means the rate is unknown: `0`, which
+/// `admit` reads as "never block".
+#[must_use]
+pub fn gate(now_ns: u64, period_ns: u64, spacing_ns: u64, grid: Option<(u64, u64)>) -> u64 {
+    if period_ns == 0 {
+        return 0;
+    }
+    let lead = lead_ns(period_ns, spacing_ns);
+    let Some((anchor_ns, grid_period_ns)) = grid.filter(|(_, p)| *p != 0) else {
+        return now_ns.saturating_add(period_ns);
+    };
+    // The first grid instant at or after `now + lead`, less the lead: the publish
+    // goes out before that latch with the same margin. `i128` because the offset
+    // can be negative for a grid anchored in the future.
+    let target = i128::from(now_ns) + i128::from(lead);
+    let p = i128::from(grid_period_ns);
+    let off = target - i128::from(anchor_ns);
+    let k = off.div_euclid(p) + i128::from(off.rem_euclid(p) != 0);
+    let latch = i128::from(anchor_ns) + k * p;
+    // Strictly in the future, always. `on_published` takes a *duration*, and a
+    // duration of 0 is its "the rate is unknown, never block" value — so a gate
+    // that has already arrived has to be nudged rather than passed through, or
+    // one on-time publish would switch the coalescer off for the session.
+    let gate = ((latch - i128::from(lead)).max(0) as u64).max(now_ns.saturating_add(1));
+    // And never more than one period ahead. A grid whose period disagrees with the
+    // reported one — a stale anchor, a mode the grid has not caught up with — must
+    // not be able to hold publishing for longer than the coalescer itself would.
+    gate.min(now_ns.saturating_add(period_ns))
+}
+
 /// At most one publish per panel period, with every dropped frame reported.
 ///
 /// Two-phase by necessity: the caller owns the publish, which can fail (no
@@ -131,14 +205,22 @@ impl DirectPace {
         Admit::Publish { frame, stale }
     }
 
-    /// The frame was put on the panel at `now_ns`: block the next period.
+    /// The frame was put on the panel at `now_ns`: block publishing for `block_ns`.
     ///
-    /// A zero `period_ns` leaves the latch point open, so an unknown rate
-    /// degrades to one publish per request instead of to a stall.
-    pub fn on_published(&mut self, now_ns: u64, period_ns: u64) {
+    /// A zero `block_ns` leaves the latch point open, so an unknown rate degrades
+    /// to one publish per request instead of to a stall.
+    ///
+    /// `block_ns` is *not* the panel period when the caller knows the panel's
+    /// latch grid: it is the distance from this publish to the instant the next
+    /// one may go out, which [`gate`] computes. Blocking exactly one period from
+    /// the publish instant — what this did before the grid was consulted — makes
+    /// the lateness of every publish permanent: a frame that lands 3 ms after its
+    /// latch pushes every later publish 3 ms late with it, and the panel misses a
+    /// latch whenever that accumulated offset crosses a vsync.
+    pub fn on_published(&mut self, now_ns: u64, block_ns: u64) {
         self.published = self.published.wrapping_add(1);
-        if period_ns != 0 {
-            self.next_latch_ns = now_ns.saturating_add(period_ns);
+        if block_ns != 0 {
+            self.next_latch_ns = now_ns.saturating_add(block_ns);
         }
     }
 
@@ -211,6 +293,146 @@ mod tests {
             pace.pending().is_some(),
             stale,
         )
+    }
+
+    /// The panel period this module's tests use: 8.33 ms, 120 Hz.
+    const GRID: u64 = 8_333_333;
+
+    #[test]
+    fn a_gate_without_a_grid_blocks_one_period() {
+        assert_eq!(gate(1_000, GRID, 0, None), 1_000 + GRID);
+        assert_eq!(gate(0, 0, 0, None), 0, "an unknown rate never blocks");
+        assert_eq!(
+            gate(5_000, GRID, 0, Some((0, 0))),
+            5_000 + GRID,
+            "a grid with no period is no grid"
+        );
+    }
+
+    #[test]
+    fn a_gate_lands_a_lead_before_the_next_latch() {
+        // Anchored on 0, so the latches are 0, GRID, 2*GRID...
+        let lead = lead_ns(GRID, 0);
+        assert_eq!(lead, GRID / 2, "half a period when the spacing is unknown");
+
+        // A request arriving with a lead still to spare catches this latch.
+        assert_eq!(gate(0, GRID, 0, Some((0, GRID))), GRID - lead);
+        assert_eq!(gate(GRID - lead - 1, GRID, 0, Some((0, GRID))), GRID - lead);
+        // One nanosecond later that latch's window has shut, so the publish aims
+        // at the next one — but it is let through at once, not a period later.
+        assert_eq!(gate(GRID - lead, GRID, 0, Some((0, GRID))), GRID - lead + 1);
+        // Inside the lead window, and on a latch, both wait for the next latch.
+        assert_eq!(gate(GRID - 1_000_000, GRID, 0, Some((0, GRID))), 2 * GRID - lead);
+        assert_eq!(gate(GRID, GRID, 0, Some((0, GRID))), 2 * GRID - lead);
+        assert_eq!(gate(GRID + 100_000, GRID, 0, Some((0, GRID))), 2 * GRID - lead);
+    }
+
+    /// The defect the phase buckets found: the pace publishes on the first request
+    /// at or after the gate, so a publish lands anywhere in `[gate, gate+spacing]`.
+    /// A lead shorter than the spacing lets that window straddle the latch, and
+    /// every straddle costs a whole period — a quarter of the panel's latches.
+    #[test]
+    fn the_lead_clears_the_request_spacing() {
+        // Measured on device: 237 present requests/s, so 4.2 ms apart, against a
+        // half-period lead of 4.17 ms. Shorter, and the publish window straddled.
+        let spacing = 4_200_000u64;
+        assert!(
+            GRID / 2 < spacing,
+            "the half-period lead was shorter than the spacing — the measured defect"
+        );
+
+        let lead = lead_ns(GRID, spacing);
+        assert_eq!(lead, spacing + 1_000_000, "the lead is the spacing plus margin");
+
+        // For every arrival phase, the publish window ends before its latch.
+        for phase in (0..GRID).step_by(37_000) {
+            let now = 3 * GRID + phase;
+            let g = gate(now, GRID, spacing, Some((0, GRID)));
+            let latch = g + lead;
+            assert_eq!(latch % GRID, 0, "phase {phase}: the gate is not a lead before a latch");
+            assert!(
+                g + spacing < latch,
+                "phase {phase}: the publish window {g}..{} straddles its latch {latch}",
+                g + spacing
+            );
+        }
+    }
+
+    /// A lead can never be so long that the gate closes after the latch it aims
+    /// at, which would make the pace wait a period for a frame it could have sent.
+    #[test]
+    fn the_lead_leaves_room_to_compose() {
+        let lead = lead_ns(GRID, GRID);
+        assert!(lead < GRID, "lead {lead} must leave a compose margin inside the period");
+        assert!(lead_ns(GRID, 0) < GRID);
+        // A period too short for any margin still yields a usable lead.
+        assert!(lead_ns(1_000_000, 900_000) <= 1_000_000);
+    }
+
+    /// A grid that disagrees with the reported period must not be able to stall
+    /// publishing for longer than one period: a stale anchor is a plausible
+    /// failure and a frozen panel is the worst outcome this module can cause.
+    #[test]
+    fn a_disagreeing_grid_cannot_stall_publishing_past_one_period() {
+        // A grid whose own period is ten times the reported one, anchored ahead.
+        let now = 1_000_000;
+        assert_eq!(
+            gate(now, GRID, 0, Some((now + 5 * GRID, 10 * GRID))),
+            now + GRID,
+            "the gate is clamped to one reported period"
+        );
+        // And one anchored in the far past behaves the same way.
+        assert_eq!(
+            gate(now, GRID, 0, Some((0, 10 * GRID))),
+            now + GRID,
+        );
+    }
+
+    #[test]
+    fn a_gate_never_names_the_past() {
+        // A grid whose anchor is far behind still yields a future instant.
+        let now = 1_000_000_000;
+        let g = gate(now, GRID, 0, Some((7, GRID)));
+        assert!(g > now, "gate {g} must be after {now}");
+        // And a grid anchored in the future does too.
+        let g = gate(now, GRID, 0, Some((now + 10 * GRID, GRID)));
+        assert!(g > now, "gate {g} must be after {now}");
+        // Every phase of a period gives a future instant.
+        for d in (0..GRID).step_by(211_111) {
+            let g = gate(now + d, GRID, 0, Some((3, GRID)));
+            assert!(g > now + d, "phase {d}: gate {g} is not after {}", now + d);
+        }
+    }
+
+    /// The defect this function exists for: a publish that lands late must be
+    /// corrected by the next gate, not inherit its lateness forever.
+    #[test]
+    fn a_late_publish_does_not_push_every_later_one() {
+        // The grid runs at GRID from 0. Every publish lands 3 ms after its latch.
+        let lateness = 3_000_000u64;
+        let mut gates = Vec::new();
+        for k in 0..4u64 {
+            let publish = k * GRID + lateness;
+            gates.push(gate(publish, GRID, 0, Some((0, GRID))));
+        }
+        // Each gate is the same phase of a later period, so the lateness never
+        // accumulates: every publish lands 3 ms after a latch, for ever.
+        for (k, g) in gates.iter().enumerate() {
+            let k = k as u64;
+            assert_eq!(*g, (k + 1) * GRID - lead_ns(GRID, 0), "gate {k} drifted");
+        }
+        // Period-anchored instead — `now + period` — the same publish would walk
+        // 3 ms later every period until it crossed a vsync and missed a latch.
+        let mut lateness_of = Vec::new();
+        for k in 0..4u64 {
+            let next = k * GRID + lateness + GRID;
+            lateness_of.push(next - (k + 1) * GRID);
+        }
+        assert_eq!(
+            lateness_of,
+            vec![lateness; 4],
+            "period anchoring keeps the lateness, which is why the grid is consulted"
+        );
     }
 
     /// A session at exactly the panel rate publishes every frame: the cap is what
