@@ -508,7 +508,11 @@ fn report_panic(subsystem: &str, payload: &(dyn std::any::Any + Send)) {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("<non-string panic payload>");
-    log_error!(
+    // UNGATED. A panic report is the only witness that a subsystem died, and the
+    // subsystem it names may be the one that owns the channel another subsystem is
+    // blocked on — a gated report is how `gndrm-scanout` could vanish from the
+    // process without a single line saying so.
+    log_always!(
         "{}",
         format_args!("{subsystem}: PANICKED: {msg}; subsystem stopped, app continues")
     );
@@ -710,6 +714,32 @@ fn server_thread_inner(
                                 revents: 0,
                             });
                         }
+                        // UNGATED, first only: the acceptor's own thread id, so a
+                        // later absence from `/proc/<pid>/task` is a fact about
+                        // this thread and not about the name it was given.
+                        static UP: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log_always!(
+                                "{}",
+                                format_args!(
+                                    "scan-out acceptor up: tid={}",
+                                    unsafe { libc::gettid() }
+                                )
+                            );
+                        }
+                        // UNGATED, counter-gated: proof the loop is still turning.
+                        // The cap/vsync eventfds wake it constantly, so this is a
+                        // liveness signal and not a per-connection one. Silence
+                        // here plus requests still arriving is the signature of an
+                        // acceptor that died — which is otherwise invisible,
+                        // because every exit path in this loop used to be gated.
+                        static POLLS: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if polls.is_multiple_of(20_000) {
+                            log_always!("{}", format_args!("scan-out acceptor alive: polls={polls}"));
+                        }
                         // Parked waiting for a connection: this row is what proves
                         // the daemon never accepted a request a shim timed out on.
                         diag::diag().set_role(diag::Role::Scanout, diag::State::ScanoutAccepting);
@@ -722,11 +752,11 @@ fn server_thread_inner(
                             if e.raw_os_error() == Some(libc::EINTR) {
                                 continue;
                             }
-                            log_info!("{}", format_args!("scan-out acceptor poll: {e}"));
+                            log_always!("{}", format_args!("scan-out acceptor poll: {e}"));
                             return;
                         }
                         if pfds[1].revents != 0 {
-                            log_info!("{}", "scan-out acceptor stopping");
+                            log_always!("{}", "scan-out acceptor stopping (stop fd)");
                             return;
                         }
                         // A push owes nothing to the allocator: it goes out
@@ -741,7 +771,7 @@ fn server_thread_inner(
                             if pfds[4 + i].revents == 0 {
                                 continue;
                             }
-                            if !asc::drain_retired(*fd) {
+                            if !asc::drain_retired(*fd, &asc_state) {
                                 let _ = gndrm_daemon::pushes::forget(*fd);
                                 // SAFETY: the peer closed; the registry held the
                                 // only claim on the descriptor.
@@ -754,17 +784,20 @@ fn server_thread_inner(
                         let fd = match server::accept_newest(listener) {
                             Ok(fd) => fd,
                             Err(e) => {
-                                log_info!(
-                                    "{}",
-                                    format_args!("accept(scanout): {e}; acceptor stopping")
-                                );
+                                log_always!(
+                                                                "{}",
+                                                                format_args!("accept(scanout): {e}; acceptor stopping")
+                                                            );
                                 return;
                             }
                         };
                         fds.lock().expect(&"fds poisoned").scanout = fd;
-                        log_info!(
+                        log_always!(
                             "{}",
-                            format_args!("scan-out channel connected (fd={fd})")
+                            format_args!(
+                                "scan-out channel connected (fd={fd}, peer={})",
+                                gndrm_daemon::server::peer_pid_of(fd)
+                            )
                         );
                         let outcome =
                             asc::serve_scanout(
@@ -787,7 +820,17 @@ fn server_thread_inner(
                                 guard.scanout = -1;
                             }
                         }
-                        log_info!("{}", format_args!("scan-out channel closed (fd={fd})"));
+                        log_always!(
+                            "{}",
+                            format_args!(
+                                "scan-out channel closed (fd={fd}, outcome={})",
+                                match outcome {
+                                    asc::ScanoutChannel::Closed => "closed",
+                                    asc::ScanoutChannel::Superseded => "superseded",
+                                    asc::ScanoutChannel::Stop => "stop",
+                                }
+                            )
+                        );
                         // A connection that asked for pushes keeps its
                         // registration when it only lost the allocator role: the
                         // cap, the grid and the frame-generation settings are
@@ -801,7 +844,7 @@ fn server_thread_inner(
                         if matches!(outcome, asc::ScanoutChannel::Superseded)
                             && gndrm_daemon::pushes::holds(fd)
                         {
-                            log_info!(
+                            log_always!(
                                 "{}",
                                 format_args!("scan-out channel {fd} keeps its push subscription")
                             );
@@ -811,7 +854,7 @@ fn server_thread_inner(
                             unsafe { libc::close(fd) };
                         }
                         if matches!(outcome, asc::ScanoutChannel::Stop) {
-                            log_info!("{}", "scan-out acceptor stopping");
+                            log_always!("{}", "scan-out acceptor stopping (channel Stop)");
                             return;
                         }
                         // Closed or Superseded: loop and adopt the newest connection
@@ -819,9 +862,17 @@ fn server_thread_inner(
                         // below returns immediately).
                     }
                 }));
+                let panicked = caught.is_err();
                 if let Err(e) = caught {
                     report_panic("gndrm-scanout", e.as_ref());
                 }
+                // UNGATED: the loop returning is the event every counter above
+                // depends on, and `panicked == false` means it returned rather
+                // than unwound — which no panic report would cover.
+                log_always!(
+                    "{}",
+                    format_args!("scan-out acceptor thread exiting (panicked={panicked})")
+                );
             })
             .ok()
     });

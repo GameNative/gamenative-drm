@@ -1313,72 +1313,81 @@ the guest's buffer reaches the panel, the picture is correct — but it is not t
 not because the panel did. Nothing about that is visible from the panel, and it is the
 one number that decides whether the route is cheaper than compositing.
 
-#### 9.7.2 The scan-out acceptor thread is gone
+#### 9.7.2 The acceptor was alive all along; its name was not
 
-The thread census answers it. On a live direct session the process carries
-`gndrm-render`, `gndrm`, `gndrm-vsync`, `gndrm-input`, `gndrm-warm`, `gndrm-diag`,
-`gndrm-rn0`, `gndrm-commit`, `gn-release` — and **no `gndrm-scanout`**. It was there at
-start-up, where it printed the handle-descriptor line (`asc: scan-out handle descriptors
-… ino=21357`), and it is not there afterwards. Sampling its CPU is not possible because
-there is nothing to sample.
+The first version of this section said `gndrm-scanout` was missing from
+`/proc/<pid>/task`. That was wrong, and wrong in the way that matters: the thread
+**was renamed**. The acceptor logs its own tid at start-up (`scan-out acceptor up:
+tid=7114`); `/proc/<pid>/task/7114` exists, sleeps in `poll`, and burns no CPU —
+under the name `Thread-56`. A census that looks for a name answers a different
+question than the one being asked, and "absent thread" was a conclusion drawn from
+a string that no longer existed.
 
-That single fact explains every other number measured on this route:
+So the acceptor runs, polls, and reads. The defect is what it read.
 
-| observation | explanation |
-|---|---|
-| `direct=` climbs at 133–170/s | the shim keeps sending `PresentRequest` |
-| daemon `published` stops at a few hundred | nobody is reading the channel to publish |
-| `notes` / `rnotes` frozen | the release note is pushed from the presenter that thread owns |
-| `park_timeouts` == `direct` | every slot is freed by `release_note_limit_ns()` |
-| `armed≈done` early on | the completion path works; its consumer is what went away |
-| no panic in logcat | the loop returned rather than unwound, or the reporting path did not run |
+#### 9.7.3 A present request on a retired connection is dropped
 
-So §9.7's premise — "the release fence never arrives" — was wrong, and §9.7.1's
-re-gating is what showed it: the fence arrives, the *acceptor* is not there to turn it
-into a note. The route still shows a correct, animating picture, which is why this
-survived a "the route works end to end" claim: the panel is fed by publishes that happen
-before the thread goes away, and a menu is forgiving of a frozen frame.
+`drain_retired` reads the connections that lost the allocator role but kept a push
+subscription. It handled `FrameAcquired`, `PresentMark` and `ScanoutAllocReq` — and
+had **no branch for `PresentRequest`**. A frame type nobody decodes falls through to
+`true`, which means "keep this connection", so the frame is discarded with no reply,
+no counter and no log.
 
-**Confirmed from the panel's own side.** `dumpsys SurfaceFlinger --latency` on the scanout
-layer (`gndrm-scanout#1088`) reports its newest latch as **961 s old** while the session's
-own census age was 930 s — the layer has not been given a frame since before this process
-started, and two samples 3 s apart are byte-identical. During the session the guest issued
-**158 344 present requests** (`direct=158344`, 170.3/s) into it. That is the freeze the user
-sees: a still image, not a slow animation.
+That is the whole defect, and it was measured on a live session:
 
-The same record holds the route's only real delivery window — 127 latches in 1.173 s while
-publishing still worked: **108 presents/s, median gap 8.4 ms** (the panel's own period), but
-**12 of 127 intervals doubled into 12–20 ms and one into 25 ms**. So even in the window where
-frames did reach the panel, roughly one latch in ten was missed. That is the judder, and it
-is a separate defect from the freeze: the frames arrive on a grid set by the shim's park
-bound (16.67 ms = two panel periods, measured `park_timeouts` 169.3/s against `acquires`
-170.3/s — **99.4 % of acquires expire**) which has no phase relationship with the 8.3 ms
-panel grid.
+```
+scan-out acceptor up: tid=7114
+scan-out channel connected (fd=326)
+... 8 supersedes in 9 s, all outcome=superseded ...
+direct: superseded ticket=1040 ino=21625 (published=317 superseded=720)   <- last publish
 
-**The next measurement is the acceptor's exit**, and it needs one probe rather than a
-theory: log the `ScanoutChannel` value `serve_scanout` returns and the accept loop's exit
-reason (`Closed` / `Superseded` / `Stop`), which today has no witness at all. `Stop` would
-mean the teardown signal fired; `Superseded` on every new connection would mean a
-connection churn that never settles; `Closed` would mean the shim's peer vanished and it
-is sending into a socket nobody holds.
+T0    acquires=19266 direct=19261 fallback=0 notes=950 park_timeouts=18309
+T+20  acquires=22674 direct=22669 fallback=0 notes=950 park_timeouts=21717
+```
 
-**What would fix it, and why neither is free.**
+The acceptor serves ~321 frames, the start-up supersede churn moves the guest's
+*presenting* connection to the retired list, and from then on every `PresentRequest`
+is read and thrown away. `fallback=0` and `direct` climbing at 170/s prove the shim's
+`sendmsg` succeeds — the writes land in a socket buffer nothing drains, which is why
+"the channel is alive" and "the frames are published" are different questions.
 
-- *Get the completion to the shim.* SF delivers the callback (§9.7.1), so the break is
-  between `on_complete` and the note. The suspect list is short and each item is
-  observable: `watch_release` is skipped when `ino == 0` or when no subscriber declared
-  `CAP_RELEASE_NOTE` (`asc.rs:928`), and `report_release` only runs from the watcher. The
-  counters to add are one per drop site, because the shim's `notes`/`rnotes` cannot say
-  which one. §7.5 would then hold as written.
-- *Stop needing it.* The shim could reserve rather than park: the daemon names the inode it
-  latched, the shim excludes that slot (and at most the one before it) and never waits. A
-  4-deep pool then gives the guest 2-3 free slots instead of 0. This is cheap and needs no
-  fence, but it is a *weaker* guarantee — it assumes SurfaceFlinger's hold is bounded by the
-  one period it was measured at, rather than knowing it. On a slow panel or a compositor
-  under load that assumption is exactly what tears.
+Each symptom follows from that one line: no publish → no `release_frame` and no fence
+watcher → `notes` frozen → every slot parks until `release_note_limit_ns()` → the guest
+is paced at 170/s by a timer → and the panel keeps the last of the 321 frames, which is
+the still image the user sees. **`dumpsys SurfaceFlinger --latency` agrees**: the scanout
+layer's newest latch is 961 s older than the session, with two samples 3 s apart identical.
 
-The measurement that decides between them is the completion rate under the leak-free
-condition, and it is one run.
+**Going for the obvious remedy costs the whole route, and that is measured.** The alloc
+branch's rule — close a connection you cannot serve — was tried first. It cures the freeze,
+because the shim falls back to the wl commit for every frame and the panel comes back to
+life, but it kills the direct route outright:
+
+```
+acquires=28319 commits=27250 direct=1063 direct_fb=27249 fallback=0 park_timeouts=262
+```
+
+`direct_fb` is the *fallback* counter: 27 249 present requests were attempted and every one
+was refused, so every frame went to the compositor. The shim does **not** reconnect on a
+send failure — it degrades to the composited path and stays there. A remedy that trades the
+freeze for the route is not a remedy.
+
+The presenter is session state, not per-connection state — `serve_scanout` and
+`drain_retired` publish through the same `AscState` and the same pool — so the correct
+answer is to **serve** the frame where it arrives. Closing is right for an `ScanoutAllocReq`
+(the pool does belong to the served connection) and wrong for a `PresentRequest`.
+
+**The fix, and what it does not settle.** Present requests on a retired connection are
+now closed instead of dropped (`asc.rs`, `drain_retired`), so a superseded presenting
+channel re-establishes itself within one frame. That addresses the freeze and the
+timeout pacing, which came from the same line.
+
+It does **not** address the start-up churn that produced a retired presenter in the
+first place: nine connections superseded each other in the first nine seconds of that
+session. Two clients — the guest's ICD and gamescope's own interposer — legitimately
+open this channel, and `accept_newest` gives the allocator role to whichever connected
+last. A presenting client that loses that race reconnects, which works but costs a
+round trip per loss. Whether the allocator role should follow the *presenting* client
+rather than the newest connection is the design question this revealed, and it is open.
 
 ---
 

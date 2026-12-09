@@ -218,7 +218,7 @@ static COMPLETE_DUPFAIL: AtomicU64 = AtomicU64::new(0);
 static COMPLETE_WATCH: AtomicU64 = AtomicU64::new(0);
 /// Calls to [`report_completion_yield`], and the cadence of its line.
 static COMPLETE_CALLS: AtomicU64 = AtomicU64::new(0);
-const COMPLETE_LOG_EVERY: u64 = 1200;
+const COMPLETE_LOG_EVERY: u64 = 200;
 static COMPLETE_LAST_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// One measured hold: `latch_ns` is when SurfaceFlinger showed the frame the
@@ -3828,7 +3828,7 @@ pub fn serve_scanout(
             if pfds[6 + i].revents == 0 {
                 continue;
             }
-            if !drain_retired(*fd) {
+            if !drain_retired(*fd, asc) {
                 let _ = gndrm_daemon::pushes::forget(*fd);
                 // SAFETY: the peer closed; this registry held the only claim.
                 unsafe { libc::close(*fd) };
@@ -5279,7 +5279,7 @@ pub(crate) fn note_produced(acq: FrameAcquired) {
 /// Allocation is not served here: the pool belongs to whichever connection holds
 /// it, so an alloc request on a retired connection is left to the shim's own
 /// timeout, exactly as it was before any of this.
-pub(crate) fn drain_retired(fd: RawFd) -> bool {
+pub(crate) fn drain_retired(fd: RawFd, asc: &Arc<Mutex<AscState>>) -> bool {
     // Every inbound type, not just the alloc request: a short buffer on a
     // SEQPACKET connection truncates the frame instead of failing it.
     let mut buf = [0u8; gndrm_uapi::wire::INBOUND_MAX];
@@ -5299,6 +5299,51 @@ pub(crate) fn drain_retired(fd: RawFd) -> bool {
         note_produced(acq);
     } else if let Some(mark) = PresentMark::decode(&buf[..n]) {
         note_present_mark(mark);
+    } else if let Some(req) = PresentRequest::decode(&buf[..n]) {
+        // A present request on a retired connection — and this function used to
+        // have no branch for it at all, so the frame was read and discarded.
+        //
+        // That is the bug that froze the panel. The allocator role goes to the
+        // newest connection, the guest's *presenting* channel loses that race
+        // during start-up, and every frame after it was dropped here: no publish,
+        // no release note, `park_timeouts` == `acquires`, the guest paced at
+        // 170/s by `release_note_limit_ns()`, and the layer holding its last
+        // frame.
+        //
+        // It is served rather than refused. Closing the connection (which is the
+        // right answer for an alloc request, whose pool belongs to the served
+        // connection) is *not* right here: the shim does not reconnect on a send
+        // failure, it falls back to the wl commit for every frame — measured, and
+        // it costs the whole route. The presenter is shared session state, not
+        // per-connection, so publishing from a retired connection is the same
+        // call `serve_scanout` makes on its own path.
+        static PRESENT_ON_RETIRED: AtomicU32 = AtomicU32::new(0);
+        let n = PRESENT_ON_RETIRED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_multiple_of(600) {
+            log_always!(
+                "{}",
+                format_args!(
+                    "asc: publishing a present request read on a retired connection (fd={fd}, ino={}, {n} this session)",
+                    req.ino
+                )
+            );
+        }
+        let out = asc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_direct(req.ino, req.ticket, req.id, None);
+        if out == gndrm_daemon::DirectPresent::Refused {
+            static REFUSED_SEEN: AtomicBool = AtomicBool::new(false);
+            if !REFUSED_SEEN.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "direct: request on a retired connection refused (route is no longer direct) ino={}",
+                        req.ino
+                    )
+                );
+            }
+        }
     } else if ScanoutAllocReq::decode(&buf[..n]).is_some() {
         // An allocation on a retired connection. The pool belongs to the
         // connection in service, so this one cannot be answered here — and
@@ -5312,7 +5357,6 @@ pub(crate) fn drain_retired(fd: RawFd) -> bool {
     }
     true
 }
-
 /// Push the current frame cap, and the frame-generation settings that ride with
 /// it, to every subscriber. Both go out because one wake cannot say which of
 /// them moved.
