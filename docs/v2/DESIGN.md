@@ -1339,6 +1339,22 @@ into a note. The route still shows a correct, animating picture, which is why th
 survived a "the route works end to end" claim: the panel is fed by publishes that happen
 before the thread goes away, and a menu is forgiving of a frozen frame.
 
+**Confirmed from the panel's own side.** `dumpsys SurfaceFlinger --latency` on the scanout
+layer (`gndrm-scanout#1088`) reports its newest latch as **961 s old** while the session's
+own census age was 930 s — the layer has not been given a frame since before this process
+started, and two samples 3 s apart are byte-identical. During the session the guest issued
+**158 344 present requests** (`direct=158344`, 170.3/s) into it. That is the freeze the user
+sees: a still image, not a slow animation.
+
+The same record holds the route's only real delivery window — 127 latches in 1.173 s while
+publishing still worked: **108 presents/s, median gap 8.4 ms** (the panel's own period), but
+**12 of 127 intervals doubled into 12–20 ms and one into 25 ms**. So even in the window where
+frames did reach the panel, roughly one latch in ten was missed. That is the judder, and it
+is a separate defect from the freeze: the frames arrive on a grid set by the shim's park
+bound (16.67 ms = two panel periods, measured `park_timeouts` 169.3/s against `acquires`
+170.3/s — **99.4 % of acquires expire**) which has no phase relationship with the 8.3 ms
+panel grid.
+
 **The next measurement is the acceptor's exit**, and it needs one probe rather than a
 theory: log the `ScanoutChannel` value `serve_scanout` returns and the accept loop's exit
 reason (`Closed` / `Superseded` / `Stop`), which today has no witness at all. `Stop` would
