@@ -507,13 +507,7 @@ impl Device {
                 if crate::foreign::publishable(fb) {
                     return None;
                 }
-                let ino = self
-                    .stores
-                    .gems
-                    .get(fb.handles.first()?)
-                    .map(|g| g.ino)
-                    .unwrap_or(0);
-                Some((name, plane.fb_id, fb.modifier[0], fb.pixel_format, fb.width, fb.height, ino))
+                Some((name, plane.fb_id, fb.modifier[0], fb.pixel_format, fb.width, fb.height, fb.ino))
             });
         if let Some((name, fb_id, modifier, format, w, h, ino)) = unpublishable {
             self.reject(|| {

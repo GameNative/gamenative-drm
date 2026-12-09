@@ -236,6 +236,7 @@ mod tests {
             pitches: [pitch, 0, 0, 0],
             offsets: [offset, 0, 0, 0],
             modifier: [0; 4],
+            ino: 0,
         }
     }
 

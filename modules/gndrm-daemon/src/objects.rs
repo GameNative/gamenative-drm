@@ -152,6 +152,15 @@ pub struct Framebuffer {
     pub pitches: [u32; 4],
     pub offsets: [u32; 4],
     pub modifier: [u64; 4],
+    /// The `st_ino` of the first plane's dma-buf, captured from the GEM store at
+    /// `ADDFB2` time.
+    ///
+    /// Kept here rather than looked up later because gamescope closes the GEM
+    /// handle immediately after registering the framebuffer (kernel semantics:
+    /// the FB holds its own reference), so by the time a commit is validated the
+    /// handle is gone and the lookup answers nothing. Without it a refusal can
+    /// name the framebuffer's geometry but never *whose* it is.
+    pub ino: u64,
 }
 
 /// A property blob (`CREATEPROPBLOB`); phase 1: arbitrary bytes + the

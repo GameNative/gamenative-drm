@@ -2430,6 +2430,11 @@ impl Device {
                 pitches: cmd.pitches,
                 offsets: cmd.offsets,
                 modifier: cmd.modifier,
+                ino: self
+                    .stores
+                    .gems
+                    .get(&cmd.handles[0])
+                    .map_or(0, |gem| gem.ino),
             },
         );
         // Teach the presentation layer this geometry, so a length-only scan-out
