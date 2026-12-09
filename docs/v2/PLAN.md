@@ -50,6 +50,29 @@ the 3.7 pp figure.
 + gate is ≥ 2.5 pp, the route's ceiling drops to ~0.6 pts of 8 cores and **E2–E4
 should not be built**. If it is 1.5–2 pp, the estimate stands.
 
+**Result — run.** Hades II title screen, 358.6 fps, uncapped, mailbox, gate off,
+panel 120.98 Hz, 30 s window on device `3a59aa7b`:
+
+| group | pp of one core |
+|---|---|
+| `gndrm` (atomic emulation) | 1.03 |
+| `gndrm-vsync` | 0.43 |
+| `gn-release` | 0.23 |
+| `gndrm-commit` (publish worker) | **0.00** |
+| **daemon total** | **1.73** |
+| shim (`gn-present` 1.26 + `gn-wl-dispatch` 0.30) | 1.56 |
+| `gamescope` | 5.45 |
+| **display stack** | **8.73** = 1.09 pts of 8 |
+
+**Gate passed with room**: publish + release + gate is **0.23 pp**, an order of
+magnitude below the 2.5 pp stop condition. Publish is not merely cheap — `gndrm-commit`
+is at zero, because the ASC `apply` is one-way and the binder cost lands in
+SurfaceFlinger. **Proceed to E1.**
+
+Two caveats this run established and that E5 must respect: `gamescope`'s 5.45 pp is an
+**uncapped ceiling** (353 commits/s), so a capped session's saving is nearer 0.6 pts;
+and the run exposed the missing coalescing rule that §7.6 and E3 step 5 now carry.
+
 **Revert.** None needed.
 
 ---
@@ -188,12 +211,21 @@ impl, and the engagement test in `publish`).
    - `Direct` + a commit resolving to `last_direct` → present nothing; any other →
      `Composited`, present once, one-way for the session.
    Every transition logged once, ungated. Full rules: `DESIGN.md` §7.2.
-5. While `Direct`, `ioctl_atomic` for a non-test commit **always returns the flip
+5. **`publish_direct` coalesces to the panel's latch grid** (`DESIGN.md` §7.6). At most
+   one publish per latch point, the same grid `gndrm-vsync` already tracks. A
+   `PresentRequest` arriving inside the current period becomes the pending frame, and
+   the frame it superseded is answered with an immediate `BufferReleased` for its
+   ticket — without that note the 3-deep pool starves in three frames.
+   This is measured, not defensive: the composited route takes 353 commits/s and
+   publishes 120.8/s (`publish=1208 vsyncs=1210` on the device capture), a 2.9:1
+   coalesce that `publish_direct` does not inherit. A capped session never reaches the
+   path (121/s in, 121 out), so the rule is a no-op there and costs nothing.
+6. While `Direct`, `ioctl_atomic` for a non-test commit **always returns the flip
    event and never an error** (`DRMBackend.cpp:4718` hangs on a refusal), and
    presents nothing when the commit resolves to `last_direct`; otherwise it presents
    once and disengages. `TEST_ONLY` still validates normally.
-6. `RouteNote` pushed on subscribe and on every change, with `seq`.
-7. Disengage on `nativeRetargetSurface` and `nativeStop`: the layer the buffers were
+7. `RouteNote` pushed on subscribe and on every change, with `seq`.
+8. Disengage on `nativeRetargetSurface` and `nativeStop`: the layer the buffers were
    fitted to is gone, and the pool is torn down.
 
 **Gate.**
@@ -208,6 +240,10 @@ impl, and the engagement test in `publish`).
   anything else presents once and leaves the device on `Composited`. The "always
   returns a flip" case is the one that hangs a session if it is wrong — assert it for
   every branch of all three states.
+- Coalescing, three cases: two `PresentRequest`s inside one period publish **once**,
+  and the superseded one gets a `BufferReleased` for its ticket; a request in the next
+  period publishes; a stream at exactly the panel rate publishes every one (the capped
+  case must not lose frames).
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
 - On device, before E4 lands: the ICD still takes the wl path, the route engages and
   **times out after 500 ms** (no `PresentRequest` exists yet), and the session is
@@ -293,6 +329,13 @@ only difference is which route the daemon chose.
 between the arms makes the build the variable; if the two APKs differ in anything but
 the constant, say the pair is unmatched and do not publish the delta.
 
+**State the cap, because the answer differs by a factor of ~1.6.** E0 measured 1.09 pts
+of 8 on an **uncapped** title screen, where `gamescope` costs 5.45 pp for 353 commits/s.
+A capped session hands it 121/s and the per-commit share falls to roughly 3 pp, putting
+the saving nearer **0.6 pts**. Run the arms at the cap the product actually ships
+(120 on a 120 Hz panel) and report that one; an uncapped arm is a ceiling, not a
+result. If both are run, they are two findings, not one.
+
 Adjacent pair, plateau-gated, same room and save, 240 s each at the 120 cap, on
 battery if the question is power and on the charger with a fixed order and 3
 repetitions if it is CPU.
@@ -315,12 +358,21 @@ Measure, in this order:
    windowed dialog raised mid-session (must disengage once and appear, `DESIGN.md`
    §7.2); a cursor in mouse mode (must stay composited); suspend and resume.
 
-One more reading the arms must produce, because the estimate depends on it and nothing
-else measures it: **the number of frames presented twice during `Switching`.** The
-state deliberately presents gamescope's commit and then the daemon's direct publish for
-the same content, so a switch that never completes would show as a steady duplicate
-rate rather than as a fault. Expect it to be a handful per session; a rate that grows
-across the window means the shim is not honouring `RouteNote`.
+Three more readings the arms must produce, because nothing else measures them:
+
+- **The publish-to-vsync ratio on the direct arm.** `published` must track `vsyncs`
+  ~1:1 (`DESIGN.md` §7.6). If it reads 2.9:1 the coalescing rule is missing or its
+  latch never advances, and the arm is publishing the guest's rate rather than the
+  panel's — which invalidates the CPU comparison outright, because that arm is doing
+  2.9× the binder traffic of the control.
+- **The superseded rate.** Expressible as a share of presents. It must equal the
+  overproduction ratio (presents ÷ panel), not approach 100 %: all-superseded means the
+  latch grid is wrong, none-superseded in an uncapped session means coalescing is off.
+- **Frames presented twice during `Switching`.** The state deliberately presents
+  gamescope's commit and then the daemon's direct publish for the same content, so a
+  switch that never completes shows as a steady duplicate rate rather than as a fault.
+  Expect a handful per session; a rate that grows across the window means the shim is
+  not honouring `RouteNote`.
 
 **Decision rule, written before the run:**
 

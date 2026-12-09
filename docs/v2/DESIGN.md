@@ -605,7 +605,48 @@ Consequence worth stating: on the direct route the panel paces the producer by
 construction, not by measurement. A 3-deep pool backs up on the panel's own release,
 which is the strongest back-pressure the stack can express.
 
-### 7.6 State machine
+### 7.6 Publishing at the panel's rate, not the guest's
+
+**The rule the composited route gets for free and this one does not.** gamescope paints
+only when a vblank comes, so it takes 353 commits/s and publishes 120.8/s. Measured on
+device, from the daemon's own line (`vsync: check … period=8265.815us (120.980 Hz)
+publishes=1208 vsyncs=1210`): the paint stage coalesces **2.9 : 1**, and that ratio is
+the guest's rate divided by the panel's, i.e. it varies with the scene.
+
+`publish_direct` has no such stage. One `PresentRequest` per present, one publish — so
+on the session that was measured it would issue **353 publishes/s**, 2.9× the binder
+traffic, 2.9× the release watches, and two of every three frames discarded by
+SurfaceFlinger. On the most common configuration there is, the "cheaper" route would be
+the more expensive one.
+
+So the daemon coalesces, and the rule is the one it already implements for the
+composited route: **at most one publish per latch point.**
+
+```
+on PresentRequest(ino, ticket, id, fence):
+    if now < next_latch_ns
+    then supersede: remember (ino, ticket, id, fence) as the pending frame
+                    push BufferReleased{ticket} for the frame just superseded
+    else publish now, next_latch_ns = now + panel period
+```
+
+`next_latch_ns` is the same grid `gndrm-vsync` already tracks for the latch stamps
+(`vsync.rs`), so this adds no new clock. Two parts matter as much as the rule:
+
+- **A superseded request is answered immediately.** Its slot was parked on a release
+  that will now never come; without a note the 3-deep pool starves within three frames.
+  This is exactly the `discard` outcome the shim already counts (`present.rs`), so the
+  vocabulary exists on both sides.
+- **A capped session never reaches this path.** At the cap the guest presents at the
+  panel rate already (121/s, measured), so there is nothing to coalesce and the rule is
+  a no-op. It exists for the uncapped session, which is the one that would otherwise pay
+  for it.
+
+What coalescing costs is latency: a frame arriving just after a latch waits a period.
+The composited route already pays exactly that, and it is the same trade the guest made
+when it chose to run at 353 fps against a 121 Hz panel.
+
+### 7.7 State machine
 
 ```
   session start
@@ -646,7 +687,14 @@ deadline (the shim may never honour `RouteNote`).
 Each needs a log line before this ships, or it cannot be diagnosed on device. The
 daemon runs in the app process, which no container `GNDRM_LOG_*` reaches
 (`v1/performance/01` §"the gates that would measure this are not"), so these lines
-are **ungated**, like `gndrm-daemon: commit #N` (`commit.rs:201`).
+are **ungated**, written through the sink `Device::set_always_logger` installs
+(`gndrm-daemon/src/lib.rs:816`, `gndrm-android/src/lib.rs:849`, `log::daemon_always`).
+
+The mechanism is verified on device: `gndrm-daemon: vsync: check`, `sf mark` and
+`sf hold` all appear in `logcat` with no gate set. The commit probe
+(`gndrm-daemon: commit #N`, `commit.rs:201`) does **not** appear in the build measured
+for this design even though it prints through the same sink — treat it as unproven, and
+do not build an E5 reading on it until it is seen.
 
 | symptom | cause | line | recovery |
 |---|---|---|---|
@@ -661,6 +709,9 @@ are **ungated**, like `gndrm-daemon: commit #N` (`commit.rs:201`).
 | every frame falls back | shim never got `RouteNote` | `proxy direct: route=0, wl commit` (once) | none needed |
 | `ENOENT` per frame | ino not pooled | `direct: ino= not pooled` | per-frame fallback |
 | gamescope still paints while direct | the ICD is still committing | `direct: gamescope commit #N ignored` | check the ICD's route flag |
+| pool starves while uncapped | coalescing superseded a request without answering its release | `direct: superseded ticket= without a release` | a superseded request must push `BufferReleased` (§7.6) |
+| uncapped session presents 2.9× more than the panel | coalescing missing or `next_latch_ns` never advancing | `direct: published=N vsyncs=M` (must track ~1:1) | the rule in §7.6 |
+| latency up, no CPU change | coalescing too aggressive (two latch points instead of one) | `direct: superseded=N published=M ratio=` | check the ratio against the panel period |
 
 ---
 
@@ -688,9 +739,42 @@ path's own CPU per frame.
 composited route presents anyway, and is bounded at 500 ms, so its cost is a constant
 of the session rather than a rate.
 
-All of it is **modelled** from two measured inputs, with one unknown: how much of
-the daemon's 3.7 pp is emulation rather than publish. E0 in `PLAN.md` measures that
-with two `/proc` snapshots and no build, and closes the range to ±0.2 pts.
+### 9.1 E0, run: the split is measured
+
+Two `/proc` snapshots 30 s apart, Hades II title screen, 358.6 fps, uncapped, mailbox,
+gate off, panel measured by the daemon at 120.98 Hz. Per-thread deltas, pp of one core:
+
+| group | pp | pts of 8 |
+|---|---|---|
+| `gndrm` (serve loop: parse, validate, apply, queue) | **1.03** | 0.13 |
+| `gndrm-vsync` (latch grid) | 0.43 | 0.05 |
+| `gn-release` (release fence watcher) | 0.23 | 0.03 |
+| `gndrm-input` | 0.03 | — |
+| `gndrm-commit` (the publish worker) | **0.00** | — |
+| **daemon total** | **1.73** | 0.22 |
+| shim in the guest (`gn-present` 1.26 + `gn-wl-dispatch` 0.30) | 1.56 | 0.20 |
+| `gamescope` (xwm 3.49, wl 0.93, img 0.60, kms 0.40) | **5.45** | 0.68 |
+| **display stack** | **8.73** | **1.09** |
+
+Three results, and the first two change the design:
+
+1. **The floor is free.** The gate was "if publish + release + gate ≥ 2.5 pp, do not
+   build this". Publish + release measured **0.23 pp**. `gndrm-commit` is at zero: the
+   ASC `apply` is one-way, so the binder cost lands in SurfaceFlinger, not in the
+   daemon. The publish path this route keeps costs nothing measurable.
+2. **60 % of the daemon is the thing the route deletes.** 1.03 of 1.73 pp is the atomic
+   emulation. That is the strongest confirmation the inference targets the right code.
+3. **`gamescope`'s 5.45 pp is an uncapped ceiling.** It is earned at 353 commits/s. A
+   capped session hands it 121/s and would cost roughly 3 pp by per-commit
+   extrapolation, which is why §8's capped-capture figure was 4.2 and this one is 5.45.
+   The saving on a capped session is therefore nearer **0.6 pts** of 8, not 1.0.
+
+Deletable on this capture: `gamescope` 5.45 + `gndrm` 1.03 + most of the shim's 1.56
+≈ **7.5 pp = 0.94 pts of 8**, against a session at 22.2 % busy → **−4.2 %**. Inside the
+modelled band, at its upper end because this scene is uncapped.
+
+All of the above is one device, one title, one scene. The band stands as the estimate;
+the split is now measured rather than assumed.
 
 ---
 
