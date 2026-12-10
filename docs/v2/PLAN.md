@@ -812,11 +812,21 @@ buffer as 10-bit scans out. The instrument that would say why is dead in this fo
 `LIFTOFF_DEBUG` never prints. Raising that scope is a gamescope patch and wants its own round
 under the two-PR rule.
 
+**Narrowed by a second device.** On a MediaTek MT6899 / Mali-G720 (API 36, GLES), the same
+`rgba` + format-1 configuration **engages the route and takes a direct present**
+(`direct: shim switched (first direct present ino=1714683)`), and the vendor gate answers
+`vendor=other advertised=[linear]` as designed. So the paragraph above is Adreno's behaviour,
+not RGBA's, and E7's portability half is now verified on two vendors rather than argued from one.
+
+That run also found two defects that belong to no vendor and are cheaper than E7's remainder:
+the switch handshake loses a 500 ms race against a shim whose note reader ran ~505 ms behind
+(the verdict arrived 4 ms after the abandon, and `spent` then blocks re-engagement for the
+session), and one composite commit disengages the route for good on a title that alternates
+between scanning out the guest's buffer and compositing its own. Both are in `DESIGN.md` §9.15.
+
 **The same finding, stated as its own problem:** `layout.rs` forces `Rgba8888` on API 36+ with
-a GLES render engine, and `Rgba8888` with HDR off puts the pool on format 1. So every Android
-16 GLES device that runs SDR never gets the direct route — the rule that stops
-SurfaceFlinger aborting on `kBGRA_8888` quietly costs the route. That is worth a step of its
-own and is not E7's to fix.
+a GLES render engine, and `Rgba8888` with HDR off puts the pool on format 1. On Adreno that
+costs the direct route outright. That is worth a step of its own and is not E7's to fix.
 
 **Risk, named before the run.**
 

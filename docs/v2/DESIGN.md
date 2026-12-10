@@ -2530,6 +2530,51 @@ Two consequences worth stating while they are cheap:
 * HDR is a *different* format (43) and is tight on both vendors, so E7's compression cannot ride on
   the HDR path on either device.
 
+**A second SoC narrows the `rgba` claim to Adreno, and finds two route defects that belong to no
+vendor.** Same payload (`20261210.6`), a MediaTek MT6899 / Mali-G720 on API 36 with the GLES render
+engine, Nidhogg at 960×600 into a 1152×720 plane rect in a 1280×720 mode:
+
+```text
+scan-out layout rgba (rule: sdk=36 re=gles)
+scan-out layout=rgba ahb=1 hdr=0 formats=3 vendor=other measured=linear advertised=[linear]
+direct: engaged (commit scanned out a buffer the guest presented, at crtc 1152x720+(63,0))
+direct: shim switched (first direct present ino=1714683)
+direct: disengaged (commit ino=187119042 is not a buffer the guest presented — the
+        compositor has its own pixels); one-way for the session
+```
+
+Two things follow.
+
+* **The `rgba` blocker is Adreno's, not RGBA's.** On Mali the same 8-bit pool format engages the
+  route and takes a real direct present. So the sentence above must be read as *"`AHardwareBuffer`
+  format 1 on Adreno under SDR does not route"* — the earlier, broader phrasing was one device's
+  behaviour generalised too far. It also shows the vendor gate working on a second vendor for the
+  first time: `vendor=other` → `advertised=[linear]`, which is E7's portability half verified
+  rather than argued.
+* **The upscale rule reproduces.** 960×600 into a 1152×720 rect is a 1.2× scan-out, pillar-boxed,
+  with the default filter — and the route engages, exactly as §9.13.4 says it must once the shader
+  filter is out of the way.
+
+**Two route defects this device exposed, neither of them vendor-specific:**
+
+1. **The switch handshake loses a race with the shim's note reader.** Engage at `23:02:45.280`,
+   abandon at `23:02:45.781` (`ROUTE_SWITCH_MAX_NS` = 500 ms, on the nose), and the shim applied
+   `composited -> direct seq=1` at `23:02:45.785` — reading *both* the direct note and the
+   abandoning composited note in one burst. So the shim consumed the verdict ~505 ms after it was
+   published. `RouteState::timeout` then sets `spent`, so the session can never re-engage. A
+   handshake that assumes the subscriber reads within half a second is a handshake that fails on a
+   device where it does not; the lag is the thing to measure next, and the deadline is the thing
+   that should tolerate it.
+2. **One composite commit costs the session.** `a_foreign_commit_disengages_for_good` is deliberate
+   — "a session that needed the compositor once will need it again" — and on this title that
+   reasoning does not hold: gamescope alternates between scanning the guest's buffer out and
+   compositing its own, so the first composite commit ends the route for the run. The rule is right
+   for a session that *starts* composited and wrong for one that alternates, and telling those two
+   apart needs a rate or a dwell, not a single observation.
+
+Both are cheap next to E7's remaining work and both would convert whole sessions from composited to
+direct on any vendor.
+
 **Why the compressed arm still ships off.** The only pool format this device's gralloc
 compresses is format 1, and format 1 under SDR is the one configuration that does not route.
 Compression is therefore unreachable in any session that carries every frame, on this device,
