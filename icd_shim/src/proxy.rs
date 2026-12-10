@@ -1198,7 +1198,9 @@ fn lsfg_barrier(
 fn note_frame_generated() {
     let generated = GEN_COMMITS.fetch_add(1, Ordering::Relaxed) + 1;
     let acquired = ACQ_COUNT.load(Ordering::Relaxed);
-    crate::scanout::send_frame_acquired(acquired, u64::from(generated));
+    // Throttled to one report per panel period: the pair is cumulative, so a
+    // generated frame's total is carried by the next report either way.
+    crate::scanout::maybe_send_frame_acquired(acquired, u64::from(generated));
 }
 
 /// Commit a slot the present path did not produce (a generation destination).
@@ -2693,6 +2695,19 @@ unsafe fn commit_real(sc: *mut GnSwapchain, idx: i32, fence_ms: u128) {
                 // cancelled here rather than left to the bound.
                 crate::present::cancel_feedback(feedback_token);
                 N_DIRECT_OK.fetch_add(1, Ordering::Relaxed);
+                // The release notes have to be read somewhere, and this is the
+                // only thing that happens once per frame on this route: there is
+                // no wl_buffer, so `on_buffer_release` — the composited route's
+                // reader — never fires, and the acquire-side reader is only
+                // reached when no slot is free (`slot_waits` 0 at 1:1). Without
+                // this the daemon's notes filled a socket nobody drained:
+                // measured 301 delivered against 5 683 dropped `EAGAIN`, and
+                // every park left to its deadline.
+                //
+                // Before the park, not after: the note for *this* frame cannot
+                // have arrived yet, and a drained backlog is what frees the
+                // slots parked by earlier frames.
+                crate::scanout::poll_notes();
                 // Park under the lock, with `in_flight`: the acquire loop reads
                 // both while holding it, and the daemon's note is what will
                 // unpark this slot (`slot_just_freed`).
@@ -3832,9 +3847,10 @@ unsafe fn gn_acquire_common(
     // a message the socket refuses is carried by the next one.
     let acquired = ACQ_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     // With what generation has inserted so far: the pair is what the session has
-    // produced, and the daemon turns the deltas into the app's frame ring. Sent
-    // once per acquired frame, so the ring's granularity is one frame.
-    crate::scanout::send_frame_acquired(
+    // produced, and the daemon turns the deltas into the app's frame ring.
+    // Throttled to one report per panel period — the deltas are what the ring
+    // counts, so a report carrying two frames says what two reports did.
+    crate::scanout::maybe_send_frame_acquired(
         acquired,
         GEN_COMMITS.load(Ordering::Relaxed).into(),
     );
@@ -11417,7 +11433,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
     };
     // Since the last line, so each line reads one window's cadence.
     let gaps = COMMIT_GAPS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
-    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} commits={} direct={} direct_fb={} dr={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
+    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} acq_rep=[sent:{} skipped:{}] commits={} direct={} direct_fb={} dr={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} reldrop=[stale:{} predates:{} age:<1p:{} 1-2p:{} 2-3p:{} >=3p:{}] noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
         mode_name(line.declared),
         line.source,
         if route { "gamescope" } else { "x11" },
@@ -11427,6 +11443,8 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         line.acquire,
         line.generate,
         N_ACQ.load(Ordering::Relaxed),
+        crate::scanout::frame_report_counts().0,
+        crate::scanout::frame_report_counts().1,
         N_COMMIT_OK.load(Ordering::Relaxed),
         N_DIRECT_OK.load(Ordering::Relaxed),
         N_DIRECT_FALLBACK.load(Ordering::Relaxed),
@@ -11464,6 +11482,12 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         NOTES_APPLIED.load(Ordering::Relaxed),
         PARK_TIMEOUTS.load(Ordering::Relaxed),
         crate::scanout::release_notes_received(),
+        crate::scanout::release_drop_counts()[0],
+        crate::scanout::release_drop_counts()[1],
+        crate::scanout::release_drop_counts()[2],
+        crate::scanout::release_drop_counts()[3],
+        crate::scanout::release_drop_counts()[4],
+        crate::scanout::release_drop_counts()[5],
         NOID_AT_COMMIT.load(Ordering::Relaxed),
         NOTELAG[0].load(Ordering::Relaxed),
         NOTELAG[1].load(Ordering::Relaxed),

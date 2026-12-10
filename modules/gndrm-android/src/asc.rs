@@ -840,6 +840,18 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     let prev = ctx.replaced_ctx.load(Ordering::Acquire);
     if fd < 0 {
         COMPLETE_NOFENCE.fetch_add(1, Ordering::Relaxed);
+        // No fence means nothing outside holds the buffer this transaction
+        // replaced, so it is free *now* and the producer is told so rather than
+        // left to infer it from silence. The shim's park has no other way to
+        // learn it: on the direct route there is no wl_buffer release.
+        if !prev.is_null() {
+            emit_release(
+                (*prev).ino,
+                (*prev).release_ticket.load(Ordering::Acquire),
+                (*prev).latch_ns.load(Ordering::Relaxed),
+                gndrm_uapi::wire::RELEASE_UNWATCHED,
+            );
+        }
     }
     if fd >= 0 {
         if prev.is_null() {
@@ -955,13 +967,20 @@ fn report_completion_yield(pace: PaceCounts) {
     log_always!(
         "{}",
         format_args!(
-            "sf fence: armed={} done={done} +{in_window}/window watch={} noctl={} nofence={} noprev={} dupfail={} | pace published={} superseded={} pending={}",
+            "sf fence: armed={} done={done} +{in_window}/window watch={} noctl={} nofence={} noprev={} dupfail={} | rel watch={} refused={} report={} push=[sent:{} eagain:{} nosink:{} dead:{}] | pace published={} superseded={} pending={}",
             ARMED.load(Ordering::Relaxed),
             COMPLETE_WATCH.load(Ordering::Relaxed),
             COMPLETE_NOCTL.load(Ordering::Relaxed),
             COMPLETE_NOFENCE.load(Ordering::Relaxed),
             COMPLETE_NOPREV.load(Ordering::Relaxed),
             COMPLETE_DUPFAIL.load(Ordering::Relaxed),
+            REL_WATCH_N.load(Ordering::Relaxed),
+            REL_WATCH_REFUSED.load(Ordering::Relaxed),
+            REL_REPORT_N.load(Ordering::Relaxed),
+            gndrm_daemon::pushes::push_counts()[0],
+            gndrm_daemon::pushes::push_counts()[1],
+            gndrm_daemon::pushes::push_counts()[2],
+            gndrm_daemon::pushes::push_counts()[3],
             pace.published,
             pace.superseded,
             pace.pending
@@ -1133,6 +1152,15 @@ static RELEASE_THREAD: AtomicBool = AtomicBool::new(false);
 /// reported released and the case is counted.
 const RELEASE_WATCH_MAX: Duration = Duration::from_millis(500);
 
+/// The release path, split where it can fail: fences handed to the watcher, of
+/// which `watch` was given and `refused` was dropped because no sink wanted the
+/// note (or the buffer had no inode), then `report`, which is a note actually
+/// handed to `pushes`. `rnotes` in the shim counts what arrived; these say which
+/// step lost the rest.
+static REL_WATCH_N: AtomicU64 = AtomicU64::new(0);
+static REL_WATCH_REFUSED: AtomicU64 = AtomicU64::new(0);
+static REL_REPORT_N: AtomicU64 = AtomicU64::new(0);
+
 /// Fences the watcher may hold at once. A session has one per buffer in the
 /// pool; a producer that stopped presenting leaves its last ones behind, and
 /// they must not accumulate.
@@ -1146,10 +1174,12 @@ fn watch_release(ino: u64, ticket: u64, fd: RawFd, latch_ns: u64) {
     // session, because the subscriber that matters may connect after the first
     // buffers are already in flight.
     if ino == 0 || !gndrm_daemon::pushes::wants(CAP_RELEASE_NOTE) {
+        REL_WATCH_REFUSED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the descriptor was duplicated for this call.
         unsafe { libc::close(fd) };
         return;
     }
+    REL_WATCH_N.fetch_add(1, Ordering::Relaxed);
     if !RELEASE_THREAD.swap(true, Ordering::Relaxed) {
         let _ = thread::Builder::new()
             .name("gn-release".to_string())
@@ -1176,6 +1206,24 @@ fn watch_release(ino: u64, ticket: u64, fd: RawFd, latch_ns: u64) {
 fn report_release(ino: u64, ticket: u64, fd: RawFd, latch_ns: u64, source: u64) {
     // SAFETY: the descriptor was created for the watcher and is closed once.
     unsafe { libc::close(fd) };
+    emit_release(ino, ticket, latch_ns, source);
+}
+
+/// The note itself, for a release that has no fence to wait on.
+///
+/// `SurfaceFlinger` reports a release fence only while the buffer it replaced is
+/// still in use; when it reports none, nothing outside holds that buffer and the
+/// producer may write it again *now*. That case used to produce no note at all —
+/// counted as `nofence` and otherwise ignored — so the shim's park waited out its
+/// two-period deadline for a buffer that was already free. Measured at 1:1 on
+/// device: 1 499 of 9 599 completions had no fence, and `park_timeouts` was 54 %
+/// of acquires even after every `EAGAIN` was removed.
+fn emit_release(ino: u64, ticket: u64, latch_ns: u64, source: u64) {
+    if !gndrm_daemon::pushes::wants(CAP_RELEASE_NOTE) {
+        REL_WATCH_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    REL_REPORT_N.fetch_add(1, Ordering::Relaxed);
     // The hold: from the panel taking this buffer to SurfaceFlinger letting it
     // go. Sampled here rather than at the buffer's next publish, which may be
     // seconds later and would measure the pool's rotation instead.

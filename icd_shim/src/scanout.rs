@@ -778,6 +778,66 @@ pub(crate) fn send_frame_acquired(count: u64, generated: u64) {
     );
 }
 
+/// Shortest interval between producer reports: one panel period at 120 Hz.
+///
+/// The report is a *cumulative* pair, so a message that carries a delta of two
+/// says exactly what two messages carrying one each said — the daemon turns
+/// either into the same number of `notify_frame_published` calls
+/// (`note_produced`), and the app's frame ring is a running count, not a log.
+/// What throttling removes is one `send` per frame on the guest's acquire and
+/// present threads: 245/s at a 2:1 overproduction, for information the daemon
+/// already has by the time it reads it.
+///
+/// Eight milliseconds is chosen against the daemon's own liveness rule rather
+/// than for a byte count: `producer_reports_live` treats silence for more than
+/// `PRODUCER_REPORT_GRACE_MS` (1 s) as a producer that has stopped, so this is
+/// two orders of magnitude inside it, and the ring's granularity stays finer
+/// than any display the session can run on.
+const FRAME_ACQUIRED_MIN_MS: u64 = 8;
+
+/// Report the producer totals, at most once per [`FRAME_ACQUIRED_MIN_MS`].
+///
+/// Called from both places that advance a total: the acquire path for a frame
+/// the guest acquired, and the present path for one frame generation inserted.
+/// `count` and `generated` are **absolute totals**, not deltas, which is what
+/// makes the throttle lossless: a call that is skipped reports nothing that the
+/// next call does not carry. The cost is the tail — the last one or two frames
+/// before the guest stops acquiring are reported by nobody — which a running
+/// count on a HUD cannot show.
+pub(crate) fn maybe_send_frame_acquired(count: u64, generated: u64) {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::proxy::monotonic_ns() / 1_000_000;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < FRAME_ACQUIRED_MIN_MS {
+        ACQ_REP_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Both producer threads reach here. The one that moves the clock sends; the
+    // other's totals are then carried by it, since they are read at the send.
+    if LAST_MS
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        ACQ_REP_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    ACQ_REP_SENT.fetch_add(1, Ordering::Relaxed);
+    send_frame_acquired(count, generated);
+}
+
+/// Producer reports sent and held back by the throttle, for the census beside
+/// `acquires=` — the two numbers that say the throttle is doing anything at all.
+static ACQ_REP_SENT: AtomicU64 = AtomicU64::new(0);
+static ACQ_REP_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `(sent, skipped)` producer reports so far.
+pub(crate) fn frame_report_counts() -> (u64, u64) {
+    (
+        ACQ_REP_SENT.load(Ordering::Relaxed),
+        ACQ_REP_SKIPPED.load(Ordering::Relaxed),
+    )
+}
+
 /// Mark a frame's present id for the daemon, immediately before the commit that
 /// presents it: the daemon answers when that transaction latches.
 ///
@@ -986,7 +1046,17 @@ pub(crate) fn take_any_released(since_ns: u64, ticket: u64) -> bool {
     let hz = u64::from(crate::lsfg::panel_hz().max(1));
     let floor = since_ns.saturating_sub(1_000_000_000 / hz);
     let mut q = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
-    q.retain(|n| n.at >= floor);
+    // This purge drops notes belonging to *other* buffers as a side effect, so it
+    // is counted: a fallback call for one slot can destroy the note another slot
+    // was waiting for, and that is invisible in every existing counter.
+    q.retain(|n| {
+        if n.at >= floor {
+            return true;
+        }
+        REL_DROP_STALE.fetch_add(1, Ordering::Relaxed);
+        note_drop_age(n.at, floor);
+        false
+    });
     // The oldest note that does not predate this park's frame. It describes the
     // frame that latched when this slot's buffer was replaced, which is the frame
     // *before* the one parked here — so a floor at the commit would reject the
@@ -1022,6 +1092,50 @@ fn predates(note_ticket: u64, park_ticket: u64) -> bool {
     note_ticket != 0 && park_ticket != 0 && note_ticket < park_ticket
 }
 
+/// Notes dropped without answering a park, by reason, and the age of each
+/// dropped note in panel periods.
+///
+/// `rnotes` says notes arrive; `notes` says they answer. When the first is high
+/// and the second is not, the question is *why* a note that names a frame could
+/// not be paired with the park for that frame — and there are exactly two ways
+/// to lose one: it is older than the park's floor (`stale`), or it names an
+/// earlier ticket than the park does (`predates`). The age buckets say how much
+/// earlier, in periods, which distinguishes "the note is a hair late" from "the
+/// note describes a frame three periods behind the park it met".
+static REL_DROP_STALE: AtomicU64 = AtomicU64::new(0);
+static REL_DROP_PREDATES: AtomicU64 = AtomicU64::new(0);
+static REL_DROP_AGE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn note_drop_age(at_ns: u64, since_ns: u64) {
+    let hz = u64::from(crate::lsfg::panel_hz().max(1));
+    let period = (1_000_000_000 / hz).max(1);
+    let behind = since_ns.saturating_sub(at_ns);
+    let bucket = match behind / period {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    };
+    REL_DROP_AGE[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(stale, predates, age buckets <1p, 1-2p, 2-3p, >=3p)` for the census.
+pub(crate) fn release_drop_counts() -> [u64; 6] {
+    [
+        REL_DROP_STALE.load(Ordering::Relaxed),
+        REL_DROP_PREDATES.load(Ordering::Relaxed),
+        REL_DROP_AGE[0].load(Ordering::Relaxed),
+        REL_DROP_AGE[1].load(Ordering::Relaxed),
+        REL_DROP_AGE[2].load(Ordering::Relaxed),
+        REL_DROP_AGE[3].load(Ordering::Relaxed),
+    ]
+}
+
 /// Take a release note for `ino` that arrived at or after `since_ns`, and drop
 /// every older note for the same buffer.
 ///
@@ -1040,6 +1154,15 @@ pub(crate) fn take_released(ino: u64, since_ns: u64, ticket: u64) -> bool {
             return true;
         }
         if n.at < since_ns || predates(n.ticket, ticket) {
+            // Which reason, and how far behind: a note that names this very
+            // buffer and this very frame can only be lost by one of these two,
+            // and the two have different fixes.
+            if n.at < since_ns {
+                REL_DROP_STALE.fetch_add(1, Ordering::Relaxed);
+                note_drop_age(n.at, since_ns);
+            } else {
+                REL_DROP_PREDATES.fetch_add(1, Ordering::Relaxed);
+            }
             return false;
         }
         if applied {
@@ -1095,33 +1218,57 @@ pub(crate) fn poll_notes() {
     // on a short buffer, so this must cover every push: `FrameCapNote`,
     // `VsyncNote` and `LsfgConfig`.
     let mut buf = [0u8; PUSH_LEN];
-    // SAFETY: `*ch` is the connection this module owns and `buf` is one full
-    // frame; MSG_DONTWAIT leaves a frame that has not arrived for the next
-    // call, and a read of any other length is a peer that closed.
-    let n = unsafe { libc::recv(*ch, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-    let Ok(len) = usize::try_from(n) else {
-        return;
-    };
-    if len == 0 {
-        return;
+    // **Drain, do not sample.** Reading one frame per call is enough for the
+    // pushes that carry state — the cap, the grid, the route — because the next
+    // one repeats it. A `BufferReleased` is an *event*: the daemon sends one per
+    // frame and, if this socket is full, drops it (`pushes::push` counts the
+    // EAGAIN). Measured at 1:1 on device: 301 delivered against 5 683 dropped,
+    // `rnotes=0`, and every park left to its deadline. So the reads continue
+    // until the socket is empty or the burst budget is spent, and a backlog
+    // costs one call rather than one frame per call.
+    for _ in 0..POLL_BURST {
+        // SAFETY: `*ch` is the connection this module owns and `buf` is one full
+        // frame; MSG_DONTWAIT leaves a frame that has not arrived for the next
+        // call, and a read of any other length is a peer that closed.
+        let n = unsafe { libc::recv(*ch, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        let Ok(len) = usize::try_from(n) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        dispatch_push(&buf[..len]);
     }
+}
+
+/// How many pushes one [`poll_notes`] call may consume.
+///
+/// The daemon sends at most one release note per frame plus the occasional state
+/// push, so eight covers a whole backlog at any rate this route produces
+/// (245 presents/s) without letting one caller hold the channel lock through an
+/// unbounded loop — the lock is `try_lock` and a producer thread that finds it
+/// busy simply reads on its next frame.
+const POLL_BURST: usize = 8;
+
+/// Apply one push frame, whatever kind it is.
+fn dispatch_push(buf: &[u8]) {
     // Dispatch on the magic: every push type shares the socket, in any order.
-    if let Some(note) = FrameCapNote::decode(&buf[..len]) {
+    if let Some(note) = FrameCapNote::decode(buf) {
         apply_note(note);
-    } else if let Some(note) = RouteNote::decode(&buf[..len]) {
+    } else if let Some(note) = RouteNote::decode(buf) {
         apply_route(note);
-    } else if let Some(note) = VsyncNote::decode(&buf[..len]) {
+    } else if let Some(note) = VsyncNote::decode(buf) {
         apply_vsync(note);
-    } else if let Some(config) = LsfgConfig::decode(&buf[..len]) {
+    } else if let Some(config) = LsfgConfig::decode(buf) {
         if !config.is_request() {
             crate::lsfg::apply(config);
         }
-    } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(&buf[..len]) {
+    } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(buf) {
         // The panel latched the frame this id was marked for.
         crate::present::record(done.id, done.latch_ns);
-    } else if let Some(released) = BufferReleased::decode(&buf[..len]) {
+    } else if let Some(released) = BufferReleased::decode(buf) {
         apply_release(released);
-    } else if let Some(acq) = gndrm_uapi::wire::FrameAcquired::decode(&buf[..len]) {
+    } else if let Some(acq) = gndrm_uapi::wire::FrameAcquired::decode(buf) {
         // Sent from the acquire path; nothing to apply here. Accepted so the
         // log does not report it as an unknown frame.
         let _ = acq;

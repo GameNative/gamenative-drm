@@ -576,7 +576,24 @@ routes ship in one binary and the composited route still needs it.
 the app's frame ring (`note_produced` → `notify_frame_published`,
 `gndrm-android/src/lib.rs:317`) consumes deltas, not messages.
 
-**6c — `PresentDone` is rewired, then removed — in that order.**
+**DONE.** `maybe_send_frame_acquired` throttles to one report per 8 ms
+(`FRAME_ACQUIRED_MIN_MS`), measured against the daemon's own 1 s liveness rule rather than
+for a byte count. Both send sites call it and the census carries
+`acq_rep=[sent:… skipped:…]`; on device at 1:1 that read `sent:3618 skipped:9` over 30 s
+against ~3 600 acquires, i.e. the totals still arrive and the sends are gone. The one cost
+is the tail: the last frame or two before the guest stops presenting are reported by nobody,
+which a running count on a HUD cannot show.
+
+**6c — `PresentDone` is rewired, then removed — in that order.** **BLOCKED, and not by
+itself.** §9.11 found that the release-note path is not yet a working source of latch
+answers at 1:1: 4 844 notes arrive per 4 844 presents and only 1 723 free a slot
+(`reldrop=[stale:594 predates:5257]`). Rewiring the present wait onto it before that is
+fixed would move every wait onto `grace`, which is exactly the failure this step's own
+verification rule names. Fix the pairing first.
+
+**6a — DONE, already in the tree before this plan step was reached.** `proxy.rs` sends
+`PresentMark` only when the route is *not* direct; the message stays for the composited
+route as this step requires.
 1. **Rewire first.** Teach the shim's present-wait path to answer from the release
    ticket (`scanout.rs:915`, `take_released_ticket`) instead of from
    `note_present_done` (`asc.rs:644`). Both carry the ticket and `latch_ns`

@@ -1607,6 +1607,61 @@ by a single on-device loop, because an `adb shell` round trip over Wi-Fi is ~5 s
 belong inside a 1 Hz sampler. `gpubusy` is **not** monotonic on this SoC — one 60 s window
 returned a delta of `14906/-7195`, i.e. −207 % — so the cumulative pair cannot be used.
 
+### 9.11 At 1:1 the release notes were written to a socket nobody read
+
+§9.10 left one thing open: capped at the panel's rate, the direct route parks every frame
+and times out. Three counters added to the existing `sf fence` line answered it in one
+session, and the answer was not the coalescer.
+
+**Defect 1 — the notes were read by nobody, so the daemon dropped 95 % of them.**
+`poll_notes()` was called from exactly two places: `on_buffer_release` (the composited
+route's per-frame reader, which never fires on the direct route because there is no
+`wl_buffer`) and the acquire loop's *no-free-slot* path. At 1:1 `slot_waits=0` — the guest
+never waits for a slot — so neither reader ran. The daemon then found the socket full and
+counted the loss:
+
+```text
+push=[sent:301 eagain:5166 nosink:6 dead:0]     shim: rnotes=0  park_timeouts=3621
+```
+
+Fixed twice over, because one fix alone would have been fragile: `poll_notes` now **drains**
+up to eight pushes per call instead of sampling one (a state push repeats, a release note
+does not), and the direct present path calls it once per frame, immediately before parking —
+the only per-frame event that exists on that route.
+
+**Defect 2 — a completion with no release fence produced no note at all.** `SurfaceFlinger`
+reports a release fence only while the replaced buffer is still in use; when it reports
+none, the buffer is free *now*. That case was counted (`nofence`) and otherwise ignored, so
+the park waited out its deadline for a buffer that was already free. It now emits the note
+with `RELEASE_UNWATCHED`.
+
+**Result, same 1:1 session, 40 s window:**
+
+```text
+            before          after
+rnotes      0               4844   (== acquires, exactly 1:1)
+eagain      5166            0
+nofence     1499 of 9599    3 of 8999
+notes       0               1723   (36 % of acquires)
+parks       99.9 %          64 %
+```
+
+**The remaining defect is pairing, not transport, and it is now named.** 4 844 notes arrive
+per 4 844 presents and only 1 723 free a slot: `reldrop=[stale:594 predates:5257]`. A note
+carries the ticket of the frame it *replaced*, and at 1:1 a slot is committed again within a
+few periods — so by the time the note is read, the slot's own ticket has advanced past it and
+`predates` rejects the note. The identity path (`take_released_ticket`) is exact and has no
+such rule, which is why this only shows at the rate where the ring turns over fastest.
+Fixing it needs the note keyed to the frame it *frees* rather than the frame it replaced, or
+a park that keeps the ticket it parked on rather than re-reading it — the second is smaller
+and is the next attempt.
+
+**Also measured, and committed here: `FrameAcquired` is throttled to one report per 8 ms.**
+The pair is cumulative, so a report carrying a delta of two says what two reports said, and
+the app's frame ring is a running count. Verified: `acq_rep=[sent:3618 skipped:9]` — the
+readers see the same totals with two orders of magnitude fewer sends than one per frame.
+That is E6 step 6b.
+
 ---
 
 ## 10. What this does not buy
@@ -1675,13 +1730,12 @@ returned a delta of `14906/-7195`, i.e. −207 % — so the cumulative pair cann
    Settling it needs the anchor compared against `--latency`'s present column directly,
    which would also let the lead be **derived** rather than swept — and would remove the
    70 %-of-a-period heuristic this route currently ships.
-5. **Why is the direct route worse at 1:1 than at 2:1?** (§9.10.) Capped at the panel's
-   121 presents/s, every present parks for its full two-period deadline and times out
-   (`park_timeouts` 99.9 % of `acquires`, one release note per 50 s) and doubled latches
-   rise from 0.0 % to 2.5 %; at 245 presents/s only 3 % time out and no latch is
-   doubled. 1:1 is what a capped product ships, so this is the configuration that
-   matters — and it is the one the release-note path was never exercised in. The
-   likeliest reading is that at 1:1 there is no spare slot when a present arrives, so
-   the present always waits for the *next* publish rather than finding a released slot,
-   putting the acquire after the latch it should have made; that needs the release
-   ticket and the present timestamp on one line to settle.
+5. **Why is the direct route worse at 1:1 than at 2:1?** (§9.10, answered in part by
+   §9.11.) Not the coalescer: the release notes were being written to a socket nobody
+   read (95 % dropped `EAGAIN`), and a completion with no release fence produced no note
+   at all. Both fixed — `rnotes` now equals `acquires` exactly and the drops are zero —
+   which took parks from 99.9 % to 64 %. **What remains is pairing:** 4 844 notes arrive
+   per 4 844 presents and only 1 723 free a slot (`predates:5257`), because a note carries
+   the ticket of the frame it *replaced* and at 1:1 a slot is committed again before the
+   note is read. Key the note to the frame it frees, or have the park keep the ticket it
+   parked on instead of re-reading it.
