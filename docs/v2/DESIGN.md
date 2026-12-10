@@ -2555,6 +2555,52 @@ Two things follow.
   with the default filter — and the route engages, exactly as §9.13.4 says it must once the shader
   filter is out of the way.
 
+**HDR works on the second vendor — and the note channel does not.** The same device, Ori with
+`hdrEnabled: true`, 1280×720 into a 1280×720 plane rect:
+
+```text
+scan-out layout=rgba ahb=43 hdr=1 formats=5 vendor=other measured=linear advertised=[linear]
+direct: engaged (commit scanned out a buffer the guest presented, at crtc 1280x720+(0,0))
+direct: shim switched (first direct present ino=1718506)
+SurfaceFlinger: dataspace=BT2020_PQ (163971072) hdr metadata types=1
+picture correct, 47.4 fps, GPU 98 %  (GPU-bound)
+```
+
+So HDR + 10-bit + the direct route is not an Adreno property either: `dr=direct`,
+`direct=14506` of `14519` acquires, `commits=2` — the compositor ran twice in six minutes — and
+the panel received BT2020/PQ with HDR metadata. That is the first non-Adreno HDR direct session
+in this record.
+
+**What is broken here is the release-note channel, and the sender says so.** From the daemon's
+own push accounting, same session:
+
+```text
+sf fence: armed=36400 done=36399 | rel watch=36136 refused=6 report=36388
+          push=[sent:45770 eagain:42848 nosink:0 dead:0] | pace published=15595 superseded=206
+shim:     acquires=14519 direct=14506 commits=2 slot_waits=2479 park_timeouts=13206
+          notes=1295 rnotes=14505 reldrop=[stale:12010 predates:1199 …]
+          commit_lat_us=41037   notelag=[<33:128 <100:836 >100:331]
+one-shot: proxy park timeout: slot ino=1718506 parked 93222 us ago; released=[1718494]
+```
+
+**`eagain:42848` of `45770` is 94 % of every release note dropped for a full socket** — and
+`pushes.rs` is explicit that this is a loss, not a backlog ("the next note describes a different
+frame"). On the Adreno device the same counter reads `eagain:0`. The consequences are exactly the
+ones that counter was added to predict: 91 % of parks expire on the bound instead of on their
+note, 17 % of acquires wait for a free slot (`slot_waits`, which is 0 on Adreno), commit latency
+41 ms against ~8 ms, and 12 010 notes arrive too late to pair and are dropped as stale.
+
+Frames still reach the panel — `direct=14506/14519`, `fallback=0` — so this is a slot-reuse and
+pacing defect, not a route failure. It is also **the same defect as the 500 ms switch race** in
+the Nidhogg run above: in both cases the shim's note reader is behind the daemon's writer, and in
+both cases the first symptom was a deadline expiring rather than a message arriving. Fixing the
+drain rate fixes both, and it is the highest-value item on this list.
+
+**The comparison across vendors is not like-for-like and should not be read as one.** This device
+is GPU-bound at 47 fps on a 120 Hz panel, while §9.13.5's Adreno session held 60. Per-frame phase
+statistics move with the producer rate, so the 18.2 % lead-window figure here against Adreno's
+35.6 % cannot be attributed to the vendor without a matched-rate arm.
+
 **Two route defects this device exposed, neither of them vendor-specific:**
 
 1. **The switch handshake loses a race with the shim's note reader.** Engage at `23:02:45.280`,
