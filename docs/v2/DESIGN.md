@@ -2175,6 +2175,58 @@ without a harness, which is the one claim the matched measurement could not make
 on format alone if the plane had not listed it, even with the filter off. The two
 gates are independent, and both had to be open.
 
+#### 9.13.5 Run: gameplay, HDR, upscaled, direct — and the GPU stops being the bottleneck
+
+Same session, save loaded, in-world. 30 s of steady state:
+
+```text
+acquires 3636 (121.2/s guest presents)   direct 3636   fallback 0   discarded 0
+slot_waits 0                             park_timeouts +1
+plane: sourceCrop=[0 0 1280 720]  ->  displayFrame=[0 0 1080 1920]  dataspace=BT2020_PQ
+```
+
+Every guest present carried, nothing dropped, nothing refused. The guest presents at
+121/s against the panel's 120 Hz while the cap publishes ~60/s, so the gate is
+holding every other frame — which is the cap working, not a fault.
+
+**The GPU figure is a 30-sample on-device 1 Hz mean, not a single overlay reading:**
+
+```text
+GPU busy   mean 53.5 %   min 50   max 57      (30 samples)
+```
+
+**And the clocks are at the floor.** The overlay reads `TUNE 1.02/0.96 GHz` in
+gameplay, the same as on the menu, with `LIMIT --` and 49 °C. On the composited arm
+of the same title the clocks sat at `4.32/3.53 GHz` with `LIMIT CAP` and 61 °C. So
+the effect is not "the GPU does the same work faster" — with the composite gone the
+GPU is not being pushed at all, and the DVFS governor has parked it near minimum
+while still delivering 60.0 fps.
+
+```text
+                           GPU busy   GPU temp   clocks (CPU/GPU)   LIMIT   fps
+composited, menu (16:24)   65 %       61 °C      4.32 / 3.53 GHz    CAP     59.4
+direct, menu     (18:27)   55 %       49 °C      1.02 / 0.96 GHz    --      60.5
+direct, gameplay (18:34)   53.5 %     49 °C      1.02 / 0.96 GHz    --      60.0
+```
+
+The composited row is a different moment, not a matched arm, so it does not replace
+§9.10 — but the clock column is the part §9.10 could not see: a matched CPU/GPU-busy
+measurement says nothing about whether the governor had to raise clocks to reach the
+same frame rate, and here it demonstrably did not.
+
+**The §13.5 pairing defect does not bite in gameplay.** One `park_timeout` in 3636
+presents (0.03 %, against 21 % on the capped SDR arm of §9.13.3) and `slot_waits 0`.
+The note and the park are far enough apart at a 60 fps publish rate that the slot's
+ticket has not moved by the time `slot_just_freed` reads it. So the defect is real
+but rate-dependent; it is a latency cost at 1:1 high-rate publishing, not a general
+one. That narrows §13.5 rather than closing it.
+
+**HDR survives gameplay, not just menus.** `sourceCrop=[0 0 1280 720]` with
+`dataspace=BT2020_PQ` and `displayFrame=[0 0 1080 1920]` — the plane is scanning the
+guest's 1280×720 10-bit buffer and SurfaceFlinger is scaling it to 1080p, in-world,
+with the HUD and effects composited. A gameplay screenshot is correct: warm amber
+lighting as the scene intends, readable HUD, no channel exchange, no tiling.
+
 **Observed, not explained:** SurfaceFlinger logs
 `gatherBufferInfo: Received unknown dataspace from gralloc` once per published
 buffer (36 628 in this session against 38 830 guest submits). It is a warning about
