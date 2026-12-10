@@ -2639,6 +2639,80 @@ and `liftoff_log_scope` is constructed with the default `LOG_INFO` ceiling so `L
 never prints. Raising that scope is the cheapest next step, and it is a gamescope patch, which
 the two-PR rule makes its own round.
 
+### 9.16 A black screen is a dropped copy, not a broken render
+
+Ori on the MediaTek MT6899 / Mali-G720 with `hdrEnabled: false` renders — the guest's own counters
+climb, the overlay draws, GPU sits at 78 % — and the panel shows nothing but that overlay. The
+daemon says why, once, per session:
+
+```text
+foreign dma-buf ino=187785127 1280x720 fourcc=XB24 pitch=5120 offset=0
+  copy FAILED (dma-buf length unknown); frames dropped
+foreign dma-buf summary: copied_frames=0 buffers=0 failures=1
+shim: acquires=8644 commits=8640 direct=0 fallback=28 dr=composited
+```
+
+`copied_frames=0` is the whole picture: **not one composite frame has ever been published**, so the
+`SurfaceControl` layer never receives a buffer and the screen stays black underneath the app's own
+overlay. The guest is fine; the presenter is refusing every frame.
+
+**Where the refusal comes from.** With the route composited, the committed framebuffer is
+gamescope's own output image, which the pool does not own, so the daemon copies it row by row into
+a pool buffer (`foreign::ForeignCopy`). That copy starts by learning the source's length:
+
+```rust
+fn source_len(fd: RawFd) -> u64 {
+    if fstat(fd, &mut st) == 0 && st.st_size > 0 { return st.st_size as u64; }
+    let end = lseek(fd, 0, SEEK_END);     // both fail ⇒ 0
+    ...
+}
+```
+
+and `ForeignCopy::new` refuses on zero: `return Err("dma-buf length unknown")`. So the copy is never
+attempted, and `publish` falls back to the *previous* buffer — of which there is none.
+
+**It is not that this gralloc omits dma-buf sizes.** A scan of the app process's own descriptors on
+the same device, mid-session, found **197 dma-buf fds and every one of them reported a non-zero
+`st_size`** (36 shown as 3 686 400 = 1280×720×4, the rest matching their geometry). So the platform
+does report lengths, and the pool's own buffers are read correctly — `scanout_dmabuf_fd` picks the
+plane descriptor out of a multi-fd handle precisely because MediaTek's handles lead with a shared
+non-dma-buf one. The failing fd is therefore *not* a healthy dma-buf: `fstat` either fails or returns
+size 0, and `lseek(SEEK_END)` fails too, which is what an anon-inode descriptor does. Its inode
+(187 785 127) sits in the same allocation range as the process's procfs/anon inodes and two orders of
+magnitude away from every real dma-buf in the same process (171xxxx–172xxxx).
+
+**Narrowed, not closed.** What is verified is: (1) the black screen is `copied_frames=0`; (2) it is
+caused by `source_len()==0` on that one descriptor; (3) the platform reports dma-buf lengths
+normally, so this is a per-descriptor problem and not a MediaTek or Mali limitation; (4) HDR avoids
+it entirely because that session was `dr=direct` and never copied a frame. What is **not** known is
+*which* descriptor the daemon ends up holding for that framebuffer and why it is not the plane's
+dma-buf — the answer needs one instrumented line at GEM registration and one at `source_len`
+(`st_size`, the lseek errno, and `readlink /proc/self/fd/N`), which is a daemon build.
+
+**Why HDR off is the trigger, and it is two independent faults stacking.** On this device `hdrEnabled`
+off puts the session in the `rgba` layout (API 36 + GLES) and the route does not engage, so every
+frame is composited and every composite frame hits the copy. With HDR on the same device is
+`dr=direct` (`direct=14506/14519`) and the copy path never runs. And the sequence is worse than a
+freshly-composited session: the log shows `direct -> composited seq=3` at 23:43:08 followed by the
+first failure at 23:43:40 — **a session that was carrying every frame went black the moment one
+foreign commit disengaged the route**, because the one-way rule (§9.15) then keeps it composited for
+the rest of the run. So the two defects compound: the disengage costs the route, and the copy failure
+turns "composited" into "black".
+
+**Three shapes for the fix, cheapest first.** (1) Do not disengage on a single foreign commit — with
+the route kept, no copy happens and the screen never goes black (§9.15's second defect, and this makes
+it a correctness bug rather than a performance one). (2) When the kernel will not report a length,
+derive the bound from the framebuffer geometry the client already registered (`offset +
+pitch*(height-1) + width*bpp`), which is exactly what the copy needs to read and is what `ADDFB2`
+already validates when it *can* learn a length. (3) Find and fix the descriptor selection, so the copy
+reads the plane's dma-buf — the only one of the three that removes the guess entirely, and the one
+that needs the instrumentation above.
+
+**This is not an E7 regression.** Nothing in E7 touches the copy path, the route state machine, or the
+layout rule; it changes which modifier the plane advertises and whether the pool keeps a compressed
+allocation. The black screen reproduces on a container with no `GNDRM_*` variables beyond
+`GNDRM_LOG_VKSHIM`.
+
 ---
 
 ## 10. What this does not buy
