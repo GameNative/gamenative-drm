@@ -847,10 +847,19 @@ fn in_formats_blobs(layout: ScanoutLayout) {
         (
             PLANE_PRIMARY_ID,
             primary_formats(layout),
-            &[
-                DRM_FORMAT_MOD_LINEAR,
-                DRM_FORMAT_MOD_QCOM_COMPRESSED,
-            ][..],
+            // The plane may promise only what the pool can allocate, and the pool
+            // allocates `AHardwareBuffer`s whose layout gralloc decides from the
+            // format it is asked for. Measured with tools/check-ahb-layout.c: a
+            // `bgra` session's buffer is tight linear, a `rgba` session's carries
+            // auxiliary bytes. Promising a compressed layout the pool cannot
+            // produce is what left the direct route unreachable.
+            match layout {
+                ScanoutLayout::Bgra8888 => &[DRM_FORMAT_MOD_LINEAR][..],
+                ScanoutLayout::Rgba8888 => &[
+                    DRM_FORMAT_MOD_LINEAR,
+                    DRM_FORMAT_MOD_QCOM_COMPRESSED,
+                ][..],
+            },
         ),
         (
             PLANE_CURSOR_ID,

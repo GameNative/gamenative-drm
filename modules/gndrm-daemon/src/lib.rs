@@ -2876,26 +2876,57 @@ fn in_formats_blob_data(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
     data
 }
 
-/// The modifiers the primary plane advertises.
+/// The modifiers the primary plane advertises for `layout`.
 ///
-/// `LINEAR` alone is what this used to say, and it was a promise the presenter
-/// did not keep: `ioctl_addfb2` accepts a framebuffer carrying a modifier the
-/// plane did not advertise, and that path exists precisely so gamescope can scan
-/// a compressed client dma-buf out directly. Advertising only `LINEAR` made
-/// libliftoff refuse that same buffer at plane assignment, so the design intent
-/// and the plane's own declaration disagreed and the composite path won.
+/// **Derived from what the pool can actually allocate, not from a switch.** The
+/// pool allocates through `AHardwareBuffer_allocate` with a fixed usage set, so
+/// the layout gralloc produces is decided by the *format* it is asked for — and
+/// the pool's format is a function of the session layout. Measured on Odin 3
+/// (Adreno, API 35) with `tools/check-ahb-layout.c`, both geometries the product
+/// runs:
 ///
-/// Read once at init, when the blobs are created. `GNDRM_SCANOUT_LINEAR_ONLY=1`
-/// restores the old single-modifier blob, which is the escape hatch if a
-/// compressed buffer reaches the presenter that it cannot actually publish.
-fn primary_scanout_modifiers() -> &'static [u64] {
+/// ```text
+/// layout   AHB format              fd0 size     tight       verdict
+/// bgra     5  B8G8R8A8             8 294 400    8 294 400   linear
+/// bgra     43 R10G10B10A2 (HDR)    8 294 400    8 294 400   linear
+/// rgba     1  R8G8B8A8             8 355 840    8 294 400   +61 440 aux bytes
+/// ```
+///
+/// So a `bgra` session's pool buffers are tight linear and a `rgba` session's are
+/// not, and the advertisement follows: `LINEAR` alone steers a client to allocate
+/// exactly the buffer the pool can own, which is what the direct route needs, and
+/// advertising a compressed layout the pool cannot produce is what made the route
+/// unreachable (§9.6.1).
+///
+/// **HDR is deliberately not consulted.** `hdr_output_enabled()` is resolved on
+/// the first plane query, which is *later* than blob creation (`start()` clears
+/// the cache and the launcher sets `GNDRM_HDR` after that returns), so reading it
+/// here would cache this session's verdict from the previous session's
+/// environment. The cost is bounded and in the safe direction: an HDR `rgba`
+/// session (format 43, measured linear) still advertises `LINEAR +
+/// QCOM_COMPRESSED`, so a client may ask for a compressed buffer the pool cannot
+/// serve — the request is then refused, which costs the route and corrupts
+/// nothing. Advertising `LINEAR` alone where the pool is compressed would be the
+/// opposite: the client would allocate tight linear, the pool would hand out a
+/// compressed buffer of a *different* length, and the mismatch is a wrong pixels
+/// bug rather than a refusal.
+fn modifiers_for(layout: ScanoutLayout) -> &'static [u64] {
     static LINEAR_ONLY: [u64; 1] = [DRM_FORMAT_MOD_LINEAR];
     static LINEAR_AND_UBWC: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED];
-    if std::env::var_os("GNDRM_SCANOUT_LINEAR_ONLY").is_some_and(|v| v == "1") {
-        &LINEAR_ONLY
-    } else {
-        &LINEAR_AND_UBWC
+    match layout {
+        ScanoutLayout::Bgra8888 => &LINEAR_ONLY,
+        ScanoutLayout::Rgba8888 => &LINEAR_AND_UBWC,
     }
+}
+
+/// The modifiers the primary plane advertises now, for the session's layout.
+///
+/// Read once at init, when the blobs are created. The layout is already fixed by
+/// then: `gndrm-android` calls `select_scanout_layout` in `nativeStart` before it
+/// spawns the server thread that constructs [`Device`], and the render-node
+/// device is created per connection after that.
+fn primary_scanout_modifiers() -> &'static [u64] {
+    modifiers_for(scanout_layout())
 }
 
 /// Bits-per-pixel for the formats we accept (single-plane only in phase 1).
@@ -3101,6 +3132,33 @@ mod tests {
             assert!(!hdr.contains(&DRM_FORMAT_XRGB2101010));
             // The SDR set is a prefix: enabling HDR only appends.
             assert_eq!(&hdr[..sdr.len()], sdr);
+        }
+    }
+
+    /// The plane advertises `LINEAR` alone exactly when the pool allocates a tight
+    /// linear buffer — measured to be the `bgra` layout, and only it
+    /// (`tools/check-ahb-layout.c`). Advertising a compressed layout the pool
+    /// cannot produce is what left the direct route unreachable (§9.6.1), so this
+    /// pairing is the invariant, not an implementation detail.
+    #[test]
+    fn the_advertised_modifiers_follow_what_the_pool_allocates() {
+        assert_eq!(
+            modifiers_for(ScanoutLayout::Bgra8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "a bgra session's pool buffers are tight linear, so that is all the \
+             plane may promise"
+        );
+        assert_eq!(
+            modifiers_for(ScanoutLayout::Rgba8888),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "a rgba session's pool allocates auxiliary bytes, so a LINEAR-only \
+             advertisement would be a different length than the pool serves"
+        );
+        // Every layout keeps LINEAR: it is the one modifier the pool can always
+        // produce, and the one a client has to pick for the pool to own the
+        // buffer at all.
+        for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
+            assert!(modifiers_for(layout).contains(&DRM_FORMAT_MOD_LINEAR));
         }
     }
 

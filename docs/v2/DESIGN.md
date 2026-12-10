@@ -1182,11 +1182,16 @@ The padded `3710976` requests disappear entirely because a linear allocation nee
 metadata pages, so the length matches a known geometry exactly and the pool serves it. This
 is the lever the whole route depended on and it has existed in the daemon all along; nothing
 could reach it because the daemon reads its environment inside `app.gamenative`, where a
-container's variables do not arrive. The app now forwards it (§9.6.3).
+container's variables do not arrive. The app forwards it (§9.6.3) — and, since §9.12, the
+daemon no longer needs it forwarded.
 
-**It is a session-wide trade, not a free win.** Every buffer in the session is now linear —
-no UBWC compression anywhere — in exchange for scan-out. On a bandwidth-limited part that
-may cost more than the route saves, and that is a measurement nobody has made yet.
+**Two corrections, both measured later (§9.12).** The flag was never a session-wide
+compression trade: the pool allocates through `AHardwareBuffer_allocate` with a fixed usage
+set, and for the `bgra` session layout gralloc returns a tight **linear** buffer whatever the
+plane advertises, so there was no UBWC bandwidth to give up. What the advertisement changed
+was the *client's* allocation — Xwayland's pixmap — and that is the only buffer whose layout
+the flag ever decided. The second correction is that the knob is not needed at all: which
+modifier set is honest is a function of the session layout, so §9.12 derives it instead.
 
 #### 9.6.2 `GNDRM_EXPORT_AHB=1` is a trap on this driver
 
@@ -1536,9 +1541,11 @@ pixmap linear — hence pool-ownable. Remove that one word and restart, and the 
 `dr=composited direct=0 commits=N` with **the same binary, the same ICD, the same daemon**. No
 build, no second APK, nothing to differ but the route.
 
-What that control confounds, stated rather than buried: dropping the flag also restores the
+What that control confounds, stated rather than buried: dropping the flag also restored the
 guest's compressed (UBWC) pixmap, so any delta contains *both* "no composite" and "linear
-instead of UBWC". This measurement cannot separate them.
+instead of UBWC". This measurement cannot separate them. §9.12 narrows what that confound is
+— the direct arm gave up nothing, the composited arm simply held a compressed pixmap — and
+removes the flag, so this control no longer exists; a later A/B needs the build after all.
 
 **The first attempt was thrown away, because the arms were not matched.** Uncapped title
 screen, 60 s per arm, all three plausible numbers:
@@ -1661,6 +1668,94 @@ The pair is cumulative, so a report carrying a delta of two says what two report
 the app's frame ring is a running count. Verified: `acq_rep=[sent:3618 skipped:9]` — the
 readers see the same totals with two orders of magnitude fewer sends than one per frame.
 That is E6 step 6b.
+
+### 9.12 The plane advertised a layout the pool could not allocate
+
+`GNDRM_SCANOUT_LINEAR_ONLY` was load-bearing and nobody had asked what it was
+actually compensating for. The answer, measured rather than reasoned, is that the
+plane was making a promise it could not keep.
+
+**The measurement.** `AHardwareBuffer_Desc` carries no modifier — only
+(width, height, format, layers, usage) — so the layout gralloc chose is visible
+only from the handle: `native_handle_t.data[0]` is the buffer, and a compressed
+layout carries auxiliary (metadata) bytes a linear one does not. For a 4-byte
+format the test is `fstat(fd0).st_size` against `width * height * 4`.
+`tools/check-ahb-layout.c` does exactly that, with the pool's own usage set
+(`ffi.rs`, `SCANOUT_POOL_USAGE`), on both geometries the product runs:
+
+```text
+layout  AHB format               fd0          tight        verdict
+bgra    5  B8G8R8A8              8 294 400    8 294 400    linear
+bgra    43 R10G10B10A2 (HDR)     8 294 400    8 294 400    linear
+rgba    1  R8G8B8A8              8 355 840    8 294 400    +61 440 aux bytes
+```
+
+Same table at 1280x720 (+81 920). Three facts came out of it that no amount of
+reading would have produced:
+
+- **The format decides the layout, not the device and not the usage bits.** With
+  format 5 every usage combination tried comes back tight, including
+  `COMPOSER_OVERLAY`. With format 1, `COMPOSER_OVERLAY` is what adds the
+  metadata; drop that bit and format 1 is tight too.
+- **The pool allocates format 5 in a `bgra` session** (`scanout_layout()` defaults
+  to `Bgra8888`, `served_ahb_format` passes the wire format through), which is why
+  the daemon's own handle dump reads `size=8294400` — exactly `1920*1080*4`.
+  So the pool was linear *before* any flag, and the flag never bought or cost
+  bandwidth.
+- **Every handle has two fds whether or not it is compressed** (fd1 = 28 672
+  bytes in all cases), so `numFds` must never be the test — only the size
+  comparison is.
+
+**What that makes the flag.** Not a compression trade, and not an escape hatch:
+it turned off an advertisement that was false. With `LINEAR + QCOM_COMPRESSED`
+default, a `bgra` session's plane claimed it could scan out a compressed layout
+while its pool could only ever hand out tight linear buffers, so a client that
+picked the compressed entry allocated `3710976` for a `1280x720` pixmap — six
+metadata pages the pool's `3686400` does not have. Teaching the length resolver
+that shape does not help: the pool cannot *produce* those pages, so even a
+successful match would hand back a shorter buffer than the client was promised.
+That is the memory-corruption shape, which is why the shim-side padded-length
+match was reverted rather than generalised.
+
+**The derivation that replaces it.** Which modifier set is honest is a function of
+the session layout, so `modifiers_for(layout)` decides it — `LINEAR` alone for
+`bgra`, `LINEAR + QCOM_COMPRESSED` for `rgba` — and `primary_scanout_modifiers()`
+reads the session's layout. No environment variable, no forwarding through the
+app process, and a golden test pins the pairing:
+
+```text
+the_advertised_modifiers_follow_what_the_pool_allocates   (gndrm-daemon --lib)
+in_formats_blob_on_both_planes                            (golden, per layout)
+```
+
+The layout is settled before the blob exists: `gndrm-android` calls
+`select_scanout_layout` in `nativeStart`, then spawns the server thread that
+constructs `Device`.
+
+**HDR is deliberately not consulted**, and that is a limitation rather than a
+choice. `hdr_output_enabled()` resolves on the first plane query, which is later
+than blob creation — `start()` clears the cache and the launcher sets `GNDRM_HDR`
+after it returns — so reading it at init would cache this session's verdict from
+the previous session's environment. The cost is one over-advertisement, in the
+safe direction: an HDR `rgba` session (format 43, measured linear) still
+advertises the compressed entry, a client may ask for it, the pool cannot serve it,
+and the request is **refused** — which costs the route and corrupts nothing.
+Advertising `LINEAR` alone where the pool *is* compressed would be the opposite
+failure: the client allocates tight linear, the pool hands out a compressed buffer
+of a different length, and that is wrong pixels rather than a refusal.
+
+**Two claims in this document are withdrawn.** §9.6.1's "session-wide trade, no
+UBWC compression anywhere" is wrong — the pool's buffers are linear either way, and
+the only buffer whose layout the flag ever decided is the client's pixmap. §9.10's
+A/B confound is real but narrower: the composited arm differed by holding a
+kernel-allocated compressed **pixmap**, not by having compression the direct arm
+gave up. It also means the flag can no longer serve as that control at all — the
+honest control is the `FORCE_ROUTE_COMPOSITED` build E5 originally asked for.
+
+**Not claimed.** "Auxiliary bytes" is proof the buffer is not tight linear; it is
+not proof of *which* modifier gralloc chose. `AHardwareBuffer` has no modifier
+accessor, so `QCOM_COMPRESSED` is an inference from the vendor (Adreno/UBWC), and
+the tool says so in its own output.
 
 ---
 

@@ -294,9 +294,10 @@ note that answers a dropped one).
     prevents the black window, and it must still fire when the route is not direct.
 11. **Make the guest's swapchain pool-owned.** *Superseded — do not implement.* The padded
     length was the symptom, not the cause: the guest allocated UBWC because the plane's
-    `IN_FORMATS` advertised it, and with `GNDRM_SCANOUT_LINEAR_ONLY=1` the allocation is
+    `IN_FORMATS` advertised it, and with a LINEAR-only advertisement the allocation is
     `3686400 B`, mode-matches exactly and `scanout: alloc … -> mode-matched 1280x720`
-    (`DESIGN.md` §9.6.1). A shim-side padded match would have handed a UBWC guest a tight
+    (`DESIGN.md` §9.6.1). The advertisement is now derived from the session layout rather
+    than switched by an env var (§9.12). A shim-side padded match would have handed a UBWC guest a tight
     linear buffer — out-of-bounds write — which is why the version of this step that was
     written was reverted. Kept for the record and for a device where the plane must
     advertise UBWC. Original text follows. `DESIGN.md` §9.4: the guest asks dma-heap for
@@ -366,8 +367,8 @@ note that answers a dropped one).
 - `check-no-libandroid.sh` passes — this is the step most likely to break it.
 - On device — **the route works** (`DESIGN.md` §9.6). `dr=direct`, `commits=4` for the whole
   session, coalescing 351/s in → 107/s out (3.3:1), `gamescope` 5.45 pp → 0.20 pp, panel
-  correct. It needed `GNDRM_SCANOUT_LINEAR_ONLY=1` (§9.6.1) and the absence of
-  `GNDRM_EXPORT_AHB=1` (§9.6.2). The six runs before that, in §9.2–9.5, were the route being
+  correct. It needed a LINEAR-only `IN_FORMATS` (§9.6.1, since §9.12 the derived default)
+  and the absence of `GNDRM_EXPORT_AHB=1` (§9.6.2). The six runs before that, in §9.2–9.5, were the route being
   unreachable for a reason
   none of them could see until the C shim's log gate was on: the guest's frames are
   *foreign*, not pool-owned.** The pool serves the 1920×1080 allocations (gamescope's own
@@ -466,9 +467,14 @@ guest presents          120.9/s         121.1/s
 The control did **not** need the `FORCE_ROUTE_COMPOSITED` build this section called for.
 Dropping `GNDRM_SCANOUT_LINEAR_ONLY` from the container's `envVars` makes the guest's pixmap
 foreign again and the route cannot engage, on the *same* binary — a better-matched control than a
-second APK, at the cost of one confound (`DESIGN.md` §9.10 names it: the control also restores
-UBWC). The first, uncapped attempt is recorded there and **discarded**: the direct arm presented
-31 % fewer frames, so its CPU looked 1.96 pp cheaper for the wrong reason.
+second APK, at the cost of one confound (`DESIGN.md` §9.10 names it: the control also restores a
+kernel-allocated compressed pixmap). The first, uncapped attempt is recorded there and
+**discarded**: the direct arm presented 31 % fewer frames, so its CPU looked 1.96 pp cheaper for
+the wrong reason.
+
+**That control no longer exists** (`DESIGN.md` §9.12): the modifier set is derived from the session
+layout now, so the env var is dead and dropping it changes nothing. The honest control for any
+later A/B is the `FORCE_ROUTE_COMPOSITED` build, as originally written.
 
 **Outcome against the decision rule below:** 1.83 pp of CPU and 15 points of GPU busy, frame
 counts matched at 121 presents/s. That clears "≥ 0.6 pts and identical frame counts" → **E6
