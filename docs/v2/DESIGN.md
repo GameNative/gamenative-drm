@@ -2563,7 +2563,7 @@ scan-out layout=rgba ahb=43 hdr=1 formats=5 vendor=other measured=linear adverti
 direct: engaged (commit scanned out a buffer the guest presented, at crtc 1280x720+(0,0))
 direct: shim switched (first direct present ino=1718506)
 SurfaceFlinger: dataspace=BT2020_PQ (163971072) hdr metadata types=1
-picture correct, 47.4 fps, GPU 98 %  (GPU-bound)
+47.4 fps, GPU 98 %  (GPU-bound)          ← "picture correct" was wrong, see §9.17
 ```
 
 So HDR + 10-bit + the direct route is not an Adreno property either: `dr=direct`,
@@ -2770,6 +2770,80 @@ Read plainly:
   unsized dma-buf — but on this descriptor `ENODEV` is the whole answer, and the fix has to be that
   the route does not need the copy: either keep it engaged, or make the composite target a pool buffer
   so it is publishable without reading it.
+
+### 9.17 The neon image: the guest changed format, the pool did not
+
+A direct-route session can render false colour — a warm sunset arriving as cyan and magenta —
+while every counter reads healthy (`dr=direct`, `fallback=0`, 60 fps) and the Android HUD draws
+perfectly. It is not colour science and it is not the vendor. It is **one format disagreement**,
+and it is reproducible on demand.
+
+**The recipe is the one a user hits without meaning to.** Set HDR *on* in the container's graphics
+tab, launch a title, then turn HDR *off* in the game's own options. On Odin 3 with Ori, pressing
+controller A on the in-game HDR row toggles it, and the panel flips between the two pictures:
+
+| in-game HDR | guest swapchain (`proxy swapchain` line) | pool (`scan-out layout`) | route | picture |
+|---|---|---|---|---|
+| 開 on | `fmt 64 -> fourcc 0x30334241, cs=1000104008` | `ahb=43 hdr=1` (R10G10B10A2) | `dr=direct` | natural sunset |
+| 關 off | `fmt 44 -> fourcc 0x34325241, cs=0` | `ahb=43 hdr=1` (R10G10B10A2) | `dr=direct` | **neon** |
+
+The whole sequence is one swapchain object being recreated in a different format — the game does not
+tear anything down, it re-creates in place, so the change lands mid-session and nothing restarts:
+
+```text
+swapchain 0xb400007b868e31b0: 1280x720 fmt 64 -> fourcc 0x30334241, 4 images; ... colorspace=1000104008
+swapchain 0xb400007b868e31b0: 1280x720 fmt 44 -> fourcc 0x34325241, 4 images; ... colorspace=0
+```
+
+**Why it is allowed, exactly.** The shim's create-time guard is:
+
+```rust
+fn swapchain_format_allowed(format, layout, allow_other) -> bool {
+    format == scanout_swapchain_format(layout)          // <-- Bgra8888 => B8G8R8A8_UNORM = fmt 44
+        || (allow_other && format == other_eight_bit_format(layout))
+        || (hdr_session() && (format == A2B10G10R10_UNORM_PACK32
+                           || format == A2R10G10B10_UNORM_PACK32))
+}
+```
+
+`scanout_swapchain_format` maps **layout alone** to an 8-bit `VkFormat`, so `fmt 44` passes on the
+first clause. But the daemon allocates the pool from **layout *and* HDR**:
+
+```rust
+pub const fn scanout_pool_ahb_format(layout: ScanoutLayout, hdr: bool) -> u32 {
+    if hdr { SCANOUT_FORMAT_R10G10B10A2_UNORM } else { scanout_ahb_format(layout) }
+}
+```
+
+Two functions, two different domains — and in an HDR session they disagree by construction: the
+pool is 10-bit while the guard still blesses the 8-bit name for that layout. `slot_init_ahb_with`
+then builds the slot image from `(*sc).format` (the guest's 44) over an `AHardwareBuffer` whose real
+format it fetched and logged but never compared (`proxy slot: AHB … format {fmt.format} (swapchain
+{(*sc).format})`). Same 32 bits per pixel, different channel packing: AR24 is byte-ordered B,G,R,A,
+AB30 is 2:10:10:10 with R in the low bits. The panel reads the guest's bytes as 10-bit and the
+result is stable, sharp, correctly-framed false colour — which is why it reads as a colour bug.
+
+**It needs the direct route to be visible.** On `master` every frame is composited: gamescope samples
+the guest buffer *using the format the shim declared* and re-encodes to its own output, so an 8-bit
+buffer in a 10-bit session is merely resampled. The false colour only appears when the guest's buffer
+is scanned out 1:1 over a pool allocation it does not match — i.e. this branch does not exist on
+`master` at all (`git grep RouteState master` is empty; the route is 47 commits newer).
+
+**The fix is to make the two functions agree, and to prefer composition over a wrong scan-out.**
+The route is inferred from provenance (§9.13), so the honest rule is that a guest buffer may be
+scanned out only when its format *is* the pool's format; otherwise the session composites, which is
+correct at the cost of the composite. Concretely: gate the 8-bit clause on `!hdr_session()` (the
+shim already mirrors the daemon's 10-bit decision through `GNDRM_HDR`), and have `slot_init_ahb_with`
+refuse — falling back to the composite path — when `fmt.format != (*sc).format` maps to a different
+`AHardwareBuffer` format. Refusing the swapchain outright is not the fix: the 8-bit + PQ pairs are
+advertised on purpose for vkd3d's DXGI wildcard, and a create that fails is worse than a composite.
+
+**What this explains, and what it does not.** It explains every neon frame measured so far: the Ori
+arms on both SoCs were container-HDR-on with the title's own HDR off, and the Witcher 3 arm (which
+was correct) held `fmt 64` for its whole session. It does not explain a neon image in an SDR
+container, where the pool and the guest format agree by construction; that would need its own
+measurement. And the earlier note that the Mali arm was "picture correct" was an inference from
+counters, not a reading of the pixels — it is corrected in place.
 
 ---
 
