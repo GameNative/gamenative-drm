@@ -2236,6 +2236,76 @@ dataspace on the transaction instead, and SF has it right (`BT2020_PQ` above). S
 reads as noise, but this session did not run an SDR arm to compare against, and it
 is 36 k lines of log. Worth a look before it is called harmless.
 
+### 9.14 E6 6c, in progress: the wait can be answered from the release, and the "pairing fix" was a no-op
+
+E6's last step is "rewire the present wait onto the release ticket, verify, then delete
+`PresentDone`". Starting it turned up two things: one of the plan's own prerequisites is
+based on a wrong diagnosis, and a test in the shim had been blocking every workspace gate.
+
+**The proposed pairing fix does nothing.** §13.5 said to have the park keep the ticket it
+was made on instead of re-reading `(*s).ticket` in `slot_just_freed`. That read cannot see a
+moved ticket:
+
+* `slot_just_freed` returns early when `parked_ns == 0`, so it only looks at a slot that is
+  *still parked*;
+* it returns early again when `park_expired`, so the fallback arms only run for a live park;
+* the only writer of `slot.ticket` is the present path (`proxy.rs:2656`), and a slot can only
+  be presented after it is acquired, and `acquire_scan_identity` requires `!acquired &&
+  (!in_flight || freed)` — a parked slot has `in_flight` set.
+
+So while the ticket is read the slot is parked, nothing else can write it, and the value read
+*is* the park's ticket. Adding a `park_ticket` field would store and load the same number.
+
+**`predates` is not a defect either.** It is `take_released`'s fallback arm rejecting notes
+for frames older than the one now parked — exactly what it is for. Its count scales with how
+many notes are queued behind the matching one, which is why it is large at 1:1 (many notes,
+burst drain of 8) and zero in the capped Ori session (`predates:0`, `park_timeouts` 1 in
+3 636 presents). What genuinely remains at 1:1 is note **latency** against the park's 2–4
+period bound, which shows up as `park_timeouts`, not as `predates`.
+
+**What was actually built (6c step 1).** `slot_just_freed` now reports *why* a slot came back:
+
+```rust
+enum Freed { No, ByNote(u64), ByBound }
+```
+
+`ByNote` carries the note's `latch_ns`; `ByBound` is the park's deadline expiring with
+nothing heard. `acquire_scan_identity` takes the slot's `wait_id` when it frees the slot and
+answers the present wait **only** on `ByNote`, through the existing
+`present::complete_on_release`. Two properties this buys:
+
+* **The answer cannot be invented from a timer.** `ByBound` means the slot is reusable but
+  nobody said the frame reached the panel; answering `vkWaitForPresentKHR` there would tell
+  the guest yes because time passed.
+* **The answer carries the panel's latch, not the moment the release was noticed.** That
+  needed `ReleasedNote` to keep `latch_ns` — the daemon has always sent it
+  (`BufferReleased.latch_ns`, taken from `latch_time(stats)`), and the shim used to drop it
+  and keep only `at`. Without this the rewire would have reported every answered present a
+  frame late, which is the one fact a presentation-timing query exists to get right.
+
+The change is additive: `record_for` is first-answer-wins, so where the commit already
+answers (every session measured so far) nothing moves, and `waitans` gains a `release`
+answer only where nothing else would have answered.
+
+**A test had been hanging the whole workspace gate.** `scanout::tests::a_present_request_carries_its_fence`
+created a **blocking** eventfd, sent it over a socketpair, then `read` it — and nobody ever
+wrote to it, so the read never returned. `cargo test --workspace` stalled there instead of
+failing, which is why a four-hour-old `cargo test` process was found holding the cargo lock.
+The test now writes one to the eventfd before dropping its own reference and asserts the
+value arrives through the transferred descriptor, which is what the test claimed to check.
+The shim's suite went from never finishing to **0.21 s, 141 tests**.
+
+**Also fixed:** `apply_route` returned `false` when a note restated the route already in
+force, and the test asserting the first note of a session is *adopted* could therefore never
+pass. All three production callers ignore the return value; it now means "accepted", which is
+what the test and the word mean.
+
+**Not done, and deliberately:** deleting the `PresentDone` send and the `CAP_PRESENT_ID` bit.
+The plan's order is rewire → verify → delete, and the verification is a census reading from a
+running session — which needs the user's game relaunched. The new shim is staged on the
+device (test-only, `files/gamescope/lib/`, md5 `1d69f78e…`) so the next launch picks it up;
+`waitans` is what to read.
+
 ---
 
 ## 10. What this does not buy
@@ -2308,8 +2378,9 @@ is 36 k lines of log. Worth a look before it is called harmless.
    §9.11.) Not the coalescer: the release notes were being written to a socket nobody
    read (95 % dropped `EAGAIN`), and a completion with no release fence produced no note
    at all. Both fixed — `rnotes` now equals `acquires` exactly and the drops are zero —
-   which took parks from 99.9 % to 64 %. **What remains is pairing:** 4 844 notes arrive
-   per 4 844 presents and only 1 723 free a slot (`predates:5257`), because a note carries
-   the ticket of the frame it *replaced* and at 1:1 a slot is committed again before the
-   note is read. Key the note to the frame it frees, or have the park keep the ticket it
-   parked on instead of re-reading it.
+   which took parks from 99.9 % to 64 %. **ANSWERED in §9.14: the "pairing" reading was
+   wrong.** The proposed fix — have the park keep the ticket it parked on instead of
+   re-reading `(*s).ticket` — is a **no-op**, and `predates` is the fallback arm doing its
+   job, not a defect. What remains at 1:1 is note *latency* against the park's 2–4 period
+   bound (`park_timeouts` 64 %), which is a different measurement from the one this entry
+   asked for.

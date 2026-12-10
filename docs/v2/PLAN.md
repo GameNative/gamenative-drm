@@ -590,12 +590,29 @@ against ~3 600 acquires, i.e. the totals still arrive and the sends are gone. Th
 is the tail: the last frame or two before the guest stops presenting are reported by nobody,
 which a running count on a HUD cannot show.
 
-**6c — `PresentDone` is rewired, then removed — in that order.** **BLOCKED, and not by
-itself.** §9.11 found that the release-note path is not yet a working source of latch
-answers at 1:1: 4 844 notes arrive per 4 844 presents and only 1 723 free a slot
-(`reldrop=[stale:594 predates:5257]`). Rewiring the present wait onto it before that is
-fixed would move every wait onto `grace`, which is exactly the failure this step's own
-verification rule names. Fix the pairing first.
+**6c — `PresentDone` is rewired, then removed — in that order.** **IN PROGRESS** (§9.14).
+The blocker this step named was wrong: §13.5's "keep the park's ticket" fix is a no-op,
+because `slot_just_freed` only reads `ticket` while the slot is still the parked one, and a
+parked slot cannot be re-acquired or re-presented. `predates` is the fallback arm rejecting
+older notes, which is its job.
+
+**Step 1 DONE.** `slot_just_freed` returns `Freed::{No, ByNote(latch_ns), ByBound}` and the
+acquire answers the present wait only on `ByNote`, carrying the note's `latch_ns`
+(`ReleasedNote` keeps it now instead of only `at`). Additive by construction —
+`record_for` is first-answer-wins — so `commit`/`fb` stay dominant and `release` only picks
+up what nothing else would have answered.
+
+**Step 2 PENDING a device run.** The new shim is staged test-only on the device. The census
+to read is `waitans=`: `grace` and `timeout` must stay at 0, and the presented rate must be
+unchanged. On every title measured so far `daemon:0` already, so the expected reading is
+"nothing moved" — that is the no-regression result, not a demonstration.
+
+**Step 3 PENDING step 2.** Delete the `PresentDone` send (`asc.rs:928`/`:763`) and the
+`CAP_PRESENT_ID` bit, then re-verify. Not before: on the direct route a release note is the
+only per-frame completion there is.
+
+**A earlier `6a` and a stale duplicate of this heading were removed from this section; the
+sub-steps below are the original plan text and still stand.**
 
 **6a — DONE, already in the tree before this plan step was reached.** `proxy.rs` sends
 `PresentMark` only when the route is *not* direct; the message stays for the composited

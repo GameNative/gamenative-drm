@@ -1857,9 +1857,8 @@ unsafe fn lsfg_generate(sc: *mut GnSwapchain, src_idx: i32) -> bool {
     let mut free: Vec<usize> = (guest..unsafe { (*sc).slots.len() })
         .filter(|&i| {
             let s = unsafe { (*sc).slots.as_mut_ptr().add(i) };
-            let landed = unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()) };
-            landed
-                && !unsafe { (*gd).gen_due.iter().any(|d| d.slot as usize == i) }
+            let landed = unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()).is_freed() };
+            landed && !unsafe { (*gd).gen_due.iter().any(|d| d.slot as usize == i) }
         })
         .collect();
     // Identity found too few: spend notes by order and look again, so a device
@@ -1870,7 +1869,8 @@ unsafe fn lsfg_generate(sc: *mut GnSwapchain, src_idx: i32) -> bool {
         free = (guest..unsafe { (*sc).slots.len() })
             .filter(|&i| {
                 let s = unsafe { (*sc).slots.as_mut_ptr().add(i) };
-                let landed = unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()) };
+                let landed =
+                    unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()).is_freed() };
                 landed && !unsafe { (*gd).gen_due.iter().any(|d| d.slot as usize == i) }
             })
             .collect();
@@ -3457,7 +3457,49 @@ unsafe fn answer_park_from_notes(
     oldest
 }
 
-/// Whether a slot that the compositor has let go may be used again.
+/// How a parked slot came back, and therefore whether anything actually said the
+/// display is finished with its buffer.
+///
+/// The distinction is not bookkeeping. `ByNote` is a release the daemon reported:
+/// the buffer left the layer, so a present wait on that frame can be answered from
+/// it. `ByBound` is the park's own deadline expiring with nothing heard, which is
+/// a guess — answering a wait from it would tell the guest its frame was shown on
+/// the strength of silence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Freed {
+    /// Still parked: the compositor has not let go, or has and the note has not
+    /// arrived.
+    No,
+    /// A release note named this slot's buffer, and this is the instant the panel
+    /// took that frame. The display is done with it.
+    ByNote(u64),
+    /// The park's bound expired with no note. The slot is usable again, but
+    /// nothing reported that the frame was shown.
+    ByBound,
+}
+
+impl Freed {
+    fn is_freed(self) -> bool {
+        self != Freed::No
+    }
+}
+
+/// Whether a slot that came back may answer its frame's present wait.
+///
+/// Only on a release note. `ByBound` means the park ran out its deadline with
+/// nothing heard: the slot is usable again, but no one reported that the frame
+/// reached the panel, and answering `vkWaitForPresentKHR` from a timer would tell
+/// the guest its frame was shown because time passed. That is the one answer the
+/// wait must not invent — it is the difference between "later" and "yes".
+fn answers_from_release(wait_id: u64, freed: Freed) -> Option<u64> {
+    match freed {
+        Freed::ByNote(latch_ns) if wait_id != 0 => Some(latch_ns),
+        _ => None,
+    }
+}
+
+/// Whether a slot that the compositor has let go may be used again, and on what
+/// authority.
 ///
 /// A parked slot is one the compositor released but the *display* may still be
 /// reading, so it waits for the daemon's note. That note must not be the only way
@@ -3470,34 +3512,34 @@ unsafe fn answer_park_from_notes(
 /// It was inline in the first, and the second had no unpark path at all: the only
 /// release check in the shim scanned `0..guest_slots`, so a parked destination was
 /// never released, never timed out, and never counted — it just left the ring.
-unsafe fn slot_just_freed(s: *mut GnSlot, now: u64) -> bool {
+unsafe fn slot_just_freed(s: *mut GnSlot, now: u64) -> Freed {
     let parked = unsafe { (*s).parked_ns };
     if parked == 0 {
-        return false;
+        return Freed::No;
     }
     // The bound already answered this park: say so without counting it again.
     if unsafe { (*s).park_expired } {
-        return true;
+        return Freed::ByBound;
     }
     // A note describes the frame that was committed, and it can arrive before the
     // compositor's release that parks the slot. Anchoring on the commit is what
     // pairs them; anchoring on the park dropped the note for this very frame as
     // stale and left every slot on the bound.
     // Exact pairing first: the note names the frame this slot committed.
-    if unsafe { crate::scanout::take_released_ticket((*s).ticket.load(Ordering::Acquire)) } {
+    if let Some(latch_ns) = unsafe { crate::scanout::take_released_ticket((*s).ticket.load(Ordering::Acquire)) } {
         NOTES_APPLIED.fetch_add(1, Ordering::Relaxed);
         PARK_UNANSWERED.store(0, Ordering::Relaxed);
         let lag = now.saturating_sub(parked);
         NOTELAG[note_lag_bucket(lag)].fetch_add(1, Ordering::Relaxed);
-        return true;
+        return Freed::ByNote(latch_ns);
     }
     let since = unsafe { (*s).commit_ns }.min(parked);
-    if unsafe { crate::scanout::take_released((*s).ino, since, (*s).ticket.load(Ordering::Acquire)) } {
+    if let Some(latch_ns) = unsafe { crate::scanout::take_released((*s).ino, since, (*s).ticket.load(Ordering::Acquire)) } {
         NOTES_APPLIED.fetch_add(1, Ordering::Relaxed);
         PARK_UNANSWERED.store(0, Ordering::Relaxed);
         let lag = now.saturating_sub(parked);
         NOTELAG[note_lag_bucket(lag)].fetch_add(1, Ordering::Relaxed);
-        return true;
+        return Freed::ByNote(latch_ns);
     }
 
     if now.saturating_sub(parked) >= release_note_limit_ns() {
@@ -3517,9 +3559,9 @@ unsafe fn slot_just_freed(s: *mut GnSlot, now: u64) -> bool {
                 crate::scanout::released_snapshot()
             );
         }
-        return true;
+        return Freed::ByBound;
     }
-    false
+    Freed::No
 }
 
 /// Called with `shared` **held**: nothing reached from here may lock it again.
@@ -3548,14 +3590,26 @@ unsafe fn acquire_scan_identity(sc: *mut GnSwapchain, idx: &mut i32) {
     for k in 0..unsafe { (*sc).guest_slots as usize } {
         let s = unsafe { (*sc).slots.as_mut_ptr().add(k) };
         let released = unsafe { slot_just_freed(s, now) };
-        let free = unsafe { !(*s).acquired && (!(*s).in_flight || released) };
+        let free = unsafe { !(*s).acquired && (!(*s).in_flight || released.is_freed()) };
         if free {
             *idx = k as i32;
-            unsafe {
+            // The slot's present id goes back with it, and a release note is what
+            // answers the wait it belongs to. This is the direct route's only
+            // per-frame completion: there is no `wl_buffer`, so the composited
+            // route's release listener never fires, and the note that just freed
+            // this slot is the same fact `PresentDone` used to carry — one message
+            // later rather than one message more. Counted apart (`release`) so a
+            // session that starts answering here instead of at `daemon` says so.
+            let wait_id = unsafe {
+                let id = core::mem::replace(&mut (*s).wait_id, 0);
                 (*s).acquired = true;
                 (*s).in_flight = false;
                 (*s).parked_ns = 0;
                 (*s).park_expired = false;
+                id
+            };
+            if let Some(latch_ns) = answers_from_release(wait_id, released) {
+                crate::present::complete_on_release(wait_id, sc as usize, latch_ns);
             }
             let seq = ACQ_SEQ.fetch_add(1, Ordering::Relaxed);
             unsafe {
@@ -7538,6 +7592,43 @@ mod swapchain_slots_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A present wait is answered from a release **only** when a note actually
+    /// said the buffer had left the layer.
+    ///
+    /// `ByBound` is the case that matters: the park ran out its deadline with
+    /// nothing heard, so the slot is reusable but nothing reported that the frame
+    /// was shown. Answering `vkWaitForPresentKHR` there would tell the guest yes on
+    /// the strength of a timer.
+    ///
+    /// The answer must also carry the **panel's** latch, not the instant the
+    /// release was noticed: a wait answered with `now` reports a present a frame
+    /// later than it happened, which is the one fact a presentation-timing query
+    /// exists to get right.
+    #[test]
+    fn a_present_wait_is_answered_only_by_a_release_note() {
+        assert_eq!(answers_from_release(7, Freed::ByNote(1234)), Some(1234));
+        assert_eq!(
+            answers_from_release(7, Freed::ByBound),
+            None,
+            "a park that timed out heard nothing about the frame"
+        );
+        assert_eq!(answers_from_release(7, Freed::No), None);
+        assert_eq!(
+            answers_from_release(0, Freed::ByNote(1234)),
+            None,
+            "a slot with no present id has no wait to answer"
+        );
+    }
+
+    /// The park's own deadline still frees the slot; it just does not claim to
+    /// know anything about the frame.
+    #[test]
+    fn a_freed_slot_is_usable_either_way() {
+        assert!(Freed::ByNote(1).is_freed());
+        assert!(Freed::ByBound.is_freed());
+        assert!(!Freed::No.is_freed());
+    }
 
     #[test]
     fn other_spellings_cover_the_whole_alias_group() {
