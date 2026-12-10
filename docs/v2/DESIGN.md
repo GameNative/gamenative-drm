@@ -2081,6 +2081,61 @@ against 35 fps composited in §9.13.2, both under `LIMIT GPU+HOT` at 95 % GPU an
 91–96 °C. Different sessions and different scenes, so that is two observations, not
 an A/B; the E5-matched cost of the composite remains the number to quote (§9.10).
 
+#### 9.13.4 Ori, HDR on the title screen: the fourcc fix holds, the upscale does not
+
+Ori and the Will of the Wisps, HDR on, `-W 1920 -H 1080 -w 1280 -h 720` — so the
+guest renders 1280×720 and the output is 1920×1080. It presents **`AB30`, the exact
+fourcc §9.13.3 added**, and the plane now lists it:
+
+```text
+proxy swapchain 1280x720 fmt 64 -> fourcc 0x30334241     (ABGR2101010)
+scan-out layout=bgra ahb=43 hdr=1 formats=7 measured=linear advertised=[linear]
+```
+
+HDR is live and reaches the panel — `dumpsys SurfaceFlinger` reports the scan-out
+layer at `RGBA_1010102` with `dataspace BT2020_PQ (163971072)`, a title-screen
+screenshot is correct, and the session runs at 59.4 fps under the 60 cap.
+
+**But the route is composited: `direct=0`, `dr=composited`, and gamescope's own
+buffer (1920×1080, per the layer's `sourceCrop`) is what the plane scans out.** So
+the fourcc fix was necessary and not sufficient — this is a second, independent
+gate.
+
+It is not the fourcc: the plane lists `AB30`, the session says `formats=7`, and no
+commit was refused (`atomic: refused` → none in the session). Gamescope chose to
+composite before `drm_prepare` was ever asked, which puts the decision in the
+`bNeedsFullComposite` terms at `DRMBackend.cpp:4046-4077` or in `drm_prepare`
+failing client-side.
+
+The one variable that separates this session from the two that go direct:
+
+```text
+                        guest size   output      HDR   route
+Hades II (SDR)          1280x720     1920x1080   off   direct
+The Witcher 3 (HDR)     1920x1080    1920x1080   on    direct
+Ori (HDR)               1280x720     1920x1080   on    composited
+Hades II (HDR)          1280x720     1920x1080   on    composited (also 8-bit, §9.13.2)
+```
+
+So the failing cell is **HDR × upscale**: scaling alone works (Hades II SDR), HDR
+alone works (The Witcher 3 at 1:1), the two together do not. `drm_supports_color_mgmt`
+is not the discriminator — it returns `!g_bForceDisableColorMgmt && drm->pPrimaryPlane`,
+true for every session here — and neither the filter
+(`bNeedsCompositeFromFilter` needs `NEAREST`/`PIXEL`; the container is `linear`) nor
+the HDR composite terms (a single HDR10_PQ layer) explain it.
+
+**Unproven, and the test that would settle it:** relaunch Ori with
+`gamescopeOutputResolution` at 1280×720 so guest and output match. If the route then
+engages, the gate is the scaled `drm_prepare` path under HDR and nothing about the
+formats; if it still composites, the gate is elsewhere in `drm_prepare` and the
+upscale is a coincidence. Not run: it needs the running session killed, and a
+container change is the user's call.
+
+**What this does buy:** the fourcc fix is confirmed to work on a second title and a
+second vendor path (Unity/DX11 through DXVK, not just vkd3d), and the HDR picture is
+correct at 720p into a 1080p output — so the remaining gap is orthogonally a scaling
+one, not a colour one.
+
 **Observed, not explained:** SurfaceFlinger logs
 `gatherBufferInfo: Received unknown dataspace from gralloc` once per published
 buffer (36 628 in this session against 38 830 guest submits). It is a warning about
