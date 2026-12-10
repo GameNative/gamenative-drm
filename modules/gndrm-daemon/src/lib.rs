@@ -111,12 +111,22 @@ const PRIMARY_FORMATS_RGBA_SDR: &[u32] =
 /// * the 10-bit entry cannot be appended to a flat list — that moves the SDR
 ///   path onto a 10-bit buffer too, which the presenter/pool describe as
 ///   the 8-bit layout. So the set is gated on [`hdr_output_enabled`].
-/// * only `XBGR2101010` is offered, never `XRGB2101010`. The pool's AHB is
-///   `R10G10B10A2_UNORM` (`RGBA_1010102`), whose channels are R-low/B-high;
+/// * only the R-low 10-bit fourccs are offered, never `XRGB2101010`. The pool's
+///   AHB is `R10G10B10A2_UNORM` (`RGBA_1010102`), whose channels are R-low/B-high;
 ///   gamescope's `XBGR2101010` (`xB:G:R`, R-low) matches it, while
 ///   `XRGB2101010` (`x:R:G:B`, B-low) is the opposite order and reaches the
 ///   panel with red and blue exchanged. Offering both would let gamescope pick
 ///   the mismatched one.
+/// * **both** R-low 10-bit fourccs are offered: `XBGR2101010` and
+///   `ABGR2101010`. They describe the same channel order and differ only in
+///   whether the top two bits are alpha or undefined, so either is a correct
+///   description of the pool's buffer — and a guest that presents a swapchain is
+///   entitled to pick its own name for it. vkd3d-proton does: it presents
+///   `VK_FORMAT_A2B10G10R10_UNORM_PACK32` as `ABGR2101010`, measured on The
+///   Witcher 3 under DX12 with HDR10 PQ. With only `XBGR2101010` advertised,
+///   that buffer had no entry on the plane, gamescope composited every frame,
+///   and the direct route never engaged despite a 10-bit guest buffer at the
+///   output's size — the one case where HDR and the route can coexist (§9.13.2).
 const PRIMARY_FORMATS_BGRA_HDR: &[u32] = &[
     DRM_FORMAT_XRGB8888,
     DRM_FORMAT_ARGB8888,
@@ -124,14 +134,16 @@ const PRIMARY_FORMATS_BGRA_HDR: &[u32] = &[
     DRM_FORMAT_ABGR8888,
     DRM_FORMAT_RGB565,
     DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_ABGR2101010,
 ];
-/// [`PRIMARY_FORMATS_RGBA_SDR`] plus `XBGR2101010`; see
+/// [`PRIMARY_FORMATS_RGBA_SDR`] plus the two R-low 10-bit fourccs; see
 /// [`PRIMARY_FORMATS_BGRA_HDR`].
 const PRIMARY_FORMATS_RGBA_HDR: &[u32] = &[
     DRM_FORMAT_XBGR8888,
     DRM_FORMAT_ABGR8888,
     DRM_FORMAT_RGB565,
     DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_ABGR2101010,
 ];
 
 /// Cached `GNDRM_LOG_DAEMON` verdict (see [`verbose_logging`]).
@@ -3299,21 +3311,29 @@ mod tests {
         Device::new(PanelDesc::default(), Box::<NullPresenter>::default())
     }
 
-    /// The HDR flag gates exactly the 10-bit fourcc, keeping each layout's
-    /// first format and its SDR set untouched.
+    /// The HDR flag gates exactly the R-low 10-bit fourccs, keeping each
+    /// layout's first format and its SDR set untouched.
     #[test]
     fn primary_formats_are_hdr_gated() {
         for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
             let sdr = primary_formats_for(false, layout);
             assert!(!sdr.contains(&DRM_FORMAT_XRGB2101010));
+            assert!(
+                !sdr.contains(&DRM_FORMAT_ABGR2101010),
+                "no 10-bit format may appear in an SDR session"
+            );
             let hdr = primary_formats_for(true, layout);
-            assert_eq!(hdr.len(), sdr.len() + 1);
-            assert!(hdr.contains(&DRM_FORMAT_XBGR2101010));
+            // The SDR set is a prefix: enabling HDR only appends.
+            assert_eq!(&hdr[..sdr.len()], sdr);
+            // Both R-low 10-bit fourccs, and nothing else, are appended: the
+            // pool's buffer is R-low, and a guest may name it either way.
+            assert_eq!(
+                &hdr[sdr.len()..],
+                &[DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010]
+            );
             // XRGB2101010 is deliberately absent: its channel order does not
             // match the R10G10B10A2 pool layout, and gamescope would prefer it.
             assert!(!hdr.contains(&DRM_FORMAT_XRGB2101010));
-            // The SDR set is a prefix: enabling HDR only appends.
-            assert_eq!(&hdr[..sdr.len()], sdr);
         }
     }
 
@@ -3612,8 +3632,62 @@ mod tests {
             primary_formats_for(false, ScanoutLayout::Rgba8888),
             &[DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_RGB565]
         );
-        assert_eq!(primary_formats_for(true, ScanoutLayout::Bgra8888).len(), 6);
-        assert_eq!(primary_formats_for(true, ScanoutLayout::Rgba8888).len(), 4);
+        assert_eq!(
+            primary_formats_for(true, ScanoutLayout::Bgra8888),
+            &[
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_XBGR8888,
+                DRM_FORMAT_ABGR8888,
+                DRM_FORMAT_RGB565,
+                DRM_FORMAT_XBGR2101010,
+                DRM_FORMAT_ABGR2101010,
+            ],
+            "an HDR BGRA session offers both R-low 10-bit fourccs"
+        );
+        assert_eq!(
+            primary_formats_for(true, ScanoutLayout::Rgba8888),
+            &[
+                DRM_FORMAT_XBGR8888,
+                DRM_FORMAT_ABGR8888,
+                DRM_FORMAT_RGB565,
+                DRM_FORMAT_XBGR2101010,
+                DRM_FORMAT_ABGR2101010,
+            ]
+        );
+    }
+
+    /// Both R-low 10-bit fourccs are offered, and neither B-low one is.
+    ///
+    /// `XBGR2101010` and `ABGR2101010` are the same channel order with a
+    /// different top two bits, so either is a correct description of the pool's
+    /// `R10G10B10A2` buffer and a guest may name it either way — vkd3d-proton
+    /// presents `A2B10G10R10_UNORM_PACK32` as `ABGR2101010`. With only
+    /// `XBGR2101010` advertised, that buffer had no plane entry and gamescope
+    /// composited every frame of an HDR session that could otherwise have gone
+    /// direct (§9.13.2).
+    ///
+    /// `XRGB2101010` and `ARGB2101010` are B-low and must never appear: they
+    /// reach the panel with red and blue exchanged.
+    #[test]
+    fn the_hdr_formats_are_r_low_only() {
+        for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
+            let hdr = primary_formats_for(true, layout);
+            assert!(
+                hdr.contains(&DRM_FORMAT_XBGR2101010),
+                "XBGR2101010 is what gamescope prefers when it picks its own buffer"
+            );
+            assert!(
+                hdr.contains(&DRM_FORMAT_ABGR2101010),
+                "ABGR2101010 is what vkd3d presents an A2B10G10R10 swapchain as"
+            );
+            for wrong in [DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010] {
+                assert!(
+                    !hdr.contains(&wrong),
+                    "a B-low 10-bit format would exchange red and blue: {wrong:#x}"
+                );
+            }
+        }
     }
 
     /// The selected layout applies until the next reset, and an unselected

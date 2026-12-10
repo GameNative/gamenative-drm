@@ -1962,37 +1962,124 @@ intent: enabling HDR took effect one session late, and the first HDR session aft
 SDR ran 8-bit with an SDR EDID. `refresh_session_blobs` is not a tidiness fix; it is
 what makes the feature work at all.
 
-**And the direct route does not engage under HDR — for a mechanical reason.**
+**And the direct route does not engage under HDR — but not for the reason first
+written here.** Hades II's case looked structural:
 
 ```text
 gn-vkshim: proxy swapchain: 1280x720 fmt 44 -> fourcc 0x34325241, 4 images;
            requested usage=0x12 ... tiling=LINEAR
-gn-vkshim: scanout route: (never leaves composited)
 gndrm-daemon: direct: not engaging — no guest-presented buffer on the plane
            (commit #43800 fb=4101 ino=28025 guest_inos=6+[27730,28048,28058,28061...] ...)
 ```
 
-Over the whole session: `commits=128018 direct=0 fallback=0`. Never engages once.
+`fmt 44` is `VK_FORMAT_B8G8R8A8_UNORM`, so that title hands gamescope an 8-bit
+source and gamescope must convert it into 10-bit BT2020/PQ — a shader, so the
+scan-out buffer is gamescope's and never the guest's. **That much is a real limit
+for that title: the direct route needs the guest's buffer to be what the plane
+scans out.**
 
-`fmt 44` is `VK_FORMAT_B8G8R8A8_UNORM` — Hades II presents an **8-bit** swapchain
-even with its HDR setting on (the shim maps it to `ARGB8888`; there is exactly one
-swapchain, so no second 10-bit one exists). gamescope is asked to output 10-bit
-BT2020/PQ, so it must convert 8-bit sRGB into that container. A conversion is a
-shader, so the scan-out buffer is gamescope's own and never the guest's:
-`ino=28025` is not in `guest_inos`.
+The first draft of this section then generalised it to "HDR and the route are
+mutually exclusive in the common case", and that was wrong. **The Witcher 3, same
+build, DX12 through vkd3d-proton, presents 10-bit natively:**
 
-That is not a regression from this section — nothing here changed gamescope's
-composite decision, and the 10-bit fourcc was advertised on every HDR session before
-too. It is a **structural limit** worth stating plainly: *the direct route requires
-the guest's buffer to be what the plane scans out, and under HDR the guest's 8-bit
-buffer is not.* The shim already accepts a 10-bit swapchain under HDR
-(`swapchain_format_allowed`), so a title that renders 10-bit and presents in the
-output's colourspace could still go direct; a title that hands gamescope 8-bit
-cannot.
+```text
+proxy swapchain 1920x1080 fmt 64 -> fourcc 0x30334241, 3 images;
+                presentMode=2 colorspace=1000104008 tiling=LINEAR
+```
 
-So HDR and the route are, today, mutually exclusive in the common case — and the
-cost is the composite E5 already priced: 1.83 pp of 8 cores and 15 points of GPU
-busy at a matched rate (§9.10). HDR sessions pay it.
+`fmt 64` is `VK_FORMAT_A2B10G10R10_UNORM_PACK32` → **`ABGR2101010`** (`AB30`),
+and `colorspace=1000104008` is `VK_COLOR_SPACE_HDR10_ST2084_EXT`. A 10-bit guest
+buffer, at the output's size, in the output's colourspace — exactly the case where
+the route can carry HDR. It still never engaged (`commits=8180 direct=0`), and the
+reason was ours:
+
+```text
+guest declares:  ABGR2101010 = "AB30" = 0x30334241
+plane offers:    XBGR2101010 = "XB30" = 0x30334258   ← the only 10-bit entry
+```
+
+`AB30` was not in `PRIMARY_FORMATS_*_HDR`, so gamescope had no plane entry for the
+guest's buffer and composited. The SDR path shows the same discriminator from the
+other side — the guest declares `AR24`, `PRIMARY_FORMATS_BGRA_SDR` contains
+`ARGB8888`, and the route engages. **Same inference rule both times; the fourcc
+list was the whole difference.**
+
+The old list admitted only `XBGR2101010`, on the correct reasoning that
+`XRGB2101010` would exchange red and blue. That reasoning does not reach
+`ABGR2101010`: it and `XBGR2101010` are the **same channel order** (R-low) and
+differ only in whether the top two bits are alpha or undefined, so either is a
+correct description of the pool's `R10G10B10A2` buffer — and a guest presenting a
+swapchain may name it either way. Both R-low names are advertised now, and neither
+B-low one ever is.
+
+Two consequences the fix needed:
+
+* `is_ten_bit_drm_format`, the dataspace gate in `asc.rs`, listed only `XR30` and
+  `XB30`. It happened to be saved by its second clause (`served_ahb_format(...) ==
+  R10G10B10A2`, true throughout an HDR session), but the predicate was wrong about
+  which fourccs are 10-bit and is now correct for all four.
+* `primary_formats_are_hdr_gated` asserted `hdr.len() == sdr.len() + 1`. It now
+  asserts the appended slice is exactly the two R-low names, which is the property
+  that matters, plus `the_hdr_formats_are_r_low_only` for the channel order.
+
+**So the limit is per-title, not per-feature.** A title that renders 8-bit and
+lets gamescope convert (Hades II) cannot go direct in HDR; a title that presents
+10-bit HDR natively (The Witcher 3 under vkd3d-proton) can — once the plane
+advertises the fourcc its swapchain uses. Which of the two a title is, is one log
+line: `proxy swapchain … fmt NN -> fourcc 0x…`, matched against the plane's list.
+
+#### 9.13.3 Run: HDR on the direct route
+
+Same title, same build plus the two-fourcc fix, re-run with HDR on. The
+advertisement moved from six formats to seven, and that was the entire difference:
+
+```text
+16:15:52.307  scan-out layout=bgra ahb=43 hdr=1 formats=7 measured=linear advertised=[linear]
+16:16:41.309  direct: engaged (commit scanned out a buffer the guest presented,
+                              at crtc 1920x1080+(0,0))
+16:16:41.350  gn-vkshim: scanout route: composited -> direct seq=1
+```
+
+In-game, 40 s of steady state:
+
+```text
+acquires=7687  direct=7683  fallback=0  discarded=0  dr=direct  slot_waits=0
+pace published=7708  superseded=1  pending=0
+sf fence: armed=8400 done=8399 … push=[sent:13775 eagain:0 nosink:7 dead:0]
+```
+
+**`fallback=0` and `superseded=1`** are the two numbers that matter. Every present
+reached the plane on the direct route, and — unlike the SDR 1:1 case in §9.11,
+where the daemon superseded 63 960 times against 33 046 publishes — the daemon
+published essentially every commit. The difference is the frame rate: this arm ran
+under the 60 fps cap (`cap=60 gate=clock`, `commit_lat_us=19 151 µs`), so the guest
+cannot outrun the panel and the three-deep pool never has to supersede.
+
+**The HDR path survives the route.** SurfaceFlinger reports the scan-out layer at
+`format: RGBA_1010102` with `dataspace=0x09c60000` (`BT2020_PQ`), and the published
+buffer is still the pool's `AHardwareBuffer` (`layer: … AHardwareBuffer pid
+[28994]`). A screenshot in-game is correct — natural sky, foliage and skin, no
+channel exchange — which is the risk the `ABGR2101010` addition carried: it and
+`XBGR2101010` are the same order, so advertising both must not let one be picked
+for a buffer in the other's order. It did not.
+
+**And the 1:1 pairing defect of §13.5 is visible here, at 21 %:**
+
+```text
+park_timeouts=1640 / 7687      reldrop=[stale:11 predates:1628 …]
+```
+
+`predates:1628` against `park_timeouts:1640` is the signature already diagnosed: the
+note carries the ticket of the frame it replaced, the slot is re-committed before
+the note is read, and `slot_just_freed` rejects it as predating the slot's current
+ticket. So those parks run to their deadline instead of being woken. It costs
+latency, not correctness — `fallback=0` and every frame is on the plane — and the
+fix is the one §13.5 already names, not something this section changes.
+
+**Not a performance claim.** This arm is 39 fps with the route carrying every frame,
+against 35 fps composited in §9.13.2, both under `LIMIT GPU+HOT` at 95 % GPU and
+91–96 °C. Different sessions and different scenes, so that is two observations, not
+an A/B; the E5-matched cost of the composite remains the number to quote (§9.10).
 
 **Observed, not explained:** SurfaceFlinger logs
 `gatherBufferInfo: Received unknown dataspace from gralloc` once per published

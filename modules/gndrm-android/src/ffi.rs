@@ -238,12 +238,30 @@ pub const AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM: u32 =
     gndrm_uapi::wire::SCANOUT_FORMAT_R10G10B10A2_UNORM;
 
 /// Whether a scan-out framebuffer's DRM fourcc is a 10-bit 2:10:10:10 layout
-/// (the HDR output path). `DRM_FORMAT_XRGB2101010` / `DRM_FORMAT_XBGR2101010`.
+/// (the HDR output path).
+///
+/// All four names are the same 32-bit word with a 2:10:10:10 packing; `X`/`A`
+/// says whether the top two bits are undefined or alpha, and `RGB`/`BGR` says
+/// which channel is low. Every one of them is a 10-bit buffer, which is all this
+/// predicate claims — it is not the channel-order test the plane's format list
+/// is (that one admits only the R-low names, see `PRIMARY_FORMATS_*_HDR`).
 #[must_use]
 pub const fn is_ten_bit_drm_format(fourcc: u32) -> bool {
-    // fourcc_code('X','R','3','0') = 0x30335258, ('X','B','3','0') = 0x30334258.
-    fourcc == 0x3033_5258 || fourcc == 0x3033_4258
+    // `fourcc_code('X','R','3','0')` = 0x30335258, `('A','B','3','0')` = 0x30334241.
+    matches!(
+        fourcc,
+        DRM_FOURCC_XRGB2101010 | DRM_FOURCC_ARGB2101010 | DRM_FOURCC_XBGR2101010
+            | DRM_FOURCC_ABGR2101010
+    )
 }
+
+/// `XR30`, `AR30`, `XB30`, `AB30` — see [`is_ten_bit_drm_format`]. Named here
+/// rather than imported so this predicate stays usable from `gndrm-android`,
+/// which does not depend on the daemon's tables.
+const DRM_FOURCC_XRGB2101010: u32 = 0x3033_5258;
+const DRM_FOURCC_ARGB2101010: u32 = 0x3033_5241;
+const DRM_FOURCC_XBGR2101010: u32 = 0x3033_4258;
+const DRM_FOURCC_ABGR2101010: u32 = 0x3033_4241;
 
 /// `ASurfaceTransactionTransparency` (`<android/surface_control.h>`, API 29).
 /// `OPAQUE` tells SurfaceFlinger the buffer's alpha channel is not meaningful,
