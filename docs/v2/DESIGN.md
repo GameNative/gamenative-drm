@@ -2485,6 +2485,22 @@ exists to stop SurfaceFlinger aborting on `kBGRA_8888` also silently costs the r
 devices whenever HDR is off. That is a bigger finding than the compressed arm and it is older
 than E7; it wants its own step.
 
+**The measured table behind that claim.** `tools/check-ahb-layout.c` at the pool's own usage set
+(`0xb03`), and the usage sweep beside it:
+
+```text
+format     width x height   fd0 length   tight      verdict
+1  R8G8B8A8   1920x1080     8 355 840    8 294 400  compressed
+2  R8G8B8X8   1920x1080     8 355 840    8 294 400  compressed
+5  B8G8R8A8   1920x1080     8 294 400    8 294 400  linear
+5  B8G8R8A8   1920x1080     8 294 400    8 294 400  linear  (usage 0xb00, no COMPOSER_OVERLAY)
+5  B8G8R8A8   1920x1080     8 294 400    8 294 400  linear  (usage 0x300, GPU only)
+43 R10G10B10A2 1920x1080    8 294 400    8 294 400  linear  (HDR)
+```
+
+Format 5 is tight under **every** usage tried, so the arm cannot be reached by changing the pool's
+usage set either — only formats 1 and 2 compress on this gralloc, and both are `rgba`/SDR only.
+
 **Why the compressed arm still ships off.** The only pool format this device's gralloc
 compresses is format 1, and format 1 under SDR is the one configuration that does not route.
 Compression is therefore unreachable in any session that carries every frame, on this device,
