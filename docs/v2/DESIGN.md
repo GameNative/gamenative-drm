@@ -302,7 +302,7 @@ this one:
   against a feature whose own cost is larger.
 
 So: **LSFG is preserved by staying on the composited route, and reaching the direct
-route is an extension with a known shape, deliberately left out of E0–E7.**
+route is an extension with a known shape, deliberately left out of E0–E8.**
 
 ---
 

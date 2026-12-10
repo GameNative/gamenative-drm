@@ -12,7 +12,8 @@ its own, and so nothing is deleted before a measurement has proved it is dead.
 | E4 | ICD: `present_direct` + per-frame fallback | yes | yes | yes |
 | E5 | **the A/B gate** | — | — | yes |
 | E6 | retire what the route makes dead | only after E5 passes | yes | yes |
-| E7 | docs, audits, handover | yes | — | yes |
+| E7 | compression other than UBWC | yes | yes | yes |
+| E8 | docs, audits, handover | yes | — | yes |
 
 There is no app step, because the route has no user-visible surface: it is
 inferred from what gamescope does (`DESIGN.md` §4, §7.2). Nothing in
@@ -570,6 +571,10 @@ Three more readings the arms must produce, because nothing else measures them:
 **Only after E5 passes.** Nothing here is required for the route to work; it is the
 payoff in complexity, not in CPU.
 
+**Status: DONE.** 6a, 6b and 6c are all shipped and verified on device (`DESIGN.md` §9.14).
+One clause of 6c's gate — the composited arm — is still unrun; it is named under 6c below
+rather than being folded into the "done".
+
 Three changes, and **the order between them is not free** — the third can break
 `vkWaitForPresentKHR` if it lands before the first.
 
@@ -590,7 +595,7 @@ against ~3 600 acquires, i.e. the totals still arrive and the sends are gone. Th
 is the tail: the last frame or two before the guest stops presenting are reported by nobody,
 which a running count on a HUD cannot show.
 
-**6c — `PresentDone` is rewired, then removed — in that order.** **IN PROGRESS** (§9.14).
+**6c — `PresentDone` is rewired, then removed — in that order.** **DONE** (§9.14).
 The blocker this step named was wrong: §13.5's "keep the park's ticket" fix is a no-op,
 because `slot_just_freed` only reads `ticket` while the slot is still the parked one, and a
 parked slot cannot be re-acquired or re-presented. `predates` is the fallback arm rejecting
@@ -632,17 +637,30 @@ route as this step requires.
    `grace`/`release`, the rewire is wrong: `grace` at 120 Hz is a two-period fallback
    (`present.rs:418`), i.e. a 16.7 ms stall per wait, and it would look like a
    rendering problem rather than a protocol one.
-3. **Then delete** the `PresentDone` send and the `CAP_PRESENT_ID` bit. Not before —
-   on the direct route `publish_direct` is what produces the latch report
-   (`DESIGN.md` §7.3), so removing the message while the wait still depends on it turns
-   every present-wait into the grace path.
+3. **Then delete** the `PresentDone` send. Not before — on the direct route
+   `publish_direct` is what produces the latch report (`DESIGN.md` §7.3), so removing
+   the message while the wait still depends on it turns every present-wait into the
+   grace path. **`CAP_PRESENT_ID` stays**: it also covers `PresentMark`, and
+   `reset_present_marks` hangs off that branch — see E6's step-3 record below.
 
 **Do not** remove any of the three messages from the *composited* route. Both routes
 ship in one binary.
 
-**Gate.** The census on the direct route reads the same presented rate with `notes=`
-reduced; `waitans=` after 6c shows the same `commit`/`fb` split as before it; the
-composited route is byte-identical in behaviour.
+**Gate.** Written before the run, then corrected by it:
+
+- `grace` and `timeout` stay at 0, the presented rate is unchanged, and `release` picks
+  up only what was previously unanswered. **Not** "the same `commit`/`fb` split": `fb`
+  was 0 in every session ever taken, and on the gamescope route the commit answers every
+  wait for every present mode, so the honest expected result is `commit` dominant with
+  `release:0`. Measured exactly that (payload `20261210.4`, 31 s: `acquires 1573`,
+  `direct 1573`, `fallback 0`, `grace:0`, `timeout:0`).
+- `notes=` falls with `waitans=n` and the presented rate does not, which is what proves
+  the deleted messages were answering nothing rather than answering something.
+- **The composited arm has never been run since the shim changed.** The clause that used
+  to be here ("byte-identical in behaviour") is not something this round measured, and it
+  is the one part of E6's gate still open. Its control is the *scaling filter*, not
+  `GNDRM_SCANOUT_LINEAR_ONLY`: set `gamescopeScalingFilter` to `fsr` or `nearest` and
+  relaunch, and check `waitans`, the presented rate and the picture.
 
 **Risk.** The pairing key moves from `PresentMark`'s ticket to `PresentRequest`'s.
 Same value, same source (`TICKET_SEQ`, `proxy.rs:2651`) — verify it in the log
@@ -651,7 +669,129 @@ regression rather than noise.
 
 ---
 
-## E7 — docs, audits, handover
+## E7 — compression other than UBWC
+
+**Why.** Two reasons, one of them measured and one of them structural.
+
+*Bandwidth.* The route has been optimised for CPU wakeups and present pacing and has
+never touched the bytes. A compressed scan-out buffer is read by the display on every
+frame and written by the guest on every frame; UBWC exists for exactly that traffic
+("significant power savings", §9.12's vendor survey). The direct route is the first
+configuration in this stack where the guest's own buffer reaches the panel, so it is the
+first one where compressing it is even a question.
+
+*Portability.* The stack names exactly **two** modifiers
+(`gndrm-uapi/src/mode.rs`): `DRM_FORMAT_MOD_LINEAR` and
+`DRM_FORMAT_MOD_QCOM_COMPRESSED`. Every other SoC family — Arm's AFBC, Samsung's SBWC,
+MediaTek's — has no name here at all, so on such a device the plane can only ever
+answer "linear", which is a claim about the allocator that the allocator has not made.
+
+**What exists today (read from the tree, not from the design).**
+
+| fact | where |
+|---|---|
+| the vocabulary is `LINEAR` + `QCOM_COMPRESSED` and nothing else | `mode.rs:343`–`:353` |
+| `modifiers_for` answers `[LINEAR, UBWC]` for `R8G8B8A8` **unconditionally** | `lib.rs:3079`–`:3096` |
+| a measurement may narrow to `LINEAR`; it never widens | same |
+| `ADDFB2` records the modifier and never gates on it | `lib.rs:2557`–`:2565` |
+| gamescope's flippable images are created with `MOD_LINEAR` **hard-coded**, discarding the client's request | `export.rs:1027` |
+| the export emulation declines any create whose modifier list lacks `LINEAR` | `export.rs:592` |
+| the pool is forced linear: `allocate_ahb` retries without `COMPOSER_OVERLAY` when the length is not tight | `asc.rs` `allocate_ahb` |
+| an `AHardwareBuffer` already crosses daemon → shim as a **handle**, so the shim holds one for every pool buffer | `asc.rs:4512`, `scanout.rs:39`–`:48` |
+
+The last row is the one that matters, and it is easy to miss: the shim is not limited to a
+bare dma-buf. It holds an `AHardwareBuffer*` for every pool buffer and already has an import
+path that takes it — `create_ahb_backed` asks the driver
+`vkGetAndroidHardwareBufferPropertiesANDROID` about the buffer and lets the driver create the
+image against it. That is the path `GNDRM_EXPORT_AHB=1` selects for the whole process, and it
+is dead code today only because the dma-buf route has never failed on this device.
+
+**Why "add AFBC" is not "add a constant".** A DRM modifier is not a family name; it is the
+vendor's exact mode word. Arm's is `fourcc_mod_code(ARM, (type << 52) | mode)`, and `mode`
+for AFBC is a **13-bit field**: block size `16x16`/`32x8`/`64x4`/`32x8_64x4`, plus `YTR`,
+`SPLIT`, `SPARSE`, `CBR`, `TILED`, `SC`, `DB`, `BCH`, `USM`. There is no "AFBC modifier" to
+copy — there are up to 8 192 of them, and which one a device uses is gralloc's decision.
+Samsung's are single numbers (`64_32_TILE` = `fourcc_mod_code(SAMSUNG, 1)`,
+`16_16_TILE` = `…(SAMSUNG, 2)`), MediaTek's `16L_32S_TILE` likewise, so the two are
+nameable; AFBC is not, without a per-SoC table we would have to write by hand.
+
+And the mode cannot be read back. `AHardwareBuffer_Desc` has no modifier field,
+`AHardwareBuffer_describe` returns a stride and nothing else, and
+`vkGetAndroidHardwareBufferPropertiesANDROID` — which `create_ahb_backed` already calls —
+reports a format, an external format and an allocation size, never a modifier. So a
+per-vendor table is not merely laborious; **nothing in the platform can confirm it is
+right**, and a wrong entry produces wrong pixels rather than a refusal (§9.12).
+
+**The two designs.**
+
+* **(A) A per-vendor modifier table.** Extend `mode.rs` with Samsung/MediaTek/AFBC-mode
+  constants, pick the family from `ro.board.platform`, stop forcing the pool linear, and
+  create gamescope's images with an explicit compressed modifier. The last step needs the
+  buffer's plane layout — offsets and pitches for the compressed plane — and **the NDK
+  exposes no way to obtain it**. Blocked for compressed, on every vendor.
+* **(B) Delegate the layout to the ICD.** The pool buffer is handed to the shim as an
+  `AHardwareBuffer`, and the ICD maps it with `VK_ANDROID_external_memory_android_hardware_buffer`
+  — the same private contract every Android app already relies on to write into a gralloc
+  buffer. Whatever gralloc produced (UBWC, AFBC, SBWC, MediaTek) is what the driver writes,
+  and what the panel reads. Nothing is named, so nothing can be named wrongly, and it is
+  vendor-neutral by construction rather than by table.
+
+**E7 takes (B).** (A) is not a smaller version of (B); it is the design that has to know a
+number the platform will not tell it. Under (B), "supporting AFBC" is not code written for
+AFBC — it is the *absence* of a forced layout, which is the only form of support that works
+for a family whose mode word we cannot read.
+
+**(B) is not free: the route decision is wrong for it.** `try_create_image` enters the AHB
+path only after a dma-buf **failure** (`DMABUF_IMPORT`). A compressed pool buffer does not
+make the explicit-`LINEAR` create fail — the driver accepts it and lays the image out
+linearly inside a UBWC allocation. That is precisely the §9.12 failure mode, and it is why
+`allocate_ahb` forces linear in the first place. So the decision has to key on the
+**measured verdict**, not on a refusal.
+
+**Steps.**
+
+1. **Measure the ceiling first, before changing anything.** One session with both knobs
+   moved together: the pool allowed to stay compressed (skip the `NO_OVERLAY` retry) and
+   the export emulation on the AHB path (`GNDRM_EXPORT_AHB=1`). Read: does the direct route
+   still engage, is the picture correct, does the probe report `Compressed`, and does the
+   panel's bandwidth/power move. If the picture is wrong, (B) is dead and E7 collapses into
+   step 3 alone.
+2. **Make the route a function of the verdict, not of a refusal.** `PoolVerdict::Compressed`
+   → AHB import; `Linear` → the explicit-`LINEAR` dma-buf path that works today. Keep the
+   failure fallback as it is.
+3. **Stop advertising a family that is not the device's.** `modifiers_for` gains the
+   device's vendor (`ro.board.platform` / `ro.hardware`, read in `gndrm-android` beside the
+   existing `ro.build.version.sdk` read in `layout.rs`) and answers `LINEAR` alone when the
+   vendor is unknown. `LINEAR` is never removed from the list: a list without it makes the
+   export emulation decline the create outright.
+4. **Census, on the existing one-shot line.** The family, the verdict, the export route, and
+   the AHB's allocation length — so the next reader can tell "linear because the pool chose
+   it" from "linear because we forced it".
+5. **Document the families we cannot name.** Samsung and MediaTek tiles get constants
+   because they are single numbers and the cost is four lines; AFBC gets a comment saying
+   why it has none. Shipping a guessed AFBC mode is worse than shipping nothing.
+
+**Gate.** On the UBWC device: the probe reports `Compressed`, the route engages, the
+presented rate is unchanged, the picture is correct, and the panel's measured
+bandwidth/power is no worse. On any other vendor: the tree advertises `LINEAR` alone and
+the session behaves exactly as it does today — the honest outcome there is *unchanged*, not
+faster, and saying so is the deliverable.
+
+**Risk, named before the run.**
+
+* `slot_signature` (`proxy.rs:931`) returns `(0, 0, [0; 4])` for any slot whose modifier is
+  not LINEAR. On a compressed route the always-on present trace reads as "the guest wrote
+  nothing", which is a false fault of exactly the kind §9.14 was deleted for. It must gain
+  the route before the route changes, or the trace is untrustworthy in the arm that matters.
+* SurfaceFlinger must accept a compressed AHB it did not allocate. It does so for every app
+  on the device, so the risk is low — but "low" is not "measured", and this is a
+  whole-session arm, not a per-frame fallback.
+* No gamescope patch is added by E7. If one turns out to be needed, the two-PR rule applies
+  and this step is bigger than it reads.
+
+---
+
+## E8 — docs, audits, handover
 
 - `docs/v1/README.md` note stays as it is; this directory is `docs/v2/` and the
   historical bare `docs/NN` citations still resolve through it.
@@ -666,7 +806,11 @@ regression rather than noise.
 - `cargo clippy --all-targets -- -D warnings` and `cargo test` green in every crate
   touched.
 
-### E7 progress
+### E8 progress
+
+The portability work recorded here is the advertisement half of E7: it is what makes the
+plane's answer a measurement instead of a table. It shipped before E7 was written, so it
+keeps its record here rather than moving.
 
 * **Portability of the scan-out advertisement — DONE**, and it is what
   `DESIGN.md` §9.13 records. Two of the five steps were bug fixes rather than
