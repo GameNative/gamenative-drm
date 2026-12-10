@@ -2583,7 +2583,7 @@ shim:     acquires=14519 direct=14506 commits=2 slot_waits=2479 park_timeouts=13
 one-shot: proxy park timeout: slot ino=1718506 parked 93222 us ago; released=[1718494]
 ```
 
-**`eagain:42848` of `45770` is 94 % of every release note dropped for a full socket** — and
+**`eagain:42848` of `88618` attempts (48 %) — every one dropped for a full socket** — and
 `pushes.rs` is explicit that this is a loss, not a backlog ("the next note describes a different
 frame"). On the Adreno device the same counter reads `eagain:0`. The consequences are exactly the
 ones that counter was added to predict: 91 % of parks expire on the bound instead of on their
