@@ -11524,7 +11524,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
     };
     // Since the last line, so each line reads one window's cadence.
     let gaps = COMMIT_GAPS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
-    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} acq_rep=[sent:{} skipped:{}] commits={} direct={} direct_fb={} dr={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} reldrop=[stale:{} predates:{} age:<1p:{} 1-2p:{} 2-3p:{} >=3p:{}] noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
+    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} acq_rep=[sent:{} skipped:{}] commits={} direct={} direct_fb={} dr={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} reldrop=[stale:{} predates:{} age:<1p:{} 1-2p:{} 2-3p:{} >=3p:{}] noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
         mode_name(line.declared),
         line.source,
         if route { "gamescope" } else { "x11" },
@@ -11594,8 +11594,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         wait_census[7],
         wait_census[8],
         wait_census[9],
-        wait_census[10],
-        wait_census[11],);
+        wait_census[10],);
 }
 
 /// The wire value for `gamescope_swapchain.set_present_mode` that declares

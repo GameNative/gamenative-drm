@@ -602,14 +602,20 @@ acquire answers the present wait only on `ByNote`, carrying the note's `latch_ns
 `record_for` is first-answer-wins — so `commit`/`fb` stay dominant and `release` only picks
 up what nothing else would have answered.
 
-**Step 2 PENDING a device run.** The new shim is staged test-only on the device. The census
-to read is `waitans=`: `grace` and `timeout` must stay at 0, and the presented rate must be
-unchanged. On every title measured so far `daemon:0` already, so the expected reading is
-"nothing moved" — that is the no-regression result, not a demonstration.
+**Step 2 DONE, on device (payload `20261210.4`).** Ori, HDR, 1280×720 into 1080p, route
+direct: 31 s `acquires 1573 direct 1573 fallback 0`, `grace:0 timeout:0`,
+`park_timeouts` 6. `commit` answers every wait and `release` stays 0 — on the gamescope route
+`present_wait_answer` answers at the commit for every mode, so the rewire is **inert here and
+means to be**: it removes the dependency, not the answer. No regression is the result.
 
-**Step 3 PENDING step 2.** Delete the `PresentDone` send (`asc.rs:928`/`:763`) and the
-`CAP_PRESENT_ID` bit, then re-verify. Not before: on the direct route a release note is the
-only per-frame completion there is.
+**Step 3 DONE.** `PresentDone` is deleted end to end — the daemon's queue, eventfd,
+`PresentChannel`, `note_present_done`, `ctx.present_id`; the shim's three decode arms,
+`present::record`, and the `daemon` field of `waitans` — because a field whose producer is
+gone reads as a fault. `CAP_PRESENT_ID` **stays**: it also covers `PresentMark`, and
+`reset_present_marks` hangs off it. `GNPD` appears 0 times in the daemon inside the installed
+APK.
+
+**E6 is complete.** 6a, 6b and 6c are all done and verified on device.
 
 **A earlier `6a` and a stale duplicate of this heading were removed from this section; the
 sub-steps below are the original plan text and still stand.**

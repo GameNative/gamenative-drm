@@ -566,7 +566,8 @@ impl FrameCapNote {
 /// current target as a [`FrameCapNote`]; it pushes the same note again whenever
 /// the target changes. `caps` is a bitmask of what the shim can honour:
 /// [`CAP_FRAME_CAP`], [`CAP_VSYNC_NOTE`], [`CAP_PRESENT_ID`] and
-/// [`CAP_RELEASE_NOTE`]. A shim that never sends this is sent no
+/// [`CAP_RELEASE_NOTE`], though a bit it sets is only ever answered if this build
+/// pushes that message. A shim that never sends this is sent no
 /// [`FrameCapNote`] -- one frame per request, as before -- which is what keeps an
 /// older shim on the channel it expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -689,16 +690,16 @@ mod frame_acquired_tests {
 /// chain [`VkPresentIdKHR`]) sends nothing.
 pub const PRESENT_MARK_MAGIC: u32 = 0x474E_504D;
 
-/// Present-done magic: ASCII "GNPD". Daemon -> shim, on the scan-out channel.
+/// The `caps` bit a [`FrameCapSubscribe`] sets when the shim sends [`PresentMark`].
 ///
-/// The daemon reports that the transaction carrying a marked frame completed,
-/// with the panel's latch time for it. Only a connection that declared
-/// [`CAP_PRESENT_ID`] is sent one.
-pub const PRESENT_DONE_MAGIC: u32 = 0x474E_5044;
-
-/// The `caps` bit a [`FrameCapSubscribe`] sets when the shim can send
-/// [`PresentMark`] and read [`PresentDone`]. A daemon pushes no done note to a
-/// connection that did not set it.
+/// It used to cover a second message, `PresentDone` (daemon -> shim, the panel's
+/// latch for a marked frame). That message is **retired** (E6 6c): on every route
+/// this shim serves, `vkWaitForPresentKHR` is answered at the commit or at the
+/// queue — `present_wait_answer` returns `Later` for neither — so the daemon's
+/// latch report could only ever arrive for an id that had already been answered,
+/// and `waitans` read `daemon:0` in every session measured. The bit stays because
+/// the shim still sends marks on the composited route, and the daemon uses it to
+/// know a connection's ticket sequence starts fresh.
 pub const CAP_PRESENT_ID: u32 = 1 << 2;
 
 /// A frame's present id, shim -> daemon.
@@ -957,44 +958,6 @@ pub const INBOUND_MAX: usize = {
     }
     m
 };
-
-/// A completed present, daemon -> shim.
-///
-/// Encoded little-endian, 24 bytes:
-/// `magic:u32, reserved:u32, id:u64, latch_ns:u64`. `latch_ns` is the panel's
-/// latch time for the transaction that carried the frame, in
-/// `CLOCK_MONOTONIC` nanoseconds, or 0 when the platform reported none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PresentDone {
-    /// The present id the frame was marked with.
-    pub id: u64,
-    /// The panel's latch time for it, 0 when unknown.
-    pub latch_ns: u64,
-}
-
-impl PresentDone {
-    pub const LEN: usize = 24;
-
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
-        let mut b = [0u8; Self::LEN];
-        b[0..4].copy_from_slice(&PRESENT_DONE_MAGIC.to_le_bytes());
-        b[8..16].copy_from_slice(&self.id.to_le_bytes());
-        b[16..24].copy_from_slice(&self.latch_ns.to_le_bytes());
-        b
-    }
-
-    #[must_use]
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != Self::LEN || u32::from_le_bytes(b[0..4].try_into().ok()?) != PRESENT_DONE_MAGIC {
-            return None;
-        }
-        Some(Self {
-            id: u64::from_le_bytes(b[8..16].try_into().ok()?),
-            latch_ns: u64::from_le_bytes(b[16..24].try_into().ok()?),
-        })
-    }
-}
 
 /// Buffer-released magic: ASCII "GNBR". Daemon -> shim, on the scan-out channel.
 ///
@@ -1643,7 +1606,6 @@ mod tests {
             FRAME_CAP_SUBSCRIBE_MAGIC,
             FRAME_ACQUIRED_MAGIC,
             PRESENT_MARK_MAGIC,
-            PRESENT_DONE_MAGIC,
             PRESENT_REQUEST_MAGIC,
             BUFFER_RELEASED_MAGIC,
             VSYNC_MAGIC,
@@ -1684,7 +1646,6 @@ mod tests {
             FRAME_CAP_SUBSCRIBE_MAGIC,
             FRAME_ACQUIRED_MAGIC,
             PRESENT_MARK_MAGIC,
-            PRESENT_DONE_MAGIC,
             ROUTE_NOTE_MAGIC,
             BUFFER_RELEASED_MAGIC,
             VSYNC_MAGIC,
@@ -1740,7 +1701,6 @@ mod tests {
             FRAME_CAP_MAGIC,
             FRAME_CAP_SUBSCRIBE_MAGIC,
             PRESENT_MARK_MAGIC,
-            PRESENT_DONE_MAGIC,
             VSYNC_MAGIC,
             ROUTE_NOTE_MAGIC,
             PRESENT_REQUEST_MAGIC,

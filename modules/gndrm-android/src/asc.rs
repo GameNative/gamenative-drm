@@ -70,8 +70,8 @@ use gndrm_daemon::scanout::{
 use gndrm_daemon::{CursorUpdate, FrameCap, Framebuffer, PlaneState, Presenter};
 use gndrm_daemon::pace::DirectFrame;
 use gndrm_uapi::wire::{
-    scanout_ahb_format, BufferReleased, FrameAcquired, FrameCapSubscribe, LsfgConfig, PresentDone,
-    PresentMark, PresentRequest, ScanoutAllocReq, ScanoutAllocResp, CAP_FRAME_CAP, CAP_PRESENT_ID,
+    scanout_ahb_format, BufferReleased, FrameAcquired, FrameCapSubscribe, LsfgConfig, PresentMark,
+    PresentRequest, ScanoutAllocReq, ScanoutAllocResp, CAP_FRAME_CAP, CAP_PRESENT_ID,
     CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE,
 };
 
@@ -437,7 +437,6 @@ struct ReleaseCtx {
     /// The guest's present id for the frame currently in this registration, 0
     /// when the app did not chain one. Written by the publish path, consumed by
     /// the completion callback, which reports it with the latch time.
-    present_id: AtomicU64,
     /// The shim's ticket for the frame currently in this registration: the key
     /// its release note is filed under, and 0 before the first publish. This is
     /// what makes a release note exact — the ticket is minted by the process
@@ -494,10 +493,6 @@ unsafe impl Sync for ReleaseCtx {}
 /// committed must not accumulate.
 static PRESENT_PENDING: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
-/// Completions not yet written to the shim: the callback runs on SurfaceFlinger's
-/// thread, the channel on the scan-out thread, and only the latter may send.
-static PRESENT_DONE: Mutex<Vec<PresentDone>> = Mutex::new(Vec::new());
-
 /// Frames acquired as last reported by the shim: the app's frame ring is fed the
 /// difference, so it follows the rate the limiter controls rather than the rate
 /// the compositor shows.
@@ -531,13 +526,6 @@ fn producer_reports_live() -> bool {
     let last = LAST_PRODUCER_REPORT_MS.load(Ordering::Relaxed);
     last != 0 && monotonic_ms().saturating_sub(last) <= PRODUCER_REPORT_GRACE_MS
 }
-
-/// Eventfd the completion callback writes to wake the scan-out thread. -1 until
-/// the channel is served, which is before any marked frame can exist.
-static PRESENT_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// Whether the connection reading this channel asked for present-done notes.
-static PRESENT_AWARE: AtomicBool = AtomicBool::new(false);
 
 /// A direct-route request has been refused because the route left `Direct`.
 ///
@@ -759,26 +747,6 @@ fn reset_present_marks() {
     MARK_LAST_TICKET.store(0, Ordering::Relaxed);
 }
 
-/// Report a completed present to the shim: queued here, written by the channel.
-fn note_present_done(id: u64, latch_ns: u64) {
-    if id == 0 {
-        return;
-    }
-    {
-        let mut done = PRESENT_DONE.lock().unwrap_or_else(|e| e.into_inner());
-        if done.len() >= PRESENT_QUEUE_CAP {
-            done.remove(0);
-        }
-        done.push(PresentDone { id, latch_ns });
-    }
-    let fd = PRESENT_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        // SAFETY: `fd` is the eventfd this channel created; writing a count is
-        // the whole protocol.
-        unsafe { libc::write(fd, (&1u64 as *const u64).cast(), 8) };
-    }
-}
-
 /// `ASurfaceTransaction_setOnComplete`: capture the fence that says
 /// SurfaceFlinger has finished with the buffer published in the previous
 /// transaction. First writer wins; a second fence arriving before the present
@@ -892,14 +860,13 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
         }
     }
     // The latch time is a sample of the panel's latch grid, which the presenter
-    // places generated frames on — and the answer a guest waiting on this
-    // frame's present id is given.
-    let mut latch_ns = 0u64;
+    // places generated frames on. It is stored on the buffer's mailbox, where the
+    // release path reads it for the hold probe.
     if let Some(latch_time) = ctx.latch_time {
         // SAFETY: `stats` belongs to this completion.
         let latch = unsafe { latch_time(stats) };
         if latch > 0 {
-            latch_ns = latch as u64;
+            let latch_ns = latch as u64;
             crate::vsync::sample(latch_ns, ctx.applied_ns.load(Ordering::Relaxed));
             // The flip cadence, for the release-hold probe: the gap between
             // consecutive latches is one display period, which is what a hold
@@ -925,7 +892,6 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
             ctx.latch_ns.store(latch_ns, Ordering::Relaxed);
         }
     }
-    note_present_done(ctx.present_id.swap(0, Ordering::AcqRel), latch_ns);
     // The transaction completed: SurfaceFlinger has reported this publish's
     // completion. This is the frame's release signal — the return path the reuse
     // cache and the next publish's release-fence wait key on.
@@ -1733,7 +1699,6 @@ fn new_release_ctx(api: &ffi::ScApi, ino: u64) -> (*mut ReleaseCtx, Arc<AtomicBo
         ticket: AtomicU64::new(0),
         release_ticket: AtomicU64::new(0),
         applied_ns: AtomicU64::new(0),
-        present_id: AtomicU64::new(0),
         latched: Arc::clone(&latched),
         ino,
         replaced_ctx: AtomicPtr::new(ptr::null_mut()),
@@ -2380,7 +2345,6 @@ impl AscState {
             let prev = self.last_shown_ctx;
             (*buf.ctx).replaced_ctx.store(prev, Ordering::Relaxed);
             (*buf.ctx).ticket.store(frame.ticket, Ordering::Release);
-            (*buf.ctx).present_id.store(frame.id, Ordering::Relaxed);
             // `ino` is not written: the mailbox belongs to the buffer, so it
             // already names it.
             if !prev.is_null() {
@@ -2745,12 +2709,14 @@ impl AscState {
                 let PoolBuf {
                     ahb, ctx, stride, ..
                 } = buf;
-                // The frame this registration is about to carry: its present id
-                // was marked against the buffer before the commit that named it.
+                // The frame this registration is about to carry: its ticket was
+                // marked against the buffer before the commit that named it. The
+                // mark's present id is not consumed — it named the frame for the
+                // done note, which is retired (E6 6c) — but it stays on the wire
+                // so an older shim's mark still parses.
                 // SAFETY: `ctx` is the leaked mailbox of this registered buffer.
-                let (present_id, ticket) = take_present_mark(published_ino);
+                let (_, ticket) = take_present_mark(published_ino);
                 unsafe {
-                    (*ctx).present_id.store(present_id, Ordering::Release);
                     (*ctx).ticket.store(ticket, Ordering::Release);
                 }
                 // Attach a looper to *this* thread the first time we publish.
@@ -3932,12 +3898,6 @@ pub fn serve_scanout(
     // this connection is done, whichever way it returns.
 
     let vsync_fd = crate::vsync::changed_fd();
-    // Wake this loop when a completion lands: the callback runs on
-    // SurfaceFlinger's thread and may not write the channel itself.
-    let present_fd = eventfd_new();
-    PRESENT_FD.store(present_fd, Ordering::Relaxed);
-    PRESENT_AWARE.store(false, Ordering::Relaxed);
-    let _present_channel = PresentChannel(present_fd);
     // Reused across turns: `poll` is rebuilt every turn (the descriptor set
     // moves), but the two vectors holding it are allocated once per channel.
     let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
@@ -3958,11 +3918,11 @@ pub fn serve_scanout(
         // where the daemon spends its time: their descriptors are polled beside
         // the served one, and their frames read in the drain below.
         gndrm_daemon::pushes::fds_except_into(&mut retired, fd);
-        // Slots 0..6 keep their meaning whatever the descriptors are: a `-1`
+        // Slots 0..5 keep their meaning whatever the descriptors are: a `-1`
         // eventfd stays in its row (poll ignores it) rather than shifting the
-        // indices the branches below read.
+        // indices the branches below read. Retired connections start at 5.
         pfds.clear();
-        for fd in [fd, listener, stop, cap_fd, vsync_fd, present_fd] {
+        for fd in [fd, listener, stop, cap_fd, vsync_fd] {
             pfds.push(libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -3995,7 +3955,7 @@ pub fn serve_scanout(
         // gone away. Their allocator requests are not answered — the pool
         // belongs to this connection.
         for (i, fd) in retired.iter().enumerate() {
-            if pfds[6 + i].revents == 0 {
+            if pfds[5 + i].revents == 0 {
                 continue;
             }
             if !drain_retired(*fd, asc) {
@@ -4017,22 +3977,6 @@ pub fn serve_scanout(
             // The panel's latch grid moved: its phase, or the lead the shim
             // should commit by. Drained first, like the cap's.
             flush_vsync(vsync_fd);
-        }
-        if pfds[5].revents != 0 {
-            // A publish completed. Its id and latch time were queued by the
-            // callback; written here, on the thread that owns the channel.
-            drain_eventfd(present_fd);
-            if PRESENT_AWARE.load(Ordering::Relaxed) {
-                let done: Vec<PresentDone> = {
-                    let mut q = PRESENT_DONE.lock().unwrap_or_else(|e| e.into_inner());
-                    core::mem::take(&mut *q)
-                };
-                for note in done {
-                    if send_resp(fd, &note.encode(), None).is_err() {
-                        return ScanoutChannel::Closed;
-                    }
-                }
-            }
         }
         if pfds[1].revents != 0 {
             // A newer connection is already queued: this fd has been superseded
@@ -4114,9 +4058,10 @@ pub fn serve_scanout(
             }
             if sub.caps & CAP_PRESENT_ID != 0 {
                 // A new mark sender, whose tickets may start a new sequence.
+                // Its `PresentDone` half is retired (E6 6c): the shim answers a
+                // present wait at the commit or the queue, so a latch report
+                // could only ever name an id already answered.
                 reset_present_marks();
-                PRESENT_AWARE.store(true, Ordering::Relaxed);
-                PRESENT_FD.store(present_fd, Ordering::Relaxed);
             }
             if sub.caps & CAP_VSYNC_NOTE != 0 {
                 // The panel's latch grid, when it has been measured: a presenter
@@ -5654,18 +5599,6 @@ fn eventfd_new() -> RawFd {
     unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) }
 }
 
-/// Owns the present eventfd for one served connection: closing it also clears
-/// the connection-scoped state, so a later connection starts unaware.
-struct PresentChannel(RawFd);
-
-impl Drop for PresentChannel {
-    fn drop(&mut self) {
-        PRESENT_FD.store(-1, Ordering::Relaxed);
-        PRESENT_AWARE.store(false, Ordering::Relaxed);
-        // SAFETY: the descriptor is this struct's and is closed once.
-        unsafe { libc::close(self.0) };
-    }
-}
 
 fn drain_eventfd(fd: RawFd) {
     let mut buf = [0u8; 8];

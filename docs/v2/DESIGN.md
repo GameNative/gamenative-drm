@@ -2236,7 +2236,7 @@ dataspace on the transaction instead, and SF has it right (`BT2020_PQ` above). S
 reads as noise, but this session did not run an SDR arm to compare against, and it
 is 36 k lines of log. Worth a look before it is called harmless.
 
-### 9.14 E6 6c, in progress: the wait can be answered from the release, and the "pairing fix" was a no-op
+### 9.14 E6 6c, done: the wait answers from the release, and the "pairing fix" was a no-op
 
 E6's last step is "rewire the present wait onto the release ticket, verify, then delete
 `PresentDone`". Starting it turned up two things: one of the plan's own prerequisites is
@@ -2300,11 +2300,47 @@ force, and the test asserting the first note of a session is *adopted* could the
 pass. All three production callers ignore the return value; it now means "accepted", which is
 what the test and the word mean.
 
-**Not done, and deliberately:** deleting the `PresentDone` send and the `CAP_PRESENT_ID` bit.
-The plan's order is rewire → verify → delete, and the verification is a census reading from a
-running session — which needs the user's game relaunched. The new shim is staged on the
-device (test-only, `files/gamescope/lib/`, md5 `1d69f78e…`) so the next launch picks it up;
-`waitans` is what to read.
+**Step 2, verified on device (payload `20261210.4`).** Built and shipped through the
+packager rather than the test-only push, because the deletion needs both sides in step: a new
+shim against an old daemon would drop `PresentDone` frames into no decode arm. Ori, HDR,
+1280×720 into 1080p, route direct:
+
+```text
+31 s:  acquires 1573   direct 1573   direct_fb 0   fallback 0   discarded 0
+       slot_waits 0    park_timeouts 6
+waitans=[n:2545 q:0 commit:3708 fb:0 grace:0 release:0 discard:0 unarmed:0
+         timeout:0 nocommit:256 uncommitted:0]
+plane: sourceCrop=[0 0 1280 720]  ->  displayFrame=[-1 0 1079 1920]  dataspace=BT2020_PQ
+```
+
+`grace:0` and `timeout:0` are the no-regression result the step asked for, and `commit`
+answering every wait is why `release` stays 0: on the gamescope route
+`present_wait_answer` answers at the commit for every mode, so the release path is a
+fallback that this title never needs. **The rewire is therefore inert here and is meant to
+be** — it exists so the wait does not depend on a message that is being deleted, not to
+change which path answers.
+
+**Step 3, done.** Deleting what the message owned, rather than only its send:
+
+* the daemon's `PresentDone` queue, its eventfd, `PresentChannel`, `PRESENT_FD`,
+  `PRESENT_AWARE`, `note_present_done`, and `ctx.present_id` — that field existed only to
+  carry the id to the done note. `PresentMark`'s `id` stays on the wire (an older shim still
+  sends it) and the daemon now ignores it.
+* the shim's three `PresentDone` decode arms, `present::record`, and the `daemon` field of
+  `waitans`. The field went rather than being left at 0: a counter whose producer no longer
+  exists reads as "the message never arrives", which is a fault, when the truth is that
+  nothing sends it.
+* `CAP_PRESENT_ID` **stays**, with its doc corrected. It covered two messages, and only one
+  is retired: the shim still sends `PresentMark` on the composited route, and the daemon uses
+  the bit to know a connection's ticket sequence starts fresh. Removing it would have taken
+  `reset_present_marks` with it.
+
+The pollfd set lost its sixth fixed row, so retired connections start at index 5 instead of
+6, and the subscribe branch keeps only the mark reset.
+
+**Structural proof the message is gone:** `GNPD` appears **0** times in the daemon inside the
+installed APK, and the built shim's suite is 141 tests green with `clippy -D warnings` clean
+across the workspace.
 
 ---
 

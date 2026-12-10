@@ -400,8 +400,6 @@ pub fn lsfg_config() -> Option<LsfgConfig> {
                 apply_route(note);
             } else if let Some(note) = VsyncNote::decode(&buf[..n as usize]) {
                 apply_vsync(note);
-            } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(&buf[..n as usize]) {
-                crate::present::record(done.id, done.latch_ns);
             } else if let Some(released) = BufferReleased::decode(&buf[..n as usize]) {
                 apply_release(released);
             } else if gndrm_uapi::wire::FrameAcquired::decode(&buf[..n as usize]).is_some() {
@@ -655,17 +653,6 @@ fn exchange_req(fd: RawFd, req: ScanoutAllocReq) -> Result<ScanoutBuf, Failure> 
                         libc::close(recv_fd);
                     }
                     apply_vsync(note);
-                    if frames < MAX_BURST_FRAMES {
-                        continue;
-                    }
-                } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(buf) {
-                    // A completion pushed while this exchange waits for its
-                    // reply: the daemon answers in its own time, and losing the
-                    // note here would leave a wait hanging.
-                    if recv_fd >= 0 {
-                        libc::close(recv_fd);
-                    }
-                    crate::present::record(done.id, done.latch_ns);
                     if frames < MAX_BURST_FRAMES {
                         continue;
                     }
@@ -1211,7 +1198,7 @@ pub(crate) fn take_released(ino: u64, since_ns: u64, ticket: u64) -> Option<u64>
 /// path, so an older daemon still works.
 /// Returns the note's own `latch_ns` — the instant the panel took that frame —
 /// so a present wait answered from it reports when the frame was shown rather than
-/// when the release was noticed. That is the same fact `PresentDone` carried, and
+/// when the release was noticed. That is the fact the retired `PresentDone` carried, and
 /// reporting `now` instead would make every answered wait look a frame later than
 /// it was.
 pub(crate) fn take_released_ticket(ticket: u64) -> Option<u64> {
@@ -1282,9 +1269,6 @@ fn dispatch_push(buf: &[u8]) {
         if !config.is_request() {
             crate::lsfg::apply(config);
         }
-    } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(buf) {
-        // The panel latched the frame this id was marked for.
-        crate::present::record(done.id, done.latch_ns);
     } else if let Some(released) = BufferReleased::decode(buf) {
         apply_release(released);
     } else if let Some(acq) = gndrm_uapi::wire::FrameAcquired::decode(buf) {
