@@ -760,12 +760,22 @@ linearly inside a UBWC allocation. That is precisely the §9.12 failure mode, an
    pool measured linear) carries the route again: `direct: engaged`, `direct=5511/5516`,
    `fallback=0`, `notes=5318`.
 
-   So the arm is **opt-in and off**: `GNDRM_SCANOUT_COMPRESSED=1` enables it, unset keeps
-   the previous behaviour exactly. Compression must not cost the route — §9.13.5 measured
-   what the route is worth. `DESIGN.md` §9.15 records the failure and the three things
-   already known about it (per-frame slot re-init, alternating superseded channel,
-   `send_present_mark` failing silently on a dead channel), so the next round starts from
-   the channel rather than from scratch.
+   **Corrected by the control.** The first reading blamed compression; it was wrong. A
+   true one-variable A/B — same container, same `rgba` layout, only `hdrEnabled` flipped —
+   routes with the 10-bit pool format and does not with the 8-bit one:
+
+   | layout | HDR | pool AHB | plane formats | route |
+   |---|---|---|---|---|
+   | `bgra` | off | 5 | 5 | engaged, 3833/3838 |
+   | `bgra` | on | 43 | 7 | engaged (§9.13) |
+   | `rgba` | on | 43 | 5 | **engaged, 5036/5041, fallback 0** |
+   | `rgba` | off | **1** | **3** | not engaging, every commit |
+
+   So the blocker is **`AHardwareBuffer` format 1 under SDR**, not compression. `rgba` + HDR
+   is linear, uncompressed, and carries every frame. The arm stays **opt-in and off**
+   (`GNDRM_SCANOUT_COMPRESSED=1`), because the only pool format this device compresses is
+   format 1 and format 1 is the one that does not route — compression is unreachable in any
+   session that carries every frame, today.
 2. **DONE. The route is a function of the verdict, not of a refusal.**
    `ScanoutAllocResp.pool` carries `SCANOUT_POOL_{UNKNOWN,LINEAR,COMPRESSED}` in the reply's
    spare byte — offset 20 of the 24-byte frame, so no message changed length, and zero means
@@ -793,10 +803,20 @@ not engage**, so the gate fails on its second clause and E7 is not shippable as 
 On any other vendor the second clause holds trivially: the tree advertises `LINEAR` alone and
 the session is unchanged.
 
-**E7 status: mechanism complete and measured, default unchanged, one blocker open.** The open
-item is named in `DESIGN.md` §9.15: why the present traffic disappears when the pool holds a
-compressed buffer. Nothing about it is on the per-frame pixel path — the arm renders
-correctly — so it is a channel/lifetime question, not a layout one.
+**E7 status: mechanism complete and measured, default unchanged, blocked off-E7.** The
+mechanism works end to end and the arm is opt-in. It cannot be *reached* in a routing session
+because the blocker is a property of pool format 1 under SDR, which is older than E7 and is
+named in `DESIGN.md` §9.15: gamescope composites with an 8-bit RGBA pool buffer while the same
+buffer as 10-bit scans out. The instrument that would say why is dead in this fork —
+`--debug-layers` sets a flag nothing reads, and `liftoff_log_scope`'s ceiling is `LOG_INFO`, so
+`LIFTOFF_DEBUG` never prints. Raising that scope is a gamescope patch and wants its own round
+under the two-PR rule.
+
+**The same finding, stated as its own problem:** `layout.rs` forces `Rgba8888` on API 36+ with
+a GLES render engine, and `Rgba8888` with HDR off puts the pool on format 1. So every Android
+16 GLES device that runs SDR never gets the direct route — the rule that stops
+SurfaceFlinger aborting on `kBGRA_8888` quietly costs the route. That is worth a step of its
+own and is not E7's to fix.
 
 **Risk, named before the run.**
 

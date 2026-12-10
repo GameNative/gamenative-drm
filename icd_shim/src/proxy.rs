@@ -13084,6 +13084,11 @@ unsafe fn slot_init_with_usage(
             if buf.stride != 0 {
                 (*s).stride = buf.stride;
             }
+            // This slot is a plain dma-buf slot: it holds `fd`, not `ahb`, so the
+            // handle the request asked for has no owner here and goes back now.
+            // `slot_release` frees what the slot actually holds, so a reference
+            // kept here would leak one handle per slot for the session.
+            crate::scanout::ahb_release(buf.ahb);
             crate::logf!("proxy slot: pool buffer fd={} ino={} stride={}",
                 buf.fd,
                 buf.ino,

@@ -2440,35 +2440,68 @@ picture: correct — no tiling, no channel swap, 60 fps
 Every part of the mechanism works: the plane promises UBWC, the pool keeps the allocation it
 was given, and the guest's slots import through the driver instead of being described as rows.
 
-**And the route does not engage.** Every commit reads
-`direct: not engaging — no guest-presented buffer on the plane (guest_inos=0[])`, and the
-shim's census says why: `notes=0` — the daemon and the shim exchanged no present traffic at
-all on that arm, so the daemon never learned that any buffer was the guest's. The one-variable
-control settles the attribution: the same build, same payload, only `GNDRM_SCANOUT_LAYOUT`
-changed back to `bgra` (pool format 5, measured linear), and the route carries every frame
-again — `direct: engaged`, `direct=5511/5516`, `fallback=0`, `notes=5318`.
+**And the route did not engage — but not for the reason the first reading gave.** The first
+version of this section attributed the failure to compression, on the strength of an arm that
+had `notes=0` and `guest_inos=0[]`. Both of those were artifacts of that one session, and the
+control that was supposed to license the claim (layout back to `bgra`) changed *two* variables,
+not one. The retraction, and the four-arm table that replaces it:
 
-So the compressed arm costs the route. That is a measurement, not a guess, and it decides the
-default: **`GNDRM_SCANOUT_COMPRESSED=1` turns the arm on; unset, the plane advertises LINEAR
-alone and the pool forces a linear allocation, which is exactly the behaviour this stack had
-before E7.** One switch, in one place (`modifiers_for`), so the plane's promise and the pool's
-contents cannot disagree whichever way it is set.
+| pool layout | HDR | pool AHB format | plane formats | route |
+|---|---|---|---|---|
+| `bgra` | off | 5 (B8G8R8A8) | 5 | `direct: engaged`, 3833/3838 |
+| `bgra` | on | 43 (R10G10B10A2) | 7 | `direct: engaged` (§9.13) |
+| `rgba` | on | 43 (R10G10B10A2) | 5 | `direct: engaged`, **5036/5041**, `fallback=0` |
+| `rgba` | off | **1 (R8G8B8A8)** | **3** | `direct: not engaging` on every commit |
 
-Why compression is not worth the route: the route's whole value is that the panel scans out
-the frame instead of compositing it (§9.13.5 measured 65 % → 55 % GPU and the clocks falling
-from 4.32/3.53 GHz to 1.02/0.96 GHz). Trading that for a compressed scan-out buffer is a large
-loss against a smaller win, so the honest ordering is: find why the present traffic disappears
-on the compressed arm, then re-run this arm.
+The `rgba` pair is a true one-variable A/B: same container, same layout, same 1280×720 into
+1080p, same filter, same payload, same code — only `hdrEnabled` flipped. It routes with the
+10-bit pool format and does not with the 8-bit one, which is enough to kill the compression
+theory: `rgba` + HDR is linear, uncompressed, and carries every frame.
 
-**What is not yet known about that failure**, stated so the next round does not start from
-scratch: the slot path re-initialised ~2 937 times in ninety seconds on the compressed arm
-against a handful on the linear one, which means something downstream of the AHB import is
-failing and the swapchain is being rebuilt per frame rather than once. The AHB import itself
-logs no error, and the picture is right, so the failure is not in the pixels. The candidate to
-check first is the channel: the daemon logged
-`scan-out channel closed (fd=324, outcome=superseded)` alternating between two peers
-throughout that session, and `send_present_mark` returns silently when the channel is gone
-(`scanout.rs`), which is exactly a `notes=0` with no complaint anywhere.
+That is as far as the evidence goes, and the boundary is worth stating precisely. In the failing
+row **three things move together** — pool `AHardwareBuffer` format 1, a plane list of three
+formats instead of five, and an 8-bit guest fourcc `AB24`. So the accurate claim is
+"`AHardwareBuffer` format 1 under SDR does not route", not "eight-bit RGBA does not route" and
+certainly not "the fourcc is unadvertised": `ABGR8888` **is** in that plane list and the guest
+declares `AB24`, which is that entry, and gamescope composites anyway. Separating those three
+needs an experiment on the plane side, not another log reading.
+
+Two corrections to earlier statements in this thread, both measured rather than argued:
+
+* **`notes=0` was not the mechanism.** Later `rgba` arms show `notes=5318` and
+  `guest_inos=9+[37483,…]` — present traffic crossed normally. What did not happen is
+  gamescope putting one of those guest buffers on the primary plane: the committed framebuffer
+  stayed `fb=4101 ino=37447` for thousands of commits while the guest's own inodes were being
+  imported (`ADDFB2 … ino=37503`, `37511`). Gamescope imported the frames and composited
+  anyway.
+* **The slot re-initialisation was the compressed arm only**, and it is a symptom of the
+  compressed path, not of the route: it does not reproduce in the `rgba` SDR arm, which is
+  linear and still does not route.
+
+**Consequence beyond E7.** On a device whose pool format is 1 the direct route cannot engage in
+SDR at all, and that is exactly the configuration `layout.rs` forces on Android 16 with a GLES
+render engine (`SDK_GLES_BGRA_ABORT = 36` → `Rgba8888` → SDR pool format 1). So the rule that
+exists to stop SurfaceFlinger aborting on `kBGRA_8888` also silently costs the route on those
+devices whenever HDR is off. That is a bigger finding than the compressed arm and it is older
+than E7; it wants its own step.
+
+**Why the compressed arm still ships off.** The only pool format this device's gralloc
+compresses is format 1, and format 1 under SDR is the one configuration that does not route.
+Compression is therefore unreachable in any session that carries every frame, on this device,
+today. `GNDRM_SCANOUT_COMPRESSED=1` keeps the arm buildable and measurable for the round that
+fixes format 1 — and one switch in `modifiers_for` keeps the plane's promise and the pool's
+contents in agreement whichever way it is set.
+
+**What is not yet known**, stated so the next round does not start from scratch: why gamescope
+composites with `AHardwareBuffer` format 1 on the primary plane when the same buffer as format
+43 is scanned out. The daemon refuses nothing (`atomic: refused` does not appear), the plane
+lists the guest's own fourcc (`ABGR8888`), `ADDFB2` accepts it with `mods=0x0`, and the picture
+is correct. So it is not a refusal and not a pixel error: libliftoff declines the assignment
+and gamescope falls back to its composite target. The instrument that would say why is dead —
+`--debug-layers` only sets `g_bDebugLayers` in `main.cpp`, nothing in `DRMBackend.cpp` reads it,
+and `liftoff_log_scope` is constructed with the default `LOG_INFO` ceiling so `LIFTOFF_DEBUG`
+never prints. Raising that scope is the cheapest next step, and it is a gamescope patch, which
+the two-PR rule makes its own round.
 
 ---
 
