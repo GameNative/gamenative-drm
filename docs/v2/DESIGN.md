@@ -2879,6 +2879,13 @@ The `開` arm keeps the direct route and its picture, which is the regression th
 the `關` arm is demoted to the composite and **renders the warm sunset instead of the neon image**.
 The two pictures are the same scene at the same 60 fps, one direct and one composited.
 
+Toggling back to `開` re-creates the swapchain at `fmt 64` and the picture stays correct — but the
+route does **not** re-engage in that session, and that is the one-way rule doing its job, not this
+gate: the settings screen composited twice at 03:05:24 and spent the route for the run (§9.15). So
+the honest statement is that the gate is verified in both directions for the **picture**, and the
+direct route for the `開` arm is verified only up to the first disengagement (`direct = 5353`). A
+fresh launch would show `開` going direct again; this arm did not need one to prove the fix.
+
 **What this explains, and what it does not.** It explains every neon frame measured so far: the Ori
 arms on both SoCs were container-HDR-on with the title's own HDR off, and the Witcher 3 arm (which
 was correct) held `fmt 64` for its whole session. It does not explain a neon image in an SDR
