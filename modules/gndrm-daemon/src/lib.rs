@@ -660,6 +660,60 @@ impl Presenter for NullPresenter {
 
 type ClockFn = Box<dyn Fn() -> (u32, u32) + Send + Sync>;
 
+/// How many consecutive commits may name a buffer the guest did not present
+/// before the direct route leaves for good.
+///
+/// One was too few. Gamescope alternates between scanning the guest's buffer out
+/// and committing its own output image, so a *single* composite commit ended the
+/// route for the whole session: measured on Nidhogg, `direct -> composited`
+/// arrived one frame after `composited -> direct`, and on a Mali device that same
+/// disengage is what turned the screen black (the composited path then had to
+/// copy a buffer whose length the kernel would not report).
+///
+/// Two is the smallest number that survives a 1:1 alternation, and it bounds the
+/// cost of being wrong to one frame: a session that really does composite every
+/// frame — a scaling filter, tone mapping — shows one unfiltered frame and then
+/// leaves, as it did before.
+pub const FOREIGN_COMMITS_TO_DISENGAGE: u32 = 2;
+
+/// The counter behind [`FOREIGN_COMMITS_TO_DISENGAGE`].
+///
+/// Kept out of the presenter so the rule is testable on a host, and so the number
+/// lives next to the route state it decides about.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ForeignStreak {
+    consecutive: u32,
+}
+
+impl ForeignStreak {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one commit. `guest` says whether its primary framebuffer was one the
+    /// guest presented — i.e. whether the route is still reproducing what
+    /// gamescope had on the plane. Returns whether the route should leave.
+    ///
+    /// True on every commit past the threshold, so a caller that failed to
+    /// disengage for some other reason retries on the next one rather than
+    /// silently staying.
+    pub fn observe(&mut self, guest: bool) -> bool {
+        if guest {
+            self.consecutive = 0;
+            return false;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive >= FOREIGN_COMMITS_TO_DISENGAGE
+    }
+
+    /// Commits since the last guest-presented one, for the log line.
+    #[must_use]
+    pub fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+}
+
 /// Which present route a session is on.
 ///
 /// The direct route publishes the guest's own buffer from this process, without
@@ -4222,6 +4276,56 @@ mod route_tests {
             "one-way for the session: a session that needed the compositor once              will need it again"
         );
         assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// **The rule that keeps a filtering session compositing.** Every commit is
+    /// the compositor's own buffer, so the streak reaches the threshold and the
+    /// route leaves — one frame later than it used to, and no later.
+    #[test]
+    fn a_session_that_always_composites_still_leaves_after_the_threshold() {
+        let mut streak = ForeignStreak::new();
+        // The first commit is the one that used to be enough. It is not any more.
+        assert!(!streak.observe(false), "one stray composite frame is not a verdict");
+        // Commits 2..=threshold-1 are still not a verdict, whatever the value.
+        for n in 2..FOREIGN_COMMITS_TO_DISENGAGE.max(2) {
+            assert!(!streak.observe(false), "commit {n}");
+        }
+        assert!(
+            streak.observe(false),
+            "a session compositing every frame must still leave"
+        );
+        assert_eq!(streak.consecutive(), FOREIGN_COMMITS_TO_DISENGAGE);
+        // And it keeps saying so, so a disengage that failed for another reason
+        // is retried rather than silently abandoned.
+        assert!(streak.observe(false));
+    }
+
+    /// **The rule that keeps an alternating session direct.** Gamescope on
+    /// Nidhogg committed its own buffer every other frame; with a single-commit
+    /// verdict that ended the route one frame after it engaged, and on a device
+    /// whose foreign copy fails it turned the screen black.
+    #[test]
+    fn an_alternating_session_keeps_the_route() {
+        let mut streak = ForeignStreak::new();
+        for frame in 0..64 {
+            let guest = frame % 2 == 0;
+            assert!(
+                !streak.observe(guest),
+                "frame {frame}: alternation must never reach the threshold"
+            );
+        }
+        assert_eq!(streak.consecutive(), 1);
+    }
+
+    /// A run of foreign commits broken by one guest frame starts over, which is
+    /// what "consecutive" has to mean for the alternation case to hold.
+    #[test]
+    fn a_guest_frame_resets_the_streak() {
+        let mut streak = ForeignStreak::new();
+        assert!(!streak.observe(false));
+        assert!(!streak.observe(true), "the guest frame resets, never leaves");
+        assert_eq!(streak.consecutive(), 0);
+        assert!(!streak.observe(false), "and the count starts from one again");
     }
 
     /// Disengaging from a route that was never engaged changes nothing.

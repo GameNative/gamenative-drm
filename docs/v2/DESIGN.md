@@ -2699,6 +2699,34 @@ foreign commit disengaged the route**, because the one-way rule (§9.15) then ke
 the rest of the run. So the two defects compound: the disengage costs the route, and the copy failure
 turns "composited" into "black".
 
+**The copy was attempted, and the kernel said why it cannot work.** With the bound
+derived from the registered geometry (below), the daemon reaches `mmap` and is refused:
+
+```text
+foreign dma-buf ino=188361481 1280x720 fourcc=XB24 pitch=5120 offset=0
+  copy FAILED (mmap of 3686400 bytes failed (errno 19)); frames dropped
+```
+
+**`errno 19` is `ENODEV`, and on a dma-buf that is `dma_buf_mmap` finding no `mmap`
+operation at all** — the buffer is not CPU-mappable in any size. So no row copy of *that*
+buffer can ever succeed, whatever bound is computed, and the black screen is not a
+length-reporting defect.
+
+Two things follow, and they are worth separating:
+
+* **Deriving the bound is still right.** It turns an unactionable "length unknown" into a
+  precise kernel reason (it is what produced this evidence), and it fixes every device
+  where a dma-buf is mappable but unsized. It cannot fix one that is unmappable.
+* **The real fault is upstream of the copy.** Gamescope composites every frame for this
+  title on this device, so the daemon is asked to publish a buffer it does not own and
+  cannot read. The composite target's inode (`1883xxxxx`) is in the same allocator range as
+  the process's anon/procfs descriptors, two orders of magnitude from every pool buffer in
+  that session (`172xxxxxx`) — so it is **not a pool buffer**, i.e. gamescope's own export
+  that the shim's `export-emu` did not intercept (it only claims images whose create-info
+  carries a DRM-modifier list containing `LINEAR`). A composite target that *were* a pool
+  buffer would be publishable directly and no copy would be needed at all, which is the
+  shape the route already uses for the guest's own frames.
+
 **Three shapes for the fix, cheapest first.** (1) Do not disengage on a single foreign commit — with
 the route kept, no copy happens and the screen never goes black (§9.15's second defect, and this makes
 it a correctness bug rather than a performance one). (2) When the kernel will not report a length,

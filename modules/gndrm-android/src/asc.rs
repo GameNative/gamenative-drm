@@ -1872,6 +1872,9 @@ pub struct AscState {
     /// must be able to name the thread holding it.
     pool: Arc<TrackedMutex<ScanoutPool>>,
     last_publish: Option<LastPublish>,
+    /// Consecutive commits that named a buffer the guest did not present, while
+    /// the route is `Direct`. See `gndrm_daemon::FOREIGN_COMMITS_TO_DISENGAGE`.
+    foreign_streak: gndrm_daemon::ForeignStreak,
     /// The mailbox of the buffer currently on the layer, or null before the
     /// first show. Written for the next publish to record what it replaced, so
     /// a completion's release fence can be filed against the right buffer.
@@ -2004,6 +2007,7 @@ impl AscState {
                 ScanoutPool::new(api),
             )),
             last_publish: None,
+            foreign_streak: gndrm_daemon::ForeignStreak::new(),
             last_shown_ctx: ptr::null_mut(),
             frames: 0,
             warned_fence_timeout: false,
@@ -2642,12 +2646,14 @@ impl AscState {
             // treating them as a verdict would spend the session's one switch a
             // frame after it engaged.
             gndrm_daemon::Route::Direct => {
-                if !guest_buffer && self.route.disengage() {
+                if self.foreign_streak.observe(guest_buffer) && self.route.disengage() {
                     log_always!(
                         "{}",
                         format_args!(
-                            "direct: disengaged (commit ino={ino}) is not a buffer the guest \
-                             presented — the compositor has its own pixels); one-way for the session"
+                            "direct: disengaged after {} consecutive foreign commits \
+                             (latest ino={ino}) — the compositor has its own pixels); \
+                             one-way for the session",
+                            self.foreign_streak.consecutive()
                         )
                     );
                 }
@@ -2700,7 +2706,12 @@ impl AscState {
                     self.logged_unregistered.push(ino);
                     asc_log!(
                         "{}",
-                        format_args!("gndrm-daemon: asc DROPPED frame: no AHardwareBuffer for dma-buf ino {ino} (misses={misses})")
+                        format_args!(
+                            "gndrm-daemon: asc DROPPED frame: no AHardwareBuffer for dma-buf \
+                             ino={ino} and last published ino={} has no buffer left \
+                             (misses={misses})",
+                            self.last_publish.map_or(0, |lp| lp.ino)
+                        )
                     );
                     asc_log!(
                         "{}",

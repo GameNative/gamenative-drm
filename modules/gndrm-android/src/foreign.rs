@@ -84,11 +84,44 @@ impl ForeignCopy {
     /// # Errors
     /// Why the buffer cannot be copied, for the failure log line.
     pub(crate) fn new(fb: &Framebuffer, src_fd: RawFd) -> Result<Self, String> {
-        let len = source_len(src_fd);
-        if len == 0 {
-            return Err("dma-buf length unknown".to_string());
-        }
         let layout = gndrm_daemon::scanout_layout();
+        // The kernel does not always state a length: a dma-buf whose exporter
+        // filled neither `st_size` nor a `SEEK_END` answers 0 here even though it
+        // is perfectly mappable. Refusing on that turned a live session black —
+        // measured on a Mali device where the compositor's own output buffer
+        // reported 0 and every composite frame was dropped, while 197 other
+        // dma-bufs in the same process reported theirs.
+        //
+        // So when the length is unknown, ask for *exactly what the copy reads*
+        // instead, derived from the geometry the client registered. That span is
+        // a bound the kernel enforces for us: `mmap` refuses a length longer than
+        // the object, so a successful map proves the buffer is at least that big
+        // and a short one still refuses cleanly. Nothing here can read past the
+        // object, which is the failure that would matter.
+        let need = gndrm_daemon::foreign::needed_len(fb);
+        let len = match source_len(src_fd) {
+            known if known > 0 => known,
+            _ => match need {
+                Some(need) => {
+                    static LOGGED: core::sync::atomic::AtomicBool =
+                        core::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                        crate::log_warn!(
+                            "{}",
+                            format_args!(
+                                "gndrm-daemon: foreign dma-buf ino={} reports no length; \
+                                 copying the {} bytes its geometry spans instead",
+                                fb.ino, need
+                            )
+                        );
+                    }
+                    need
+                }
+                // No length and no usable geometry: there is nothing to bound a
+                // read by, so the frame cannot be copied.
+                None => return Err("dma-buf length unknown".to_string()),
+            },
+        };
         let plan = plan_copy(fb, len, layout).map_err(|r| r.to_string())?;
         // SAFETY: fcntl on a descriptor the caller keeps open for this call.
         let fd = unsafe { libc::fcntl(src_fd, libc::F_DUPFD_CLOEXEC, 0) };

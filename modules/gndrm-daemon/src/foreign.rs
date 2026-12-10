@@ -96,6 +96,29 @@ pub fn publishable(fb: &Framebuffer) -> bool {
     m == DRM_FORMAT_MOD_LINEAR || m == DRM_FORMAT_MOD_INVALID
 }
 
+/// Bytes of the source a copy of `fb` reads: the end of its last row, from the
+/// offset and pitch the client registered.
+///
+/// This is the *only* definition of that span. [`plan_copy`] bounds a read by it,
+/// and a presenter that cannot learn the dma-buf's length from the kernel maps
+/// exactly this much instead — so the two can never disagree about how far a copy
+/// may go.
+///
+/// `None` when the framebuffer is not addressable at all: a second plane, a
+/// zero dimension, or a pitch narrower than the image.
+#[must_use]
+pub fn needed_len(fb: &Framebuffer) -> Option<u64> {
+    if fb.width == 0 || fb.height == 0 || fb.handles[1] != 0 {
+        return None;
+    }
+    let row_bytes = u64::from(fb.width) * 4;
+    let pitch = u64::from(fb.pitches[0]);
+    if pitch < row_bytes {
+        return None;
+    }
+    Some(u64::from(fb.offsets[0]) + pitch * u64::from(fb.height - 1) + row_bytes)
+}
+
 /// Decide whether `fb`, whose first plane lives in a dma-buf of `src_len`
 /// bytes, can be copied row by row into a pool-format buffer of `layout`.
 ///
@@ -117,15 +140,9 @@ pub fn plan_copy(
         DRM_FORMAT_XRGB2101010 | DRM_FORMAT_ARGB2101010 => (true, true),
         other => return Err(CopyRefusal::Format(other)),
     };
-    if fb.width == 0 || fb.height == 0 || fb.handles[1] != 0 {
-        return Err(CopyRefusal::Geometry);
-    }
     let row_bytes = u64::from(fb.width) * 4;
     let pitch = u64::from(fb.pitches[0]);
-    if pitch < row_bytes {
-        return Err(CopyRefusal::Geometry);
-    }
-    let need = u64::from(fb.offsets[0]) + pitch * u64::from(fb.height - 1) + row_bytes;
+    let need = needed_len(fb).ok_or(CopyRefusal::Geometry)?;
     if need > src_len {
         return Err(CopyRefusal::OutOfBounds {
             need,
@@ -274,6 +291,72 @@ mod tests {
             assert!(!swaps(DRM_FORMAT_XBGR2101010, layout));
             assert!(!swaps(DRM_FORMAT_ABGR2101010, layout));
         }
+    }
+
+    /// The span a copy reads is the last row's end, and it is the same number
+    /// `plan_copy` bounds against — so a presenter that cannot learn a dma-buf's
+    /// length maps exactly what a copy would touch, never more.
+    #[test]
+    fn the_needed_span_is_the_last_rows_end() {
+        // 1280x720 at pitch 5120: 720 rows, the last one ending at 5119*5120 + 5120.
+        let f = fb(1280, 720, DRM_FORMAT_ABGR8888, 5120, 0);
+        assert_eq!(needed_len(&f), Some(5120 * 719 + 1280 * 4));
+        // A client-registered offset is part of the span.
+        let off = fb(1280, 720, DRM_FORMAT_ABGR8888, 5120, 4096);
+        assert_eq!(needed_len(&off), Some(4096 + 5120 * 719 + 1280 * 4));
+        // A tight pitch is the degenerate case of the same sum.
+        let tight = fb(4, 3, DRM_FORMAT_XRGB8888, 16, 0);
+        assert_eq!(needed_len(&tight), Some(16 * 2 + 16));
+    }
+
+    /// Geometry that cannot be addressed has no span, and `plan_copy` refuses on
+    /// the same condition — the two cannot disagree about which buffers are
+    /// copyable.
+    #[test]
+    fn an_unaddressable_framebuffer_has_no_span() {
+        assert_eq!(needed_len(&fb(0, 720, DRM_FORMAT_XRGB8888, 0, 0)), None);
+        assert_eq!(needed_len(&fb(1280, 0, DRM_FORMAT_XRGB8888, 5120, 0)), None);
+        // A pitch narrower than the image.
+        assert_eq!(needed_len(&fb(1280, 720, DRM_FORMAT_XRGB8888, 512, 0)), None);
+        // A second plane is not a row-addressable image here.
+        let mut two = fb(1280, 720, DRM_FORMAT_XRGB8888, 5120, 0);
+        two.handles[1] = 7;
+        assert_eq!(needed_len(&two), None);
+        // And the planner refuses on each of those too.
+        for f in [
+            fb(0, 720, DRM_FORMAT_XRGB8888, 0, 0),
+            fb(1280, 0, DRM_FORMAT_XRGB8888, 5120, 0),
+            fb(1280, 720, DRM_FORMAT_XRGB8888, 512, 0),
+        ] {
+            assert_eq!(plan_copy(&f, 1 << 32, BGRA), Err(CopyRefusal::Geometry));
+        }
+    }
+
+    /// The fallback a presenter uses when the kernel reports no length: the
+    /// planned span is exactly `needed_len`, so a map of that size makes the copy
+    /// legal (`need == src_len`) rather than merely close.
+    #[test]
+    fn a_span_derived_length_plans_and_copies() {
+        let f = fb(4, 3, DRM_FORMAT_XBGR8888, 32, 0);
+        let need = needed_len(&f).unwrap();
+        let plan = plan_copy(&f, need, BGRA).expect("the derived length must plan");
+        assert_eq!(plan.src_pitch, 32);
+        assert_eq!(plan.dst_len(16), 16 * 2 + 16);
+
+        // One byte short and the same plan is refused: the bound is real.
+        assert_eq!(
+            plan_copy(&f, need - 1, BGRA),
+            Err(CopyRefusal::OutOfBounds {
+                need,
+                have: need - 1
+            })
+        );
+
+        // And the bytes round-trip through the plan the caller would use.
+        let src = vec![0xA5u8; need as usize];
+        let mut dst = vec![0u8; plan.dst_len(16)];
+        plan.copy_rows(&src, &mut dst, 16);
+        assert!(dst.iter().any(|&b| b != 0), "the copy wrote nothing");
     }
 
     #[test]
