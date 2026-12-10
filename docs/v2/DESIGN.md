@@ -2862,6 +2862,23 @@ opt-in sibling — because that configuration already renders correctly and the 
 Two tests pin both branches: `a_ten_bit_pool_only_serves_ten_bit_requests` and
 `an_eight_bit_pool_still_serves_its_own_layout`.
 
+**Measured: the toggle now renders correctly in both directions.** One session on Odin 3, container
+HDR on, payload `20261211.1`, pressing controller A on Ori's in-game HDR row:
+
+```text
+03:03:49  direct: engaged (… at crtc 1920x1080+(0,0))    ← HDR 開, fmt 64, 10-bit pool
+03:03:49  direct: shim switched (first direct present ino=43254)
+          direct = 5353 frames carried on the pool buffer
+03:05:24  direct: disengaged after 2 consecutive foreign commits   ← the settings screen composites
+03:06:10  proxy slot: swapchain format 44 is not the scan-out pool's format (HDR session);
+            using a local allocation, so this swapchain composites instead of scanning out
+          (× 8 slots)  dr=composited, picture correct
+```
+
+The `開` arm keeps the direct route and its picture, which is the regression this could have caused;
+the `關` arm is demoted to the composite and **renders the warm sunset instead of the neon image**.
+The two pictures are the same scene at the same 60 fps, one direct and one composited.
+
 **What this explains, and what it does not.** It explains every neon frame measured so far: the Ori
 arms on both SoCs were container-HDR-on with the title's own HDR off, and the Witcher 3 arm (which
 was correct) held `fmt 64` for its whole session. It does not explain a neon image in an SDR
