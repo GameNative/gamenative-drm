@@ -2403,11 +2403,23 @@ be named wrongly, and the answer is vendor-neutral by construction rather than b
   deleted for. It now returns `None` and the trace prints `sig=n/a`, which is different from a
   signature of zero.
 
-**Where the compression actually pays**, stated before measuring so the result cannot be
-reinterpreted: on the *composited* path, where gamescope renders into the pool image and
-SurfaceFlinger reads it back to upscale. On the 1:1 direct path the panel scans out the
-guest's own swapchain buffer, whose layout this stack does not choose — so no change there is
-expected, and a null there is not a failure.
+**Where the compression pays, and a correction to the first draft of this section.** The first
+draft said the win was on the composited path only, because the direct route "scans out the
+guest's own swapchain buffer, whose layout this stack does not choose". That is wrong, and
+`slot_init_with_usage` is why: the guest's swapchain images are allocated *from the daemon's
+pool* (`proxy.rs` calls the scan-out allocator for every slot), so the pool buffer the panel
+scans out on the direct route **is** the guest's own frame. Compressing it compresses the
+guest's writes and the panel's reads at once — the largest win available, on the route that
+carries every frame. What the composited path adds is gamescope's render into its own flippable
+images, which are pool buffers too.
+
+**A second place the same hazard hides, found while wiring the arm up.** `slot_init_ahb`
+existed but only ran when the dma-buf route had *failed*; the guest's slot path otherwise
+created a `VK_IMAGE_TILING_LINEAR` external-dmabuf image over whatever the pool handed it. That
+is the §9.12 failure again, one layer lower: the pool can now produce a compressed buffer, and
+nothing on that path would have noticed. It now keys on the buffer's own layout —
+`slot_init_ahb` was split into a wrapper and `slot_init_ahb_with`, so a caller holding an
+allocation can take the AHB route without allocating a second one to find out.
 
 **What was deliberately not added.** No AFBC mode table, no Samsung or MediaTek constant. Under
 this design no code path needs to name them: the ICD imports the buffer and the driver knows

@@ -13058,8 +13058,25 @@ unsafe fn slot_init_with_usage(
     // the scan-out channel explicitly rather than relying on the
     // LD_PRELOAD shim to intercept this process's heap allocation. The
     // returned stride is authoritative for the image this fd backs.
-    match crate::scanout::allocate((*sc).extent.width, (*sc).extent.height) {
+    match crate::scanout::allocate_ahb((*sc).extent.width, (*sc).extent.height)
+        .or_else(|| crate::scanout::allocate((*sc).extent.width, (*sc).extent.height))
+    {
         Some(buf) => {
+            // The pool's buffer has a layout gralloc chose, and a LINEAR image
+            // over a compressed one would be written in one layout and read in
+            // another — the §9.12 failure, silent and total. Only the
+            // `AHardwareBuffer` import asks gralloc for the layout, so a
+            // compressed buffer takes that route with the allocation already in
+            // hand. Keyed on the buffer, not on a session flag: the flag is only
+            // set once a compressed reply has been seen, and the first slot of
+            // the session would be too early.
+            if buf.compressed {
+                crate::logf!(
+                    "proxy slot: pool buffer ino={} is compressed; importing it as an AHardwareBuffer",
+                    buf.ino
+                );
+                return unsafe { slot_init_ahb_with(sc, s, usage, buf) };
+            }
             (*s).fd = buf.fd;
             // The ino the daemon registered this buffer under is the key its
             // frame-cap note files the release floor by.
@@ -13360,6 +13377,26 @@ unsafe fn slot_init_ahb(
     s: *mut GnSlot,
     usage: VkImageUsageFlags,
 ) -> VkResult {
+    let (width, height) = unsafe { ((*sc).extent.width, (*sc).extent.height) };
+    let Some(buf) = crate::scanout::allocate_ahb(width, height) else {
+        crate::logf!("proxy slot: no AHardwareBuffer from the daemon for {width}x{height}");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    unsafe { slot_init_ahb_with(sc, s, usage, buf) }
+}
+
+/// [`slot_init_ahb`] for a pool buffer already in hand.
+///
+/// The buffer is a parameter because whether a slot needs this route is a
+/// property of *that buffer* — its layout — and the layout only arrives with the
+/// allocation reply. A caller that has the buffer must not allocate a second one
+/// to find out.
+unsafe fn slot_init_ahb_with(
+    sc: *mut GnSwapchain,
+    s: *mut GnSlot,
+    usage: VkImageUsageFlags,
+    buf: crate::scanout::ScanoutBuf,
+) -> VkResult {
     let gd = unsafe { (*sc).dev };
     let dev = unsafe { (*gd).real };
     let f = unsafe { (*gd).f };
@@ -13370,10 +13407,6 @@ unsafe fn slot_init_ahb(
         (*s).ahb = ptr::null_mut();
     }
     let (width, height) = unsafe { ((*sc).extent.width, (*sc).extent.height) };
-    let Some(buf) = crate::scanout::allocate_ahb(width, height) else {
-        crate::logf!("proxy slot: no AHardwareBuffer from the daemon for {width}x{height}");
-        return VK_ERROR_INITIALIZATION_FAILED;
-    };
     unsafe {
         (*s).fd = buf.fd;
         (*s).ino = buf.ino;
