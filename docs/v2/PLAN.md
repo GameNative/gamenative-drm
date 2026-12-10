@@ -750,14 +750,22 @@ linearly inside a UBWC allocation. That is precisely the §9.12 failure mode, an
 
 **Steps, and the one reordering the work forced.**
 
-1. **Measure first — impossible as written, and the plan said so wrongly.** The measurement
-   was meant to run with `GNDRM_EXPORT_AHB=1` and the pool's linear retry skipped, before any
-   code changed. There was no way to skip the retry: `allocate_ahb` forced a linear
-   allocation unconditionally, so a session could not hold a compressed pool buffer at all.
-   The mechanism has to exist before the arm can be measured, so steps 2–4 were built first
-   and the measurement closes the step. **Not yet run** — it needs a payload repack and an
-   APK build, because the pool lives in the daemon (`jniLibs`) and the image create lives in
-   the shim (payload).
+1. **RAN. The mechanism works and the route does not survive it.** Payload `20261210.6`,
+   Ori, 1280×720 into 1080p, `GNDRM_SCANOUT_LAYOUT=rgba`, HDR off. Measured:
+   `fmt=1 1920x1080 len=8355840 verdict=Compressed`, `vendor=qualcomm measured=compressed
+   advertised=[linear ubwc]`, `pool format 1 … kept compressed`, 2 937 slot imports through
+   the `AHardwareBuffer` route, picture correct at 60 fps — and **`direct: not engaging —
+   no guest-presented buffer on the plane (guest_inos=0[])` on every commit**, with the
+   shim's census at `notes=0`. The one-variable control (same build, layout back to `bgra`,
+   pool measured linear) carries the route again: `direct: engaged`, `direct=5511/5516`,
+   `fallback=0`, `notes=5318`.
+
+   So the arm is **opt-in and off**: `GNDRM_SCANOUT_COMPRESSED=1` enables it, unset keeps
+   the previous behaviour exactly. Compression must not cost the route — §9.13.5 measured
+   what the route is worth. `DESIGN.md` §9.15 records the failure and the three things
+   already known about it (per-frame slot re-init, alternating superseded channel,
+   `send_present_mark` failing silently on a dead channel), so the next round starts from
+   the channel rather than from scratch.
 2. **DONE. The route is a function of the verdict, not of a refusal.**
    `ScanoutAllocResp.pool` carries `SCANOUT_POOL_{UNKNOWN,LINEAR,COMPRESSED}` in the reply's
    spare byte — offset 20 of the 24-byte frame, so no message changed length, and zero means
@@ -779,11 +787,16 @@ linearly inside a UBWC allocation. That is precisely the §9.12 failure mode, an
    without a producer, plus a test pinning our own arithmetic. The families are documented in
    `DESIGN.md` §9.15 instead, and AFBC is documented as the reason the design is (B).
 
-**Gate.** On the UBWC device: the probe reports `Compressed`, the route engages, the
-presented rate is unchanged, the picture is correct, and the panel's measured
-bandwidth/power is no worse. On any other vendor: the tree advertises `LINEAR` alone and
-the session behaves exactly as it does today — the honest outcome there is *unchanged*, not
-faster, and saying so is the deliverable.
+**Gate — half met, and the half that failed is why the step stops here.** The probe reports
+`Compressed`, the picture is correct, and the presented rate is unchanged. **The route does
+not engage**, so the gate fails on its second clause and E7 is not shippable as a default.
+On any other vendor the second clause holds trivially: the tree advertises `LINEAR` alone and
+the session is unchanged.
+
+**E7 status: mechanism complete and measured, default unchanged, one blocker open.** The open
+item is named in `DESIGN.md` §9.15: why the present traffic disappears when the pool holds a
+compressed buffer. Nothing about it is on the per-frame pixel path — the arm renders
+correctly — so it is a channel/lifetime question, not a layout one.
 
 **Risk, named before the run.**
 

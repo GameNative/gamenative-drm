@@ -2426,6 +2426,50 @@ this design no code path needs to name them: the ICD imports the buffer and the 
 its own layout. Writing down a constant that nothing may produce would be vocabulary without a
 producer, and a test would only pin our own arithmetic.
 
+**The device arm, run — and what it says.** Payload `20261210.6`, Ori, 1280×720 into 1080p,
+`GNDRM_SCANOUT_LAYOUT=rgba`, HDR off, so the pool's format is 1 and measures UBWC:
+
+```text
+scan-out probe: fmt=1 1920x1080 len=8355840 tight=8294400 verdict=Compressed
+scan-out layout=rgba ahb=1 hdr=0 formats=3 vendor=qualcomm measured=compressed advertised=[linear ubwc]
+asc: pool format 1 1920x1080 kept compressed (len=8355840); the plane advertises a compressed modifier for it
+proxy slot: pool buffer ino=29971 is compressed; importing it as an AHardwareBuffer   (and 2 936 more)
+picture: correct — no tiling, no channel swap, 60 fps
+```
+
+Every part of the mechanism works: the plane promises UBWC, the pool keeps the allocation it
+was given, and the guest's slots import through the driver instead of being described as rows.
+
+**And the route does not engage.** Every commit reads
+`direct: not engaging — no guest-presented buffer on the plane (guest_inos=0[])`, and the
+shim's census says why: `notes=0` — the daemon and the shim exchanged no present traffic at
+all on that arm, so the daemon never learned that any buffer was the guest's. The one-variable
+control settles the attribution: the same build, same payload, only `GNDRM_SCANOUT_LAYOUT`
+changed back to `bgra` (pool format 5, measured linear), and the route carries every frame
+again — `direct: engaged`, `direct=5511/5516`, `fallback=0`, `notes=5318`.
+
+So the compressed arm costs the route. That is a measurement, not a guess, and it decides the
+default: **`GNDRM_SCANOUT_COMPRESSED=1` turns the arm on; unset, the plane advertises LINEAR
+alone and the pool forces a linear allocation, which is exactly the behaviour this stack had
+before E7.** One switch, in one place (`modifiers_for`), so the plane's promise and the pool's
+contents cannot disagree whichever way it is set.
+
+Why compression is not worth the route: the route's whole value is that the panel scans out
+the frame instead of compositing it (§9.13.5 measured 65 % → 55 % GPU and the clocks falling
+from 4.32/3.53 GHz to 1.02/0.96 GHz). Trading that for a compressed scan-out buffer is a large
+loss against a smaller win, so the honest ordering is: find why the present traffic disappears
+on the compressed arm, then re-run this arm.
+
+**What is not yet known about that failure**, stated so the next round does not start from
+scratch: the slot path re-initialised ~2 937 times in ninety seconds on the compressed arm
+against a handful on the linear one, which means something downstream of the AHB import is
+failing and the swapchain is being rebuilt per frame rather than once. The AHB import itself
+logs no error, and the picture is right, so the failure is not in the pixels. The candidate to
+check first is the channel: the daemon logged
+`scan-out channel closed (fd=324, outcome=superseded)` alternating between two peers
+throughout that session, and `send_present_mark` returns silently when the channel is gone
+(`scanout.rs`), which is exactly a `notes=0` with no complaint anywhere.
+
 ---
 
 ## 10. What this does not buy

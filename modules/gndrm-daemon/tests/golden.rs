@@ -843,6 +843,10 @@ fn blob_lifecycle() {
 /// modifier entries it carries.
 #[test]
 fn in_formats_blob_on_both_planes() {
+    // The compressed arm is opt-in, so take it here: the blob's shape with two
+    // modifier entries is only produced when the plane names one, and both shapes
+    // have to encode correctly. Edition 2021, so the environment writes are safe.
+    std::env::set_var("GNDRM_SCANOUT_COMPRESSED", "1");
     for family in [ModifierFamily::Qualcomm, ModifierFamily::Other] {
         select_modifier_family(family);
         for layout in LAYOUTS {
@@ -850,7 +854,13 @@ fn in_formats_blob_on_both_planes() {
             in_formats_blobs(layout);
         }
     }
+    std::env::remove_var("GNDRM_SCANOUT_COMPRESSED");
     reset_modifier_family();
+}
+
+/// The daemon's own gate, read the same way it reads it.
+fn compressed_arm() -> bool {
+    std::env::var_os("GNDRM_SCANOUT_COMPRESSED").is_some_and(|v| v == "1")
 }
 
 fn in_formats_blobs(layout: ScanoutLayout) {
@@ -872,7 +882,7 @@ fn in_formats_blobs(layout: ScanoutLayout) {
             // the LINEAR-only arm.
             match scanout_pool_ahb_format(layout, false) {
                 SCANOUT_FORMAT_RGBA_8888
-                    if modifier_family() == ModifierFamily::Qualcomm =>
+                    if compressed_arm() && modifier_family() == ModifierFamily::Qualcomm =>
                 {
                     &[DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED][..]
                 }

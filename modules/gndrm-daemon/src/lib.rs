@@ -3078,6 +3078,29 @@ fn in_formats_blob_data(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
 /// turns out to hold something else, `serves_len` refuses the request and the
 /// session degrades to compositing rather than showing wrong pixels.
 fn modifiers_for(ahb_format: u32) -> &'static [u64] {
+    modifiers_for_with(ahb_format, compressed_scanout_enabled())
+}
+
+/// Whether the compressed arm is enabled for this session (`GNDRM_SCANOUT_COMPRESSED=1`).
+///
+/// **Off by default, and that is a measurement rather than caution.** With the arm on, a
+/// session whose pool measured format 1 compressed reached the daemon with
+/// `guest_inos=0[]` on every commit and the direct route never engaged, while the same
+/// build at `layout=bgra` carried `direct=5511/5516` with `fallback=0`. The compression
+/// mechanism itself works — the pool keeps the UBWC allocation, the plane advertises
+/// `[linear ubwc]`, the guest's slots import as `AHardwareBuffer`s and the picture is
+/// correct at 60 fps — but the route that carries every frame does not survive it, and a
+/// scan-out buffer the panel has to composite is a worse trade than an uncompressed one it
+/// can scan out. So the arm exists, is measurable, and is not what ships.
+///
+/// Read per call rather than cached: this is consulted when the `IN_FORMATS` blob is built
+/// and when the pool allocates, neither of which is on the per-frame path.
+fn compressed_scanout_enabled() -> bool {
+    std::env::var_os("GNDRM_SCANOUT_COMPRESSED").is_some_and(|v| v == "1")
+}
+
+/// [`modifiers_for`] with the compressed arm's enablement supplied.
+fn modifiers_for_with(ahb_format: u32, compressed_allowed: bool) -> &'static [u64] {
     static LINEAR_ONLY: [u64; 1] = [DRM_FORMAT_MOD_LINEAR];
     static LINEAR_AND_UBWC: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED];
     // Two gates, and both have to hold before a compressed modifier is named.
@@ -3098,7 +3121,9 @@ fn modifiers_for(ahb_format: u32) -> &'static [u64] {
         return &LINEAR_ONLY;
     }
     match ahb_format {
-        SCANOUT_FORMAT_RGBA_8888 if modifier_family() == ModifierFamily::Qualcomm => {
+        SCANOUT_FORMAT_RGBA_8888
+            if compressed_allowed && modifier_family() == ModifierFamily::Qualcomm =>
+        {
             &LINEAR_AND_UBWC
         }
         _ => &LINEAR_ONLY,
@@ -3462,10 +3487,15 @@ mod tests {
             "an HDR pool buffer is tight linear whatever the session layout is"
         );
         assert_eq!(
-            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
             [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
             "an RGBA pool buffer carries auxiliary bytes, so a LINEAR-only \
              advertisement would be a different length than the pool serves"
+        );
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "the compressed arm is opt-in; the default session forces the pool linear"
         );
         // A format nobody has measured gets the conservative answer: LINEAR
         // alone. If the pool turns out to hold something else the request is
@@ -3501,28 +3531,34 @@ mod tests {
 
         select_modifier_family(ModifierFamily::Qualcomm);
         assert_eq!(
-            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
             [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
             "UBWC is the layout a Qualcomm gralloc produces, so naming it is honest"
         );
-        assert!(advertises_compressed(SCANOUT_FORMAT_RGBA_8888));
+        // The arm is off unless asked for: on this device the route did not survive it.
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, false),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an arm whose cost is the direct route is not one that ships by default"
+        );
 
         // The same measurement on another SoC: the layout is just as compressed,
         // but its modifier is a vendor word this stack cannot write down, so the
         // plane keeps LINEAR alone and the pool is made to allocate linearly.
         select_modifier_family(ModifierFamily::Other);
         assert_eq!(
-            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
             [DRM_FORMAT_MOD_LINEAR],
             "an unnamed family is a promised layout we would be guessing at"
         );
-        assert!(!advertises_compressed(SCANOUT_FORMAT_RGBA_8888));
 
         // A tight measurement narrows whichever family is in force.
         select_modifier_family(ModifierFamily::Qualcomm);
         select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Linear)]);
-        assert_eq!(modifiers_for(SCANOUT_FORMAT_RGBA_8888), [DRM_FORMAT_MOD_LINEAR]);
-        assert!(!advertises_compressed(SCANOUT_FORMAT_RGBA_8888));
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR]
+        );
 
         reset_scanout_pool_layouts();
         reset_modifier_family();
@@ -3606,7 +3642,7 @@ mod tests {
 
         select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Compressed)]);
         assert_eq!(
-            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
             [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
             "measured compressed leaves the table standing: it is the only \
              spelling of a compressed layout we have"
@@ -3622,7 +3658,7 @@ mod tests {
         // A format the probe did not reach keeps the table's answer.
         reset_scanout_pool_layouts();
         assert_eq!(
-            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
             [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
             "no measurement means the compiled-in table decides"
         );
