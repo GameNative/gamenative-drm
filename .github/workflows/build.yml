@@ -2,16 +2,24 @@ name: build
 
 # PR gate: every change compiles with no warnings.
 #
-# Host build only. The Android artifacts (`tools/build-android.sh`,
-# `build-shim.sh android`) need the NDK, the gamescope termux prefix and the
-# export/undefined-symbol audits that read the cross build's output — that is a
-# workstation step, not something this runner can stand up. What is checked here
-# is the part CI can hold: the workspace builds for the host target, tests and
-# benches included, with `-D warnings`, and clippy accepts every target.
+# Two jobs, because the two halves fail for different reasons and neither should
+# hide the other.
 #
-# No formatting check on purpose: the tree is hand-formatted.
+# `host` is the Rust workspace: it builds for the host target with `-D warnings`,
+# tests and benches included, and clippy accepts every target.
 #
-# No artifacts are produced or uploaded; the result is the job's status.
+# `neuralscale` is the upscaler layer — the one Android artifact this runner can
+# stand up. `tools/build-neuralscale.sh` needs the NDK and nothing else: the layer
+# is C, it links only bionic, and its Vulkan headers come from the NDK sysroot. The
+# rest of the Android set (`build-android.sh`, `build-shim.sh android`) still needs
+# the gamescope termux prefix for its wayland/xcb providers, so that stays a
+# workstation step. Compiling the layer here is what keeps the vendored C tree
+# honest: nothing else in CI touches `neuralscale/src`, and a warning in it would
+# otherwise reach a device before a reviewer.
+#
+# No formatting check on purpose: both trees are hand-formatted.
+#
+# No artifacts are produced or uploaded; the result is each job's status.
 
 on:
   pull_request:
@@ -57,3 +65,101 @@ jobs:
 
       - name: cargo clippy (workspace, all targets, warnings are errors)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  neuralscale:
+    name: neuralscale layer, no warnings
+    runs-on: ubuntu-latest
+    env:
+      # Pinned to the NDK the shipped payload is built with, so "no warnings" means
+      # the same compiler here as on the workstation. The image already carries this
+      # version; `ANDROID_NDK_HOME` points at 27.3 by default, which is exactly the
+      # mismatch worth avoiding.
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: NDK ${{ env.NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ndk="$sdk/ndk/$NDK_VERSION"
+          if [ ! -d "$ndk" ]; then
+            # A future image that drops this version fails here rather than quietly
+            # building the layer with whichever NDK it does ship.
+            command -v sdkmanager > /dev/null \
+              || { echo "::error::NDK $NDK_VERSION is absent and sdkmanager is not on PATH"; exit 1; }
+            echo "NDK $NDK_VERSION is not on the image; installing it"
+            sdkmanager --install "ndk;$NDK_VERSION" > /dev/null
+          fi
+          [ -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ] \
+            || { echo "::error::no aarch64-linux-android28-clang in $ndk"; exit 1; }
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+
+      # The build script takes -Wall -Wextra without -Werror — the vendored tree's
+      # own CMakeLists does the same, and a warning there is a fact to read rather
+      # than a hard stop for someone else's code. The gate is still zero: the log is
+      # read back and any warning fails the job.
+      - name: build the upscaler layer (warnings are errors)
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/neuralscale-build.log"
+          ./tools/build-neuralscale.sh 2>&1 | tee "$log"
+          if grep -q 'warning:' "$log"; then
+            echo "::error::the layer built with warnings; the gate is 0"
+            grep -n 'warning:' "$log"
+            exit 1
+          fi
+
+      # The version script in tools/exports/ is the export allowlist, and this
+      # library is loaded by the Vulkan loader through a chain — a leaked internal
+      # symbol is the reverse-engineering surface, a missing one is a layer the
+      # guest cannot load.
+      - name: export allowlist
+        run: |
+          bash tools/check-exports.sh \
+            target/aarch64-linux-android/release/libVkLayer_gamescope_npu.so \
+            tools/exports/libVkLayer_gamescope_npu.map
+
+      # The layer imports bionic only. An extern with no home compiles, links against
+      # the stub that declares it, and then fails `dlopen` in the guest — which is a
+      # black screen, not a link error. Same provider set as build-android.sh.
+      - name: ELF dependencies
+        run: |
+          SYSROOT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/33"
+          bash tools/check-elf-deps.sh \
+            target/aarch64-linux-android/release/libVkLayer_gamescope_npu.so \
+            "$SYSROOT/libc.so" "$SYSROOT/libdl.so" "$SYSROOT/liblog.so" \
+            "$SYSROOT/libandroid.so" "$SYSROOT/libm.so"
+
+      # Android devices with 16 KiB pages refuse a library aligned to 4 KiB, and the
+      # refusal arrives as a bare dlopen error inside the guest. The link line passes
+      # -z max-page-size=16384; this reads the artifact back, so editing that line
+      # fails here instead of on a device nobody here owns.
+      - name: 16 KiB page alignment
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          ndk = os.environ["ANDROID_NDK_HOME"]
+          readelf = f"{ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          so = "target/aarch64-linux-android/release/libVkLayer_gamescope_npu.so"
+
+          out = subprocess.run([readelf, "-l", so], capture_output=True, text=True, check=True).stdout
+          aligns = []
+          for line in out.splitlines():
+              parts = line.split()
+              if len(parts) > 1 and parts[0] == "LOAD":
+                  aligns.append(int(parts[-1], 16))
+
+          print("LOAD alignments:", [hex(a) for a in aligns])
+          assert aligns, "no LOAD segments found"
+          bad = [hex(a) for a in aligns if a < 16384]
+          assert not bad, f"LOAD segments aligned below 16 KiB: {bad}"
+          PY
+
+      # Question one of that script: the vendored pass and weight set still matches
+      # its manifest. The fork it also compares against is not checked out here, and
+      # the script says so and continues — a local edit is what this catches.
+      - name: vendored pass and weight set
+        run: bash tools/check-neuralscale-assets.sh
