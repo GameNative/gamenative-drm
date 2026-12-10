@@ -50,6 +50,7 @@ mod layout;
 #[macro_use]
 mod log;
 mod log_policy;
+mod probe;
 mod vsync;
 
 use std::collections::HashMap;
@@ -69,8 +70,8 @@ use jni::signature::{Primitive, ReturnType};
 use gndrm_daemon::diag;
 use gndrm_daemon::server;
 use gndrm_daemon::{
-    reset_hdr_output_cache, reset_scanout_layout, reset_verbose_logging, select_scanout_layout,
-    Device, FrameCap, NullPresenter, PanelDesc,
+    reset_hdr_output_cache, reset_scanout_layout, reset_scanout_pool_layouts, reset_verbose_logging,
+    select_scanout_layout, select_scanout_pool_layouts, Device, FrameCap, NullPresenter, PanelDesc,
 };
 use gndrm_uapi::wire::LsfgConfig;
 
@@ -1025,6 +1026,7 @@ fn start(
     reset_verbose_logging();
     layout::reset();
     reset_scanout_layout();
+    reset_scanout_pool_layouts();
     select_scanout_layout(layout::session_layout());
     // First JNI entry point to run: capture the VM so the scan-out thread can
     // push the booting-splash event when the game's window is reported.
@@ -1117,6 +1119,16 @@ fn start(
     // window's so the display's compositor upscales instead of the session
     // compositing at the panel's pixels (see `SCANOUT_GEOMETRY`).
     let (panel_w, panel_h) = scanout_geometry(win_w, win_h);
+    // Measure what gralloc gives the pool for every format this session could
+    // allocate, before the plane advertises anything: the advertisement is a
+    // promise about the pool's buffers, and on another gralloc the same format
+    // may come back compressed where ours is tight, or the reverse. A probe that
+    // measures nothing leaves the daemon's compiled-in table in charge.
+    select_scanout_pool_layouts(&probe::pool_layouts(
+        u32::from(panel_w),
+        u32::from(panel_h),
+        layout::session_layout(),
+    ));
     // The rate is the daemon's own live state, set by `nativeSetPanelRefreshHz`:
     // the mode is built from it on every connector read, so a display change
     // reaches the running session.

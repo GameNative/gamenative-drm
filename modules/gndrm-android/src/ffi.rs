@@ -101,6 +101,16 @@ pub const SCANOUT_POOL_USAGE: u64 = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
     | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
     | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
 
+/// [`SCANOUT_POOL_USAGE`] minus the overlay hint: the usage set measured to make
+/// this gralloc hand back a **linear** allocation for an 8-bit RGBA format.
+///
+/// Only ever a retry. A buffer that came back linear under the full set keeps the
+/// overlay hint, because that hint is what lets SurfaceFlinger give the layer to
+/// the display instead of compositing it on the GPU.
+pub const SCANOUT_POOL_USAGE_NO_OVERLAY: u64 = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+    | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+    | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+
 /// `native_handle_t` prefix (`<cutils/native_handle.h>`); the NDK does not
 /// expose the type. `data` is a flexible array whose first `num_fds` entries
 /// are file descriptors; the first fd of an `AHardwareBuffer` handle is the
@@ -216,12 +226,16 @@ pub const ADATASPACE_UNKNOWN: c_int = 0;
 /// An 8-bit framebuffer keeps `ADATASPACE_UNKNOWN` (today's behaviour).
 pub const ADATASPACE_BT2020_PQ: c_int = 163971072;
 
-/// `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM` (`<android/hardware_buffer.h>`,
-/// HAL `0x2b`): the 10-bit 2:10:10:10 layout with red in bits 0-9 that matches
-/// gamescope's `XBGR2101010` scan-out fourcc. This is the format a published
-/// HDR scan-out buffer must be declared with; publishing 10-bit pixels under
-/// an 8-bit label misdescribes them to SurfaceFlinger.
-pub const AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM: u32 = 0x2b;
+/// `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM`: the 10-bit 2:10:10:10 layout with
+/// red in bits 0-9 that matches gamescope's `XBGR2101010` scan-out fourcc. This
+/// is the format a published HDR scan-out buffer must be declared with;
+/// publishing 10-bit pixels under an 8-bit label misdescribes them to
+/// SurfaceFlinger.
+///
+/// The value comes from `gndrm_uapi`, not from here, because the daemon's
+/// `IN_FORMATS` advertisement names the same format: one number, one definition.
+pub const AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM: u32 =
+    gndrm_uapi::wire::SCANOUT_FORMAT_R10G10B10A2_UNORM;
 
 /// Whether a scan-out framebuffer's DRM fourcc is a 10-bit 2:10:10:10 layout
 /// (the HDR output path). `DRM_FORMAT_XRGB2101010` / `DRM_FORMAT_XBGR2101010`.
@@ -309,6 +323,12 @@ pub type FnStStatsReleaseASurfaceControls =
     unsafe extern "C" fn(controls: *mut *mut ASurfaceControl);
 pub type FnAhbGetNativeHandle =
     unsafe extern "C" fn(buffer: *const AHardwareBuffer) -> *mut NativeHandle;
+/// `AHardwareBuffer_isSupported` (`<android/hardware_buffer.h>`), **API 29** —
+/// `__INTRODUCED_IN(29)`, and absent from the API 26/28 stubs. It is therefore
+/// dlsym'd and optional: a hard import would leave an undefined symbol that an
+/// API 28 device cannot resolve, so the whole library would fail to load rather
+/// than degrade.
+pub type FnAhbIsSupported = unsafe extern "C" fn(desc: *const AHardwareBufferDesc) -> c_int;
 
 /// `AColor_xy` (`android/hdr_metadata.h`): one chromaticity, CIE xy.
 #[repr(C)]
@@ -403,6 +423,10 @@ pub struct ScApi {
     /// frames on its own clock.
     pub st_stats_latch_time: Option<FnStStatsGetLatchTime>,
     pub ahb_get_native_handle: FnAhbGetNativeHandle,
+    /// Whether the allocator will produce a given `AHardwareBuffer_Desc`, API 29.
+    /// Optional: absent on API 28, where the pool advertises its compiled-in table
+    /// and finds out from the allocation itself.
+    pub ahb_is_supported: Option<FnAhbIsSupported>,
     pub looper: Option<LooperApi>,
 }
 
@@ -479,6 +503,7 @@ impl ScApi {
                 )?,
                 st_stats_latch_time: sym(handle, c"ASurfaceTransactionStats_getLatchTime"),
                 ahb_get_native_handle: sym(handle, c"AHardwareBuffer_getNativeHandle")?,
+                ahb_is_supported: sym::<FnAhbIsSupported>(handle, c"AHardwareBuffer_isSupported"),
                 looper,
             })
         }

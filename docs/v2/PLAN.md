@@ -643,6 +643,32 @@ regression rather than noise.
 - `cargo clippy --all-targets -- -D warnings` and `cargo test` green in every crate
   touched.
 
+### E7 progress
+
+* **Portability of the scan-out advertisement — DONE**, and it is what
+  `DESIGN.md` §9.13 records. Two of the five steps were bug fixes rather than
+  portability work, which is why they are here and not in a new experiment:
+  - **Keying on the AHB format** fixed a live over-advertisement (an HDR `rgba`
+    session promised `QCOM_COMPRESSED` for a buffer measured tight linear).
+  - **`AHardwareBuffer_isSupported` is `__INTRODUCED_IN(29)`**, absent from the API
+    26/28 NDK stubs. Referencing it directly **linked** — a shared library's
+    undefined symbols are not checked — and would have failed `dlopen` on an API
+    28/29 device. It is dlsym'd and optional now.
+  - The blobs are rebuilt when a client reads them, so the HDR intent reaches the
+    advertisement without depending on when the launcher's `setenv` lands.
+  - A start-up probe measures the pool per format (`PoolVerdict`), and a
+    measurement may narrow the table to LINEAR but never widen it.
+  - `allocate_ahb` forces a linear allocation by retrying without
+    `COMPOSER_OVERLAY`, because the emulated `PRIME_FD_TO_HANDLE` describes the
+    buffer as linear and a compressed one would be written in one layout and read
+    in another.
+
+  **Gates:** `gndrm-daemon` 141 lib + 42 golden + 24 uapi + 8 + 2 + 16, clippy
+  `--workspace --all-targets -D warnings` clean, `build-android.sh` PASS with
+  `libgamenative_drm.so` back to **91** undefined symbols (the hard `isSupported`
+  import removed). **Not verified on device** — the app was not rebuilt, so the new
+  probe and the one-shot line have not been seen in a real session.
+
 ---
 
 ## What would make us stop

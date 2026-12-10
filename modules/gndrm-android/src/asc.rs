@@ -4900,6 +4900,29 @@ fn served_ahb_format(wire_format: u32) -> u32 {
     }
 }
 
+/// One-shot latch for the line about how the pool's allocation had to be
+/// arranged (see [`allocate_ahb`]). One per process: the interesting fact is that
+/// it happened at all, and the line must never appear per frame.
+static POOL_LAYOUT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `len` bytes is a linear allocation of `width`x`height`.
+fn is_linear(width: u32, height: u32, len: u64) -> bool {
+    gndrm_daemon::scanout::is_linear_len(width, height, len)
+}
+
+/// Drop the reference and the descriptor of a buffer this call owns and never
+/// published.
+pub(crate) fn release_scanout(buffer: &ScanoutBuffer, ahb: *mut ffi::AHardwareBuffer) {
+    // SAFETY: the caller owns both, and the buffer was never published or shared,
+    // so nothing else holds a reference to it or to the descriptor.
+    unsafe {
+        if buffer.fd >= 0 {
+            libc::close(buffer.fd);
+        }
+        ffi::AHardwareBuffer_release(ahb);
+    }
+}
+
 /// Allocate one scan-out `AHardwareBuffer` and resolve its client descriptor,
 /// with no pool lock held.
 ///
@@ -4913,12 +4936,75 @@ fn allocate_buffer(
     height: u32,
     format: u32,
 ) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
+    allocate_ahb(api, width, height, served_ahb_format(format))
+}
+
+/// Allocate one scan-out `AHardwareBuffer` in `ahb_format` itself, with no
+/// wire-format translation, and in a layout this stack can describe.
+///
+/// **The allocation is forced linear.** The plane advertises LINEAR, and the
+/// emulated DRM path tells gamescope the pool's dma-buf is linear — a
+/// `PRIME_FD_TO_HANDLE` here carries no modifier — so a compressed allocation
+/// would be pixels written in one layout and read in another. `AHardwareBuffer_Desc`
+/// has no modifier field to ask for linearity with, so the only lever is usage:
+/// measured on this gralloc, dropping `COMPOSER_OVERLAY` is what turns an 8-bit
+/// RGBA allocation from compressed into tight.
+///
+/// The retry costs one allocation and only happens on a device whose first attempt
+/// came back non-linear. A buffer that is *still* non-linear after it is returned
+/// anyway, and [`gndrm_daemon::scanout_pool_verdict`] reports it, so the plane
+/// advertises the layout the pool really holds instead of the session failing.
+///
+/// Split from [`allocate_buffer`] for the caller that already knows the
+/// `AHardwareBuffer` format: the start-up probe measures each candidate format,
+/// and it must not read the HDR flag to do it — the flag is not set until the
+/// launcher builds the gamescope command, and `hdr_output_enabled` caches its
+/// first answer for the session.
+pub(crate) fn allocate_ahb(
+    api: ffi::ScApi,
+    width: u32,
+    height: u32,
+    ahb_format: u32,
+) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
+    let (buffer, ahb) =
+        allocate_ahb_with(api, width, height, ahb_format, ffi::SCANOUT_POOL_USAGE)?;
+    if is_linear(width, height, buffer.size) {
+        return Ok((buffer, ahb));
+    }
+    release_scanout(&buffer, ahb);
+    let (buffer, ahb) =
+        allocate_ahb_with(api, width, height, ahb_format, ffi::SCANOUT_POOL_USAGE_NO_OVERLAY)?;
+    if !POOL_LAYOUT_LOGGED.swap(true, Ordering::Relaxed) {
+        log_always!(
+            "{}",
+            format_args!(
+                "asc: pool format {ahb_format} {width}x{height} is not linear under COMPOSER_OVERLAY; without it {} (len={})",
+                if is_linear(width, height, buffer.size) {
+                    "linear"
+                } else {
+                    "still not linear"
+                },
+                buffer.size,
+            )
+        );
+    }
+    Ok((buffer, ahb))
+}
+
+/// One allocation attempt in `usage`. See [`allocate_ahb`].
+fn allocate_ahb_with(
+    api: ffi::ScApi,
+    width: u32,
+    height: u32,
+    ahb_format: u32,
+    usage: u64,
+) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
     let desc = ffi::AHardwareBufferDesc {
         width,
         height,
         layers: 1,
-        format: served_ahb_format(format),
-        usage: ffi::SCANOUT_POOL_USAGE,
+        format: ahb_format,
+        usage,
         ..Default::default()
     };
     let mut ahb: *mut ffi::AHardwareBuffer = ptr::null_mut();

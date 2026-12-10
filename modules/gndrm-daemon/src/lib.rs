@@ -37,7 +37,10 @@ use std::thread;
 
 use gndrm_uapi::drm::*;
 use gndrm_uapi::mode::*;
-use gndrm_uapi::wire::{errno, ScanoutLayout, SCANOUT_LAYOUT_ENV};
+use gndrm_uapi::wire::{
+    errno, scanout_pool_ahb_format, ScanoutLayout, SCANOUT_FORMAT_R10G10B10A2_UNORM,
+    SCANOUT_FORMAT_RGBA_8888, SCANOUT_LAYOUT_ENV,
+};
 
 pub use frame_cap::FrameCap;
 pub use objects::{CrtcState, Framebuffer, GemObject, PanelDesc, PlaneState, Stores};
@@ -139,7 +142,20 @@ const VERBOSE_ON: u8 = 2;
 
 /// The primary plane's format list for the current session.
 fn primary_formats() -> &'static [u32] {
-    primary_formats_for(hdr_output_enabled(), scanout_layout())
+    primary_formats_for(ten_bit_scanout(), scanout_layout())
+}
+
+/// Whether this session scans out in 10 bits: the launcher asked for HDR **and**
+/// the allocator will produce the pool's 10-bit format.
+///
+/// The second half is not a formality. Offering `XBGR2101010` makes gamescope scan
+/// out in it unconditionally, so on a device whose allocator refuses
+/// `R10G10B10A2` every scan-out would be refused and the session would lose the
+/// plane for the whole run. Asking first keeps such a session in 8-bit SDR, which
+/// works.
+fn ten_bit_scanout() -> bool {
+    hdr_output_enabled()
+        && scanout_pool_verdict(SCANOUT_FORMAT_R10G10B10A2_UNORM) != Some(PoolVerdict::Unsupported)
 }
 
 /// Pure core of [`primary_formats`], so the HDR and layout branches are
@@ -213,6 +229,63 @@ pub fn select_scanout_layout(layout: ScanoutLayout) {
 pub fn reset_scanout_layout() {
     LAYOUT_SELECTED.store(LAYOUT_UNRESOLVED, Ordering::Relaxed);
     LAYOUT_GATE.store(LAYOUT_UNRESOLVED, Ordering::Relaxed);
+}
+
+/// What the pool measured for one `AHardwareBuffer` format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PoolVerdict {
+    /// Allocated, and the length is a linear one (`w*h*4`, or row-padded from it).
+    Linear,
+    /// Allocated, and the length is outside every linear one — a compressed
+    /// (UBWC-class) layout, which carries an auxiliary metadata region.
+    Compressed,
+    /// The allocator will not produce this format with the pool's usage set at
+    /// all, so the plane must not offer it: every scan-out in it would fail.
+    Unsupported,
+}
+
+/// What the pool's allocations measured this session, per `AHardwareBuffer`
+/// format.
+///
+/// The plane's advertisement is otherwise a table in a `match` (see
+/// `modifiers_for`), and a table is a statement about the device it was measured
+/// on. `AHardwareBuffer_Desc` has no modifier field — the pool asks for a format
+/// and gralloc picks the layout — so a different gralloc can return the opposite
+/// answer for the same format, and the plane would then promise a layout the pool
+/// does not hold. `gndrm-android` therefore allocates one throwaway buffer per
+/// candidate format at the session's scan-out geometry, before the first client
+/// can read `IN_FORMATS`, and reports what came back.
+///
+/// Absent means nothing was measured (no probe, or the allocation failed for a
+/// reason that is not a refusal), in which case the compiled-in table is in
+/// charge.
+static POOL_LAYOUTS: Mutex<Vec<(u32, PoolVerdict)>> = Mutex::new(Vec::new());
+
+/// Record the pool verdicts measured at session start.
+pub fn select_scanout_pool_layouts(measured: &[(u32, PoolVerdict)]) {
+    let mut slot = POOL_LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.clear();
+    slot.extend_from_slice(measured);
+}
+
+/// Drop the measured verdicts at session start: a new session measures its own,
+/// and a verdict carried over would describe another session's device state.
+pub fn reset_scanout_pool_layouts() {
+    POOL_LAYOUTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// What `format` measured this session, or `None` when it was not probed.
+#[must_use]
+pub fn scanout_pool_verdict(format: u32) -> Option<PoolVerdict> {
+    POOL_LAYOUTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(f, _)| *f == format)
+        .map(|(_, verdict)| *verdict)
 }
 
 /// Whether the session asked for HDR output, so the plane may offer the 10-bit
@@ -977,6 +1050,13 @@ pub struct Device {
     /// is that it started.
     route_logged_suppress: bool,
 
+    /// Whether the one-shot scan-out advertisement line has printed. It is the
+    /// only place the session states which pool format it is going to allocate
+    /// and which layouts it therefore advertises, and it is ungated on purpose:
+    /// no `GNDRM_LOG_*` from the container reaches the app process the daemon
+    /// runs in, so a gated line could not be turned on for a device pass at all.
+    advert_logged: bool,
+
     /// Which node type this connection impersonates. A card node carries the
     /// full KMS surface (gamescope); a render node carries only the
     /// rendering-capable ioctls (Xwayland's glamor/dri3/drm). Set once by the
@@ -1090,6 +1170,15 @@ impl Device {
     pub fn new(panel: PanelDesc, presenter: Box<dyn Presenter>) -> Self {
         let mut stores = Stores::default();
         let mode = panel.modeinfo(mode_refresh_mhz());
+        // The three blobs below whose contents turn on the session's HDR intent
+        // are built with HDR **off** and rebuilt when a client reads them (see
+        // `refresh_session_blobs`). Construction is too early to ask: the app
+        // calls `nativeStart` from the SurfaceView's `surfaceCreated`, and the
+        // launcher sets `GNDRM_HDR` afterwards, just before it builds the
+        // gamescope command. `hdr_output_enabled` caches its verdict on first
+        // read, so asking here would freeze the previous session's value — and
+        // an SDR default is the value to be wrong with.
+        //
         // Infallible: a fresh store has the whole blob space free.
         let in_formats_blob = stores
             .alloc_blob()
@@ -1098,7 +1187,10 @@ impl Device {
             in_formats_blob,
             Blob {
                 id: in_formats_blob,
-                data: in_formats_blob_data(primary_formats(), primary_scanout_modifiers()),
+                data: in_formats_blob_data(
+                    primary_formats_for(false, scanout_layout()),
+                    modifiers_for(scanout_pool_ahb_format(scanout_layout(), false)),
+                ),
             },
         );
         let cursor_in_formats_blob = stores
@@ -1111,15 +1203,16 @@ impl Device {
                 data: in_formats_blob_data(CURSOR_FORMATS, &[DRM_FORMAT_MOD_LINEAR]),
             },
         );
-        // The EDID tells gamescope whether this display is HDR10. Built once
-        // per session from the capability the launcher passes in, so an SDR
-        // panel gets no HDR static metadata block and gamescope stays in SDR.
+        // The EDID tells gamescope whether this display is HDR10, from the
+        // capability the launcher passes in: an SDR panel gets no HDR static
+        // metadata block and gamescope stays in SDR. SDR here for the reason
+        // above; `refresh_session_blobs` fills in the real capability.
         let edid_blob = stores.alloc_blob().expect("edid blob id");
         stores.blobs.insert(
             edid_blob,
             Blob {
                 id: edid_blob,
-                data: edid::build(hdr_output_capability(), &mode, &panel),
+                data: edid::build(None, &mode, &panel),
             },
         );
         let (commit_tx, commit_rx) = mpsc::channel();
@@ -1159,6 +1252,7 @@ impl Device {
             presented_cursor: None,
             route: Arc::new(RouteState::new()),
             route_logged_suppress: false,
+            advert_logged: false,
             node_kind: NODE_KIND_CARD,
             conn_crtc_id: 0,
             conn_colorspace: DRM_MODE_COLORIMETRY_DEFAULT,
@@ -1625,7 +1719,7 @@ impl Device {
             // without a spurious error.
             DRM_CAP_SYNCOBJ_TIMELINE => 0,
             // Explicit modifiers accepted (LINEAR, and the presenter's own
-            // compressed layout; see IN_FORMATS and `primary_scanout_modifiers`).
+            // compressed layout; see IN_FORMATS and `modifiers_for`).
             DRM_CAP_ADDFB2_MODIFIERS => 1,
             // Not supported, and a kernel reports that as value 0 with success
             // rather than as an error. gamescope queries this at init and logs
@@ -2048,10 +2142,69 @@ impl Device {
         DispatchResult::ok(body)
     }
 
+    /// Rebuild the blobs whose contents depend on the session's HDR intent.
+    ///
+    /// Called when a client asks for one of them, which is the first moment the
+    /// answer is known to be final: the reader is gamescope, inside the guest,
+    /// and the guest forks after the launcher has set `GNDRM_HDR`. [`Device::new`]
+    /// cannot make the call for the ordering reason recorded there.
+    ///
+    /// Cheap and idempotent — a few hundred bytes, and once
+    /// [`hdr_output_enabled`] has resolved every later call produces the same
+    /// bytes. The cursor plane's blob is not touched: nothing about it is
+    /// session-dependent.
+    ///
+    /// The first call also prints the one-shot scan-out line: the pool format
+    /// this session will allocate, the HDR intent that chose it and the layouts
+    /// the plane therefore advertises. It is ungated because it is the line a
+    /// device pass needs — see [`Device::set_always_logger`].
+    fn refresh_session_blobs(&mut self) {
+        // `ten_bit_scanout`, not `hdr_output_enabled`: a session whose allocator
+        // cannot produce the 10-bit pool format stays in SDR whatever the
+        // launcher asked for, and the EDID must not tell gamescope otherwise.
+        let hdr = ten_bit_scanout();
+        let layout = scanout_layout();
+        let ahb_format = scanout_pool_ahb_format(layout, hdr);
+        let formats = primary_formats_for(hdr, layout);
+        let modifiers = modifiers_for(ahb_format);
+
+        let in_formats_blob = self.in_formats_blob;
+        if let Some(blob) = self.stores.blobs.get_mut(&in_formats_blob) {
+            blob.data = in_formats_blob_data(formats, modifiers);
+        }
+        let mode = self.panel.modeinfo(mode_refresh_mhz());
+        let capability = if hdr { hdr_output_capability() } else { None };
+        let edid = edid::build(capability, &mode, &self.panel);
+        let edid_blob = self.edid_blob;
+        if let Some(blob) = self.stores.blobs.get_mut(&edid_blob) {
+            blob.data = edid;
+        }
+
+        if !self.advert_logged {
+            self.advert_logged = true;
+            let advertised = modifier_names(modifiers);
+            let measured = measured_name(scanout_pool_verdict(ahb_format));
+            self.always_log(|| {
+                format!(
+                    "{}",
+                    format_args!(
+                        "gndrm-daemon: scan-out layout={} ahb={ahb_format} hdr={} formats={} measured={measured} advertised=[{advertised}]",
+                        layout.as_env_value(),
+                        u8::from(hdr),
+                        formats.len(),
+                    )
+                )
+            });
+        }
+    }
+
     fn ioctl_get_blob(&mut self, payload: &[u8]) -> DispatchResult {
         let Some(mut g) = pod_read::<DrmModeGetBlob>(payload) else {
             return DispatchResult::err(errno::EINVAL);
         };
+        if g.blob_id == self.in_formats_blob || g.blob_id == self.edid_blob {
+            self.refresh_session_blobs();
+        }
         let Some(blob) = self.stores.blobs.get(&g.blob_id) else {
             return DispatchResult::err(errno::ENOENT);
         };
@@ -2391,7 +2544,7 @@ impl Device {
         }
         // Modifiers are recorded, not gated on: gamescope scans out the client
         // dma-bufs directly, and a compressed (UBWC) slot is one of them. The
-        // primary plane advertises LINEAR and, since `primary_scanout_modifiers`,
+        // primary plane advertises LINEAR and, since `modifiers_for`,
         // the compressed layout too — but a framebuffer registered with any
         // modifier is still a buffer the presenter can publish, so nothing is
         // refused for its modifier alone. Refusing here is what once kept the
@@ -2876,57 +3029,86 @@ fn in_formats_blob_data(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
     data
 }
 
-/// The modifiers the primary plane advertises for `layout`.
+/// The modifiers the primary plane advertises for `ahb_format`.
 ///
-/// **Derived from what the pool can actually allocate, not from a switch.** The
-/// pool allocates through `AHardwareBuffer_allocate` with a fixed usage set, so
-/// the layout gralloc produces is decided by the *format* it is asked for — and
-/// the pool's format is a function of the session layout. Measured on Odin 3
-/// (Adreno, API 35) with `tools/check-ahb-layout.c`, both geometries the product
-/// runs:
+/// **Derived from what the pool can actually allocate, and keyed on the key
+/// gralloc decides with — not on a switch.** The pool allocates through
+/// `AHardwareBuffer_allocate` with a fixed usage set, so the layout gralloc
+/// produces is chosen from `(format, usage)`, and `AHardwareBuffer_Desc` carries
+/// **no modifier field at all**: the pool cannot ask for a layout, it can only
+/// ask for a format. Measured on Odin 3 (Adreno, API 35) with
+/// `tools/check-ahb-layout.c`, both geometries the product runs:
 ///
 /// ```text
-/// layout   AHB format              fd0 size     tight       verdict
-/// bgra     5  B8G8R8A8             8 294 400    8 294 400   linear
-/// bgra     43 R10G10B10A2 (HDR)    8 294 400    8 294 400   linear
-/// rgba     1  R8G8B8A8             8 355 840    8 294 400   +61 440 aux bytes
+/// AHB format              fd0 size     tight       verdict
+/// 5  B8G8R8A8             8 294 400    8 294 400   linear
+/// 43 R10G10B10A2 (HDR)    8 294 400    8 294 400   linear
+/// 1  R8G8B8A8             8 355 840    8 294 400   +61 440 aux bytes
 /// ```
 ///
-/// So a `bgra` session's pool buffers are tight linear and a `rgba` session's are
-/// not, and the advertisement follows: `LINEAR` alone steers a client to allocate
-/// exactly the buffer the pool can own, which is what the direct route needs, and
-/// advertising a compressed layout the pool cannot produce is what made the route
-/// unreachable (§9.6.1).
+/// So the advertisement follows the format: `LINEAR` alone steers a client to
+/// allocate exactly the buffer the pool can own, which is what the direct route
+/// needs, and advertising a compressed layout the pool cannot produce is what
+/// made the route unreachable (§9.6.1).
 ///
-/// **HDR is deliberately not consulted.** `hdr_output_enabled()` is resolved on
-/// the first plane query, which is *later* than blob creation (`start()` clears
-/// the cache and the launcher sets `GNDRM_HDR` after that returns), so reading it
-/// here would cache this session's verdict from the previous session's
-/// environment. The cost is bounded and in the safe direction: an HDR `rgba`
-/// session (format 43, measured linear) still advertises `LINEAR +
-/// QCOM_COMPRESSED`, so a client may ask for a compressed buffer the pool cannot
-/// serve — the request is then refused, which costs the route and corrupts
-/// nothing. Advertising `LINEAR` alone where the pool is compressed would be the
-/// opposite: the client would allocate tight linear, the pool would hand out a
-/// compressed buffer of a *different* length, and the mismatch is a wrong pixels
-/// bug rather than a refusal.
-fn modifiers_for(layout: ScanoutLayout) -> &'static [u64] {
+/// **The earlier version of this keyed on the session *layout*, which was a step
+/// removed from that table and wrong for HDR.** `layout` decides the format only
+/// while HDR is off; with HDR on the pool allocates `R10G10B10A2` for either
+/// layout, so an HDR `rgba` session advertised `LINEAR + QCOM_COMPRESSED` for a
+/// buffer that is measured tight linear. Keying on the format makes the rule
+/// state what it is actually a statement about, and the HDR case falls out of it
+/// instead of needing its own branch.
+///
+/// A format that is not in the table — a device we have not measured, or one
+/// whose gralloc chooses differently — gets `LINEAR` alone. That is the safe
+/// direction: a client then allocates a tight linear buffer, and if the pool
+/// turns out to hold something else, `serves_len` refuses the request and the
+/// session degrades to compositing rather than showing wrong pixels.
+fn modifiers_for(ahb_format: u32) -> &'static [u64] {
     static LINEAR_ONLY: [u64; 1] = [DRM_FORMAT_MOD_LINEAR];
     static LINEAR_AND_UBWC: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED];
-    match layout {
-        ScanoutLayout::Bgra8888 => &LINEAR_ONLY,
-        ScanoutLayout::Rgba8888 => &LINEAR_AND_UBWC,
+    // A measurement can **narrow** the table, never widen it. "Measured tight" is
+    // always safe to act on — LINEAR alone is precisely what a tight buffer is,
+    // and it is the answer that lets a client allocate a buffer the pool can own.
+    // "Measured compressed" is not: the only compressed modifier this stack can
+    // name is Qualcomm's, so on another vendor's gralloc the honest response is
+    // to make the pool allocate linearly rather than to promise a layout whose
+    // number we do not know. Until that is done, the table stands.
+    if scanout_pool_verdict(ahb_format) == Some(PoolVerdict::Linear) {
+        return &LINEAR_ONLY;
+    }
+    match ahb_format {
+        SCANOUT_FORMAT_RGBA_8888 => &LINEAR_AND_UBWC,
+        _ => &LINEAR_ONLY,
     }
 }
 
-/// The modifiers the primary plane advertises now, for the session's layout.
-///
-/// Read once at init, when the blobs are created. The layout is already fixed by
-/// then: `gndrm-android` calls `select_scanout_layout` in `nativeStart` before it
-/// spawns the server thread that constructs [`Device`], and the render-node
-/// device is created per connection after that.
-fn primary_scanout_modifiers() -> &'static [u64] {
-    modifiers_for(scanout_layout())
+/// The measured verdict by name, for the scan-out line.
+fn measured_name(measured: Option<PoolVerdict>) -> &'static str {
+    match measured {
+        Some(PoolVerdict::Linear) => "linear",
+        Some(PoolVerdict::Compressed) => "compressed",
+        Some(PoolVerdict::Unsupported) => "unsupported",
+        None => "unprobed",
+    }
+}
+
+/// The advertised modifier list by name, for the one scan-out line. An
+/// unrecognised modifier prints as its number rather than as a name we made up:
+/// the line's job is to report what the plane promised, not to interpret it.
+fn modifier_names(modifiers: &[u64]) -> String {
+    let mut out = String::new();
+    for (i, m) in modifiers.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        match *m {
+            DRM_FORMAT_MOD_LINEAR => out.push_str("linear"),
+            DRM_FORMAT_MOD_QCOM_COMPRESSED => out.push_str("ubwc"),
+            other => out.push_str(&format!("{other:#x}")),
+        }
+    }
+    out
 }
 
 /// Bits-per-pixel for the formats we accept (single-plane only in phase 1).
@@ -3142,24 +3324,274 @@ mod tests {
     /// pairing is the invariant, not an implementation detail.
     #[test]
     fn the_advertised_modifiers_follow_what_the_pool_allocates() {
+        use gndrm_uapi::wire::{SCANOUT_FORMAT_BGRA_8888, SCANOUT_FORMAT_R10G10B10A2_UNORM};
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_scanout_pool_layouts();
+
+        // Measured with tools/check-ahb-layout.c at the pool's own usage set: a
+        // BGRA and a 10-bit buffer come back tight linear, an RGBA one carries
+        // 61 440 auxiliary bytes at 1080p. The plane may promise only what
+        // gralloc actually hands the pool, and it is keyed the way gralloc
+        // decides — on the format, not on the channel order or the HDR flag.
         assert_eq!(
-            modifiers_for(ScanoutLayout::Bgra8888),
+            modifiers_for(SCANOUT_FORMAT_BGRA_8888),
             [DRM_FORMAT_MOD_LINEAR],
-            "a bgra session's pool buffers are tight linear, so that is all the \
-             plane may promise"
+            "a BGRA pool buffer is tight linear, so that is all the plane may promise"
         );
         assert_eq!(
-            modifiers_for(ScanoutLayout::Rgba8888),
+            modifiers_for(SCANOUT_FORMAT_R10G10B10A2_UNORM),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an HDR pool buffer is tight linear whatever the session layout is"
+        );
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
             [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
-            "a rgba session's pool allocates auxiliary bytes, so a LINEAR-only \
+            "an RGBA pool buffer carries auxiliary bytes, so a LINEAR-only \
              advertisement would be a different length than the pool serves"
         );
-        // Every layout keeps LINEAR: it is the one modifier the pool can always
+        // A format nobody has measured gets the conservative answer: LINEAR
+        // alone. If the pool turns out to hold something else the request is
+        // refused, which costs the route but never shows a wrong picture.
+        assert_eq!(modifiers_for(2), [DRM_FORMAT_MOD_LINEAR]);
+        // Every arm keeps LINEAR: it is the one modifier the pool can always
         // produce, and the one a client has to pick for the pool to own the
         // buffer at all.
-        for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
-            assert!(modifiers_for(layout).contains(&DRM_FORMAT_MOD_LINEAR));
+        for format in [
+            SCANOUT_FORMAT_BGRA_8888,
+            SCANOUT_FORMAT_RGBA_8888,
+            SCANOUT_FORMAT_R10G10B10A2_UNORM,
+        ] {
+            assert!(modifiers_for(format).contains(&DRM_FORMAT_MOD_LINEAR));
         }
+    }
+
+    /// The pool's format — and therefore the plane's advertisement — follows the
+    /// session's HDR intent, not only the layout.
+    ///
+    /// This is the bug the layout key had: an HDR `rgba` session allocates
+    /// format 43, which is measured tight linear, but the layout said `rgba` and
+    /// the plane advertised `QCOM_COMPRESSED` for it.
+    #[test]
+    fn the_pool_format_follows_hdr_not_just_the_layout() {
+        use gndrm_uapi::wire::SCANOUT_FORMAT_R10G10B10A2_UNORM;
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_scanout_pool_layouts();
+
+        for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
+            assert_eq!(
+                scanout_pool_ahb_format(layout, true),
+                SCANOUT_FORMAT_R10G10B10A2_UNORM,
+                "HDR scans out in 10 bits whichever channel order the pool uses"
+            );
+        }
+        assert_eq!(
+            scanout_pool_ahb_format(ScanoutLayout::Rgba8888, false),
+            SCANOUT_FORMAT_RGBA_8888
+        );
+        assert_eq!(
+            modifiers_for(scanout_pool_ahb_format(ScanoutLayout::Rgba8888, true)),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an HDR rgba session's pool allocates format 43, which is tight \
+             linear: keying on the layout advertised UBWC for it"
+        );
+    }
+
+    /// A measurement can narrow the table to LINEAR, and cannot widen it.
+    ///
+    /// Narrowing is the whole point: "the pool came back tight" is a fact about
+    /// this device, and LINEAR alone is exactly what a tight buffer is. Widening
+    /// is deliberately not attempted — the only compressed modifier this stack can
+    /// name is Qualcomm's, so a device that compresses in some other vendor's
+    /// layout proves the table wrong without saying what to write instead.
+    #[test]
+    fn a_tight_measurement_narrows_the_advertisement_to_linear() {
+        use gndrm_uapi::wire::SCANOUT_FORMAT_BGRA_8888;
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Compressed)]);
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "measured compressed leaves the table standing: it is the only \
+             spelling of a compressed layout we have"
+        );
+
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Linear)]);
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "a pool that measured tight must not be promised as compressed"
+        );
+
+        // A format the probe did not reach keeps the table's answer.
+        reset_scanout_pool_layouts();
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "no measurement means the compiled-in table decides"
+        );
+        assert_eq!(modifiers_for(SCANOUT_FORMAT_BGRA_8888), [DRM_FORMAT_MOD_LINEAR]);
+    }
+
+    /// A ten-bit pool format the allocator refuses keeps the session in SDR.
+    ///
+    /// Offering `XBGR2101010` makes gamescope scan out in it unconditionally, so a
+    /// plane that advertises it on a device whose allocator refuses
+    /// `R10G10B10A2` loses every scan-out for the whole run. Withdrawing the
+    /// advertisement keeps the session on the plane, in 8-bit.
+    #[test]
+    fn an_unsupported_ten_bit_pool_keeps_the_session_in_sdr() {
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _h = HDR_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::set_var("GNDRM_HDR", "1");
+        reset_hdr_output_cache();
+        reset_scanout_pool_layouts();
+
+        assert!(
+            primary_formats().contains(&DRM_FORMAT_XBGR2101010),
+            "HDR asked for and nothing measured: ten-bit is offered"
+        );
+
+        select_scanout_pool_layouts(&[(
+            SCANOUT_FORMAT_R10G10B10A2_UNORM,
+            PoolVerdict::Unsupported,
+        )]);
+        assert!(!ten_bit_scanout());
+        assert!(
+            !primary_formats().contains(&DRM_FORMAT_XBGR2101010),
+            "no ten-bit fourcc may be offered when the pool cannot allocate it"
+        );
+
+        std::env::remove_var("GNDRM_HDR");
+        reset_hdr_output_cache();
+        reset_scanout_pool_layouts();
+    }
+
+    /// Serialises the tests that mutate the process-wide HDR environment.
+    static HDR_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialises the tests that read or write the measured pool-layout table,
+    /// which is process-wide: a measurement is a statement about this device, and
+    /// two tests disagreeing about it must not overlap.
+    static POOL_TABLE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The format list out of a `drm_format_modifier_blob`.
+    fn blob_formats(data: &[u8]) -> Vec<u32> {
+        let n = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        data[24..24 + 4 * n]
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// Fetch a blob the way a client does — twice, as the ioctl's two-call
+    /// convention requires — so the read path, including its rebuild, is what is
+    /// being exercised.
+    fn blob_body(d: &mut Device, blob_id: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        pod_write(
+            &mut body,
+            &DrmModeGetBlob {
+                blob_id,
+                ..Default::default()
+            },
+        );
+        let r = d.dispatch(DRM_IOCTL_MODE_GETPROPBLOB, &body, None);
+        assert_eq!(r.ret, 0, "GETPROPBLOB length query failed");
+        let len: DrmModeGetBlob = pod_read(&r.body).unwrap();
+
+        let mut body = Vec::new();
+        pod_write(
+            &mut body,
+            &DrmModeGetBlob {
+                blob_id,
+                length: len.length,
+                data: 1,
+            },
+        );
+        let r = d.dispatch(DRM_IOCTL_MODE_GETPROPBLOB, &body, None);
+        assert_eq!(r.ret, 0, "GETPROPBLOB payload query failed");
+        let off = core::mem::size_of::<DrmModeGetBlob>();
+        r.body[off..].to_vec()
+    }
+
+    /// A blob is rebuilt when a client reads it, so an HDR session still gets the
+    /// 10-bit table even though [`Device`] was constructed before the launcher set
+    /// `GNDRM_HDR`.
+    ///
+    /// That order is the app's: `nativeStart` runs from the SurfaceView's
+    /// `surfaceCreated`, and the launcher sets the variable later, when it builds
+    /// the gamescope command. Reading the flag at construction would freeze the
+    /// previous session's answer — and `hdr_output_enabled` caches on first read,
+    /// so the mistake would be permanent for the session.
+    #[test]
+    fn reading_a_blob_rebuilds_it_for_the_hdr_intent_set_after_construction() {
+        let _guard = HDR_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::remove_var("GNDRM_HDR");
+        reset_hdr_output_cache();
+
+        let mut d = dev();
+        let id = d.in_formats_blob;
+        let before = blob_formats(&blob_body(&mut d, id));
+        assert!(
+            !before.contains(&DRM_FORMAT_XBGR2101010),
+            "a session that has not asked for HDR offers no 10-bit scan-out: {before:?}"
+        );
+
+        // The launcher's setenv, after construction.
+        std::env::set_var("GNDRM_HDR", "1");
+        reset_hdr_output_cache();
+
+        let after = blob_formats(&blob_body(&mut d, id));
+        assert!(
+            after.contains(&DRM_FORMAT_XBGR2101010),
+            "the read has to follow the flag this session resolved, not the one in \
+             force at construction: {after:?}"
+        );
+
+        std::env::remove_var("GNDRM_HDR");
+        reset_hdr_output_cache();
+    }
+
+    /// The scan-out line prints once per device, through the ungated sink, and
+    /// names the pool format and the advertised layouts.
+    ///
+    /// It is the only report of what the plane promised and what the pool will
+    /// allocate, and the container's `GNDRM_LOG_*` cannot reach the process the
+    /// daemon runs in — so it has to be ungated and it has to be the first thing
+    /// a device pass can read. Asserted structurally: the scan-out layout is
+    /// process-wide and another test may have selected it.
+    #[test]
+    fn the_scan_out_line_prints_once_through_the_ungated_sink() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let mut d = dev();
+        d.set_always_logger(Box::new(move |m: &str| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(m.to_string());
+        }));
+
+        let id = d.in_formats_blob;
+        blob_body(&mut d, id);
+        blob_body(&mut d, id);
+
+        let lines: Vec<String> = seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.contains("scan-out layout="))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 1, "one line per device: {lines:?}");
+        let line = &lines[0];
+        assert!(line.contains(" ahb="), "{line}");
+        assert!(line.contains(" hdr="), "{line}");
+        assert!(line.contains(" formats="), "{line}");
+        assert!(
+            line.contains("advertised=[linear"),
+            "LINEAR is the one modifier every arm offers: {line}"
+        );
     }
 
     /// The BGRA layout offers the list shipped before the RGBA layout existed;

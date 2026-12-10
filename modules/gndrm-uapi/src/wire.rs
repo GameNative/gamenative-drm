@@ -280,6 +280,37 @@ pub const SCANOUT_FORMAT_BGRA_8888: u32 = scanout_ahb_format(ScanoutLayout::Bgra
 /// [`scanout_ahb_format`]`(ScanoutLayout::Rgba8888)`.
 pub const SCANOUT_FORMAT_RGBA_8888: u32 = scanout_ahb_format(ScanoutLayout::Rgba8888);
 
+/// `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM` (HAL value 43, `0x2b`): the
+/// 2:10:10:10 layout with red in bits 0-9, matching the `XBGR2101010` fourcc a
+/// session with HDR output scans out in.
+///
+/// It lives here rather than in `gndrm-android` because both sides have to name
+/// the same number: the daemon builds the plane's `IN_FORMATS` from it and the
+/// Android side allocates against that advertisement, so a constant defined
+/// twice is a constant that can drift.
+pub const SCANOUT_FORMAT_R10G10B10A2_UNORM: u32 = 0x2b;
+
+/// The `AHardwareBuffer` format the scan-out pool allocates for `layout` when
+/// the session's HDR output is `hdr`.
+///
+/// HDR changes the pool's format for *both* layouts, because the buffer has to
+/// be declared with the layout its pixels actually are: a 10-bit scan-out is not
+/// an 8-bit one whatever channel order it carries. So the pool's format is
+/// [`SCANOUT_FORMAT_R10G10B10A2_UNORM`] whenever HDR is on, and the layout's
+/// 8-bit format otherwise.
+///
+/// This is the key the plane's modifier advertisement is a function of, and it is
+/// the same key gralloc decides a layout with — see `modifiers_for` in
+/// `gndrm-daemon`.
+#[must_use]
+pub const fn scanout_pool_ahb_format(layout: ScanoutLayout, hdr: bool) -> u32 {
+    if hdr {
+        SCANOUT_FORMAT_R10G10B10A2_UNORM
+    } else {
+        scanout_ahb_format(layout)
+    }
+}
+
 /// Allocation request.
 ///
 /// Two shapes, told apart by `width`/`height`:

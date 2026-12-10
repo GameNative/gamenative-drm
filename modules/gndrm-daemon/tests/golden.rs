@@ -16,7 +16,9 @@ use gndrm_daemon::{
 };
 use gndrm_uapi::drm::*;
 use gndrm_uapi::mode::*;
-use gndrm_uapi::wire::{errno, ScanoutLayout};
+use gndrm_uapi::wire::{
+    errno, scanout_pool_ahb_format, ScanoutLayout, SCANOUT_FORMAT_RGBA_8888,
+};
 
 // ---------------------------------------------------------------------------
 // harness
@@ -850,15 +852,20 @@ fn in_formats_blobs(layout: ScanoutLayout) {
             // The plane may promise only what the pool can allocate, and the pool
             // allocates `AHardwareBuffer`s whose layout gralloc decides from the
             // format it is asked for. Measured with tools/check-ahb-layout.c: a
-            // `bgra` session's buffer is tight linear, a `rgba` session's carries
+            // BGRA and a 10-bit buffer are tight linear, an RGBA one carries
             // auxiliary bytes. Promising a compressed layout the pool cannot
             // produce is what left the direct route unreachable.
-            match layout {
-                ScanoutLayout::Bgra8888 => &[DRM_FORMAT_MOD_LINEAR][..],
-                ScanoutLayout::Rgba8888 => &[
+            //
+            // The test process runs SDR, so the pool's format is the layout's
+            // 8-bit one; `scanout_pool_ahb_format` is the same function the daemon
+            // keys the advertisement on, and an HDR session's format 43 falls into
+            // the LINEAR-only arm.
+            match scanout_pool_ahb_format(layout, false) {
+                SCANOUT_FORMAT_RGBA_8888 => &[
                     DRM_FORMAT_MOD_LINEAR,
                     DRM_FORMAT_MOD_QCOM_COMPRESSED,
                 ][..],
+                _ => &[DRM_FORMAT_MOD_LINEAR][..],
             },
         ),
         (

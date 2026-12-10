@@ -46,6 +46,26 @@ pub fn serves_len(buffer_len: u64, requested_len: u64) -> bool {
     buffer_len >= requested_len
 }
 
+/// Whether `buffer_len` bytes can be a **linear** allocation of `width`x`height`
+/// at [`SCANOUT_BPP`]: the tight size, or the tight size with every row padded to
+/// a power-of-two alignment and the whole rounded to a page.
+///
+/// This is the shape [`Geometry::row_padding_for`] recognises, exposed as a
+/// predicate for a caller that has only a length and a geometry. A compressed
+/// (UBWC) allocation carries an auxiliary metadata region — measured at +61 440
+/// bytes for 1920x1080 — which puts its length outside every one of these, so a
+/// classification here is a fact and not a tolerance.
+#[must_use]
+pub fn is_linear_len(width: u32, height: u32, buffer_len: u64) -> bool {
+    // `format` takes no part in length arithmetic; it is a geometry key only.
+    let geom = Geometry {
+        width,
+        height,
+        format: 0,
+    };
+    buffer_len == geom.alloc_len() || geom.row_padding_for(buffer_len).is_some()
+}
+
 /// Where a scan-out buffer lands on the session's window: a KMS plane rect in
 /// *mode* pixels, mapped into the app's window (the display's own pixels).
 ///
@@ -992,6 +1012,27 @@ mod tests {
         assert_eq!(pool.resolve_len(14_237_696, panel.format), Some(panel));
         assert_eq!(pool.resolve_len(106_496, panel.format), None);
         assert_eq!(pool.resolve_len(14_237_696, panel.format + 1), None);
+    }
+
+    /// The linear predicate the pool and the plane share: a compressed (UBWC)
+    /// allocation's length is outside every row-padded linear length.
+    ///
+    /// The lengths are the ones measured on device with
+    /// `tools/check-ahb-layout.c`.
+    #[test]
+    fn a_compressed_length_is_never_a_linear_one() {
+        // 1920x1080: tight 8 294 400, UBWC 8 355 840 (+61 440).
+        assert!(is_linear_len(1920, 1080, 8_294_400));
+        assert!(!is_linear_len(1920, 1080, 8_355_840));
+        // 1280x720: tight 3 686 400, UBWC 3 710 976.
+        assert!(is_linear_len(1280, 720, 3_686_400));
+        assert!(!is_linear_len(1280, 720, 3_710_976));
+        // A linear allocation whose rows are padded to a larger power of two is
+        // still linear: 1920 pixels is 7680 B, which rounds to 8192.
+        assert!(is_linear_len(1920, 1080, 8_847_360));
+        // One byte either side of a valid length is not.
+        assert!(!is_linear_len(1280, 720, 3_686_401));
+        assert!(!is_linear_len(1280, 720, 3_686_399));
     }
 
     #[test]

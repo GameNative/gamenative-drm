@@ -1718,10 +1718,12 @@ That is the memory-corruption shape, which is why the shim-side padded-length
 match was reverted rather than generalised.
 
 **The derivation that replaces it.** Which modifier set is honest is a function of
-the session layout, so `modifiers_for(layout)` decides it — `LINEAR` alone for
-`bgra`, `LINEAR + QCOM_COMPRESSED` for `rgba` — and `primary_scanout_modifiers()`
-reads the session's layout. No environment variable, no forwarding through the
-app process, and a golden test pins the pairing:
+the **`AHardwareBuffer` format the pool allocates**, so `modifiers_for(ahb_format)`
+decides it — `LINEAR` alone for format 5 and 43, `LINEAR + QCOM_COMPRESSED` for
+format 1 — and `refresh_session_blobs` derives that format from the session's
+layout and HDR intent (§9.13 corrects both the key and the HDR ordering). No
+environment variable, no forwarding through the app process, and a golden test pins
+the pairing:
 
 ```text
 the_advertised_modifiers_follow_what_the_pool_allocates   (gndrm-daemon --lib)
@@ -1732,17 +1734,18 @@ The layout is settled before the blob exists: `gndrm-android` calls
 `select_scanout_layout` in `nativeStart`, then spawns the server thread that
 constructs `Device`.
 
-**HDR is deliberately not consulted**, and that is a limitation rather than a
-choice. `hdr_output_enabled()` resolves on the first plane query, which is later
-than blob creation — `start()` clears the cache and the launcher sets `GNDRM_HDR`
-after it returns — so reading it at init would cache this session's verdict from
-the previous session's environment. The cost is one over-advertisement, in the
-safe direction: an HDR `rgba` session (format 43, measured linear) still
-advertises the compressed entry, a client may ask for it, the pool cannot serve it,
-and the request is **refused** — which costs the route and corrupts nothing.
-Advertising `LINEAR` alone where the pool *is* compressed would be the opposite
-failure: the client allocates tight linear, the pool hands out a compressed buffer
-of a different length, and that is wrong pixels rather than a refusal.
+**HDR was originally not consulted, and §9.13 removed that limitation.**
+`hdr_output_enabled()` resolves on the first plane query, which is later than blob
+creation — `start()` clears the cache and the launcher sets `GNDRM_HDR` after it
+returns — so reading it at init would have cached this session's verdict from the
+previous session's environment. The blob is now rebuilt when a client reads it
+(`Device::refresh_session_blobs`), which is after the launcher's `setenv` and
+before gamescope's first plane query, so the advertisement follows the session's
+real intent and the over-advertisement below no longer happens. The rule it had to
+respect still stands: advertising `LINEAR` alone where the pool *is* compressed is
+the dangerous direction — the client allocates tight linear, the pool hands out a
+compressed buffer of a different length, and that is wrong pixels rather than a
+refusal.
 
 **Two claims in this document are withdrawn.** §9.6.1's "session-wide trade, no
 UBWC compression anywhere" is wrong — the pool's buffers are linear either way, and
@@ -1756,6 +1759,111 @@ honest control is the `FORCE_ROUTE_COMPOSITED` build E5 originally asked for.
 not proof of *which* modifier gralloc chose. `AHardwareBuffer` has no modifier
 accessor, so `QCOM_COMPRESSED` is an inference from the vendor (Adreno/UBWC), and
 the tool says so in its own output.
+
+### 9.13 Portability: stop tabulating the device, measure it
+
+The question that produced this section was "make DRM compatible with all kinds of
+devices". The advertisement of §9.12 was keyed on the **session layout**, which is a
+step removed from what gralloc actually decides on, and that produced one live bug
+before any portability work started.
+
+**The bug: the key was wrong, not merely narrow.** `served_ahb_format` returns
+format 43 for *both* layouts when HDR output is on, so the pool's format is a
+function of `(layout, hdr)` and not of `layout` alone:
+
+```text
+session     pool AHB format        measured layout   advertised (before)
+bgra SDR    5  B8G8R8A8            linear            [linear]              ok
+bgra HDR    43 R10G10B10A2         linear            [linear]              ok, wrong reason
+rgba SDR    1  R8G8B8A8            UBWC              [linear, ubwc]        ok
+rgba HDR    43 R10G10B10A2         linear            [linear, ubwc]        OVER-ADVERTISES
+```
+
+`scanout_pool_ahb_format(layout, hdr)` now names the format in one place, in
+`gndrm-uapi`, and `gndrm-android`'s `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM`
+is defined from it rather than repeating `0x2b`. `modifiers_for` takes the format,
+so the HDR arm falls out of the rule instead of needing its own branch.
+
+**Why a table was never going to be enough.** The chain is
+`(format, usage, gralloc implementation) → layout`, and `AHardwareBuffer_Desc`
+carries **no modifier field**: the pool cannot ask for a layout, it can only ask
+for a format. Even the measured row we do have is unexplained — format 1 comes back
+compressed while format 5 comes back tight under an identical usage set, and there
+is no mechanism in hand for why. A correlation measured on one gralloc is a fast
+path, not a law.
+
+**What was built, in the order it was decided.**
+
+1. **Key on the format.** `modifiers_for(ahb_format)`, and an unmeasured format gets
+   `LINEAR` alone. A new device argues about formats, which is what gralloc keys on.
+2. **The advertisement is rebuilt at read, not at construction.** The HDR intent is
+   not knowable when `Device::new` runs (the app calls `nativeStart` from
+   `SurfaceView.surfaceCreated`; the launcher sets `GNDRM_HDR` afterwards), so
+   `ioctl_get_blob` rebuilds the two session-dependent blobs before answering. The
+   EDID is rebuilt on the same path, because an SDR EDID on an HDR session is the
+   same class of mistake.
+3. **The session measures the pool instead of trusting the table.**
+   `gndrm-android/src/probe.rs` allocates one throwaway buffer per candidate format
+   at the session's scan-out geometry, before the server thread exists, and reports
+   `PoolVerdict::{Linear, Compressed, Unsupported}`. One entry per distinct format.
+   The probe reads **no environment** — asking `hdr_output_enabled` there would
+   cache the previous session's answer, which is the trap §9.12 was written around.
+   It goes through the same allocation path the pool uses, so its verdict describes
+   what the pool will actually get.
+4. **A measurement may narrow the table, never widen it.** "Measured tight" returns
+   `LINEAR` alone: always safe, and exactly what a tight buffer is. "Measured
+   compressed" leaves the table standing, because the only compressed modifier this
+   stack can name is Qualcomm's — a device compressing in some other vendor's layout
+   proves the table wrong without saying what to write instead.
+5. **The allocation is forced linear.** The plane advertises LINEAR and the emulated
+   DRM path tells gamescope the pool's dma-buf is linear (a `PRIME_FD_TO_HANDLE`
+   here carries no modifier), so a compressed allocation would be pixels written in
+   one layout and read in another. With no modifier field to ask with, the lever is
+   usage: `allocate_ahb` retries with `SCANOUT_POOL_USAGE_NO_OVERLAY` when the first
+   attempt was not a linear length. One extra allocation, only on a device where the
+   first attempt failed, and the buffer is returned either way so a session degrades
+   to the advertised truth rather than failing.
+6. **The ten-bit format is withdrawn when the allocator refuses it.** Offering
+   `XBGR2101010` makes gamescope scan out in it unconditionally, so a plane that
+   advertises it where `R10G10B10A2` cannot be allocated would lose every scan-out
+   for the whole run. `ten_bit_scanout()` gates both the format list and the EDID.
+
+**A platform-attribution finding worth keeping.** `AHardwareBuffer_isSupported` is
+`__INTRODUCED_IN(29)`, not 26 — it is absent from the API 26 and 28 NDK stubs and
+appears at 30. The crate links at API 28, and a shared library's undefined symbols
+are not checked at link time, so the first build **linked but would have failed to
+`dlopen` on an API 28/29 device**. It is dlsym'd and optional now, like
+`AHardwareBuffer_getNativeHandle`; absent, the probe allocates and finds out.
+
+**What the session says about itself.** One ungated line, once per device, because
+the container's `GNDRM_LOG_*` cannot reach the process the daemon runs in:
+
+```text
+gndrm-daemon: scan-out layout=bgra ahb=5 hdr=0 formats=5 measured=linear advertised=[linear]
+```
+
+plus one per probe:
+
+```text
+scan-out probe: fmt=5 1920x1080 len=8294400 tight=8294400 verdict=Linear
+```
+
+Supporting a new device is then "read the user's log" instead of "add another
+guess".
+
+**Tests.** `the_advertised_modifiers_follow_what_the_pool_allocates` (keyed on
+format, including an unmeasured one), `the_pool_format_follows_hdr_not_just_the_layout`
+(the over-advertisement, as a regression), `a_tight_measurement_narrows_the_advertisement_to_linear`,
+`an_unsupported_ten_bit_pool_keeps_the_session_in_sdr`,
+`reading_a_blob_rebuilds_it_for_the_hdr_intent_set_after_construction`,
+`the_scan_out_line_prints_once_through_the_ungated_sink`, and in `scanout.rs`
+`a_compressed_length_is_never_a_linear_one` (the measured lengths of §9.12, plus
+one byte either side).
+
+**Not claimed.** The probe distinguishes "linear" from "compressed"; it does not
+name the modifier. On a non-Qualcomm device that compresses, the honest behaviour
+is to make the pool allocate linearly (step 5) rather than to invent a number for
+`IN_FORMATS`.
 
 ---
 
