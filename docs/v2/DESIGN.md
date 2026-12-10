@@ -2741,6 +2741,36 @@ layout rule; it changes which modifier the plane advertises and whether the pool
 allocation. The black screen reproduces on a container with no `GNDRM_*` variables beyond
 `GNDRM_LOG_VKSHIM`.
 
+**What shape (1) and shape (2) actually bought, measured.** `FOREIGN_COMMITS_TO_DISENGAGE = 2` and the
+geometry-derived bound both shipped; neither rescues the black screen, and the second one is what
+proved why. The four arms, all on the shipping payload:
+
+| device | config | what the route did |
+|---|---|---|
+| Adreno 830 | Ori, HDR on, `linear`, 1280×720 | `direct=3245/3251`, `fallback=0`, `eagain=0`, `slot_waits=0` — unchanged |
+| Adreno 830 | Ori, HDR on, `fsr` | `not engaging — no guest-presented buffer on the plane` from commit #1; picture correct, 60.5 fps, clocks 4.32/3.53 GHz |
+| Mali-G720 | Nidhogg, HDR off, default filter | engaged, then `disengaged after 2 consecutive foreign commits`; `direct=4/3990`, picture correct |
+| Mali-G720 | Ori, HDR off, `rgba` | still black: `mmap of 3686400 bytes failed (errno 19)` |
+
+Read plainly:
+
+* **The Adreno path is untouched**, which is what the change had to prove. Its direct session has
+  `commits=2` against 3 251 acquires, so a foreign streak cannot reach 2 after engagement — the
+  threshold is unreachable there, and every counter matches the pre-change baseline. With a shader
+  filter the route declines before it ever engages, so the threshold does not apply either. Both
+  outcomes are stronger than "one frame later": on this device B cannot fire at all.
+* **The threshold does fire, and names its count.** Nidhogg raised `direct: disengaged after 2
+  consecutive foreign commits`, two commits instead of one. But that session turned out to composite
+  *every* frame (`declared_other=4586` of 4 591), so it exercised the safety clause — a session that
+  really does composite still leaves — and **not** the alternating clause that motivated the change.
+  The claim "an alternating session keeps the route" is covered by unit test only; no hardware arm has
+  produced a session that actually alternates. That is the honest ceiling of this verification.
+* **A cannot rescue a buffer with no `mmap`.** The bound derivation is still worth keeping — it
+  converts "length unknown" into a specific kernel refusal, and it is correct for any mappable but
+  unsized dma-buf — but on this descriptor `ENODEV` is the whole answer, and the fix has to be that
+  the route does not need the copy: either keep it engaged, or make the composite target a pool buffer
+  so it is publishable without reading it.
+
 ---
 
 ## 10. What this does not buy
