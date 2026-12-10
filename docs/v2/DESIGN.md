@@ -1923,6 +1923,86 @@ whose source was deleted. Harmless at runtime — `ARCHIVE` selects by name — 
 inflates the APK, and it means the asset directory is not the place to check which
 payload an APK carries.
 
+#### 9.13.2 Run: HDR, which the rebuild-at-read fix is what makes possible — and the route it costs
+
+Same build, same title, container `hdrEnabled: true`, `GNDRM_SCANOUT_LINEAR_ONLY`
+still absent. gamescope was started with `--hdr-enabled` (from `/proc/<pid>/cmdline`),
+and the session reports:
+
+```text
+15:44:16.067  scan-out layout bgra (rule: sdk=35 re=gles)
+15:44:16.068  scan-out probe: fmt=5  1920x1080 len=8294400 tight=8294400 verdict=Linear
+15:44:16.068  scan-out probe: fmt=43 1920x1080 len=8294400 tight=8294400 verdict=Linear
+15:44:18.740  scan-out layout=bgra ahb=43 hdr=1 formats=6 measured=linear advertised=[linear]
+```
+
+`ahb=43 hdr=1 formats=6` is the whole claim: the pool is allocating the 10-bit
+format, the plane is offering six fourccs (the SDR set plus `XBGR2101010`), and the
+advertisement is still LINEAR because format 43 measured tight.
+
+**HDR reaches the display.** From `dumpsys SurfaceFlinger`, on the `gndrm-scanout`
+layer:
+
+```text
+dataspace=BT2020_PQ (163971072)
+RGBA_1010102                     (the buffer format, twice in the dump)
+```
+
+and the panel's own display processor logged
+`ToneMappingCore::set_default_vals ... actual panel luma usage: 1`. A screenshot at
+this point shows the menu with correct colour — no channel swap, no crushed
+highlights — which is the failure the 10-bit format exists to avoid (§9.6.2's
+`ABGR2101010` vs `ARGB2101010` mix-up produced a blue frame).
+
+**This only works because the blob is rebuilt at read.** The blob used to be built
+in `Device::new`, and `GNDRM_HDR` is set by the launcher *after* `nativeStart`
+returns, while `hdr_output_enabled()` caches its first answer for the session. So
+the plane's format list and the EDID were built from the **previous** session's HDR
+intent: enabling HDR took effect one session late, and the first HDR session after
+SDR ran 8-bit with an SDR EDID. `refresh_session_blobs` is not a tidiness fix; it is
+what makes the feature work at all.
+
+**And the direct route does not engage under HDR — for a mechanical reason.**
+
+```text
+gn-vkshim: proxy swapchain: 1280x720 fmt 44 -> fourcc 0x34325241, 4 images;
+           requested usage=0x12 ... tiling=LINEAR
+gn-vkshim: scanout route: (never leaves composited)
+gndrm-daemon: direct: not engaging — no guest-presented buffer on the plane
+           (commit #43800 fb=4101 ino=28025 guest_inos=6+[27730,28048,28058,28061...] ...)
+```
+
+Over the whole session: `commits=128018 direct=0 fallback=0`. Never engages once.
+
+`fmt 44` is `VK_FORMAT_B8G8R8A8_UNORM` — Hades II presents an **8-bit** swapchain
+even with its HDR setting on (the shim maps it to `ARGB8888`; there is exactly one
+swapchain, so no second 10-bit one exists). gamescope is asked to output 10-bit
+BT2020/PQ, so it must convert 8-bit sRGB into that container. A conversion is a
+shader, so the scan-out buffer is gamescope's own and never the guest's:
+`ino=28025` is not in `guest_inos`.
+
+That is not a regression from this section — nothing here changed gamescope's
+composite decision, and the 10-bit fourcc was advertised on every HDR session before
+too. It is a **structural limit** worth stating plainly: *the direct route requires
+the guest's buffer to be what the plane scans out, and under HDR the guest's 8-bit
+buffer is not.* The shim already accepts a 10-bit swapchain under HDR
+(`swapchain_format_allowed`), so a title that renders 10-bit and presents in the
+output's colourspace could still go direct; a title that hands gamescope 8-bit
+cannot.
+
+So HDR and the route are, today, mutually exclusive in the common case — and the
+cost is the composite E5 already priced: 1.83 pp of 8 cores and 15 points of GPU
+busy at a matched rate (§9.10). HDR sessions pay it.
+
+**Observed, not explained:** SurfaceFlinger logs
+`gatherBufferInfo: Received unknown dataspace from gralloc` once per published
+buffer (36 628 in this session against 38 830 guest submits). It is a warning about
+the *gralloc handle's* dataspace field, which `AHardwareBuffer_allocate` leaves
+unset because `AHardwareBuffer_Desc` has no dataspace field — our path declares the
+dataspace on the transaction instead, and SF has it right (`BT2020_PQ` above). So it
+reads as noise, but this session did not run an SDR arm to compare against, and it
+is 36 k lines of log. Worth a look before it is called harmless.
+
 ---
 
 ## 10. What this does not buy
