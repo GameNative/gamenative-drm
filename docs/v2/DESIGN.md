@@ -2081,7 +2081,7 @@ against 35 fps composited in §9.13.2, both under `LIMIT GPU+HOT` at 95 % GPU an
 91–96 °C. Different sessions and different scenes, so that is two observations, not
 an A/B; the E5-matched cost of the composite remains the number to quote (§9.10).
 
-#### 9.13.4 Ori, HDR on the title screen: the fourcc fix holds, the upscale does not
+#### 9.13.4 Ori, HDR on the title screen: the fourcc fix holds, and the filter was the other gate
 
 Ori and the Will of the Wisps, HDR on, `-W 1920 -H 1080 -w 1280 -h 720` — so the
 guest renders 1280×720 and the output is 1920×1080. It presents **`AB30`, the exact
@@ -2096,16 +2096,11 @@ HDR is live and reaches the panel — `dumpsys SurfaceFlinger` reports the scan-
 layer at `RGBA_1010102` with `dataspace BT2020_PQ (163971072)`, a title-screen
 screenshot is correct, and the session runs at 59.4 fps under the 60 cap.
 
-**But the route is composited: `direct=0`, `dr=composited`, and gamescope's own
-buffer (1920×1080, per the layer's `sourceCrop`) is what the plane scans out.** So
-the fourcc fix was necessary and not sufficient — this is a second, independent
-gate.
-
-It is not the fourcc: the plane lists `AB30`, the session says `formats=7`, and no
-commit was refused (`atomic: refused` → none in the session). Gamescope chose to
-composite before `drm_prepare` was ever asked, which puts the decision in the
-`bNeedsFullComposite` terms at `DRMBackend.cpp:4046-4077` or in `drm_prepare`
-failing client-side.
+**At that point the route was still composited: `direct=0`, `dr=composited`, and
+gamescope's own 1920×1080 buffer (the layer's `sourceCrop`) was what the plane
+scanned out.** So the fourcc fix was necessary and not sufficient — there was a
+second, independent gate. It was not the fourcc: the plane listed `AB30`, the session
+said `formats=7`, and no commit was ever refused (`atomic: refused` → none).
 
 The one variable that separates this session from the two that go direct:
 
@@ -2117,24 +2112,68 @@ Ori (HDR)               1280x720     1920x1080   on    composited
 Hades II (HDR)          1280x720     1920x1080   on    composited (also 8-bit, §9.13.2)
 ```
 
-So the failing cell is **HDR × upscale**: scaling alone works (Hades II SDR), HDR
-alone works (The Witcher 3 at 1:1), the two together do not. `drm_supports_color_mgmt`
-is not the discriminator — it returns `!g_bForceDisableColorMgmt && drm->pPrimaryPlane`,
-true for every session here — and neither the filter
-(`bNeedsCompositeFromFilter` needs `NEAREST`/`PIXEL`; the container is `linear`) nor
-the HDR composite terms (a single HDR10_PQ layer) explain it.
+**That reading was wrong, and the correction is the useful part.** It looked like
+HDR × upscale was the failing cell, so this subsection named the 1:1 relaunch as the
+test that would settle it. The actual cause was found for free when the filter was
+changed on the device and the route engaged without a relaunch:
 
-**Unproven, and the test that would settle it:** relaunch Ori with
-`gamescopeOutputResolution` at 1280×720 so guest and output match. If the route then
-engages, the gate is the scaled `drm_prepare` path under HDR and nothing about the
-formats; if it still composites, the gate is elsewhere in `drm_prepare` and the
-upscale is a coincidence. Not run: it needs the running session killed, and a
-container change is the user's call.
+```text
+18:19:41  gn-vkshim: scanout route: composited -> direct seq=1
+          direct: publish grid=choreographer-deadline period=8259us lead=5781us
+```
 
-**What this does buy:** the fourcc fix is confirmed to work on a second title and a
-second vendor path (Unity/DX11 through DXVK, not just vkd3d), and the HDR picture is
-correct at 720p into a 1080p output — so the remaining gap is orthogonally a scaling
-one, not a colour one.
+**The gate is the scaling filter, not HDR and not the upscale.** A shader filter
+(`FSR`/`NIS`/`SGSR`/`NEAREST`/`PIXEL`) sets `bNeedsFullComposite` whenever scaling
+actually happens — `needsScaling` at `steamcompmgr.cpp:3269` gates
+`useFSRLayer0`/`useNISLayer0`/`useSGSRLayer0`, and `DRMBackend.cpp:4046-4077` turns
+any of them, plus a non-`LINEAR` filter on a non-screen-size layer, into a composite.
+The container had a filter set; setting it to `linear` removed the forced composite
+and the plane took the guest's buffer. HDR was never involved — which is why the
+Witcher 3 arm went direct at 1:1 (the filter was inert there) and misled the earlier
+reading.
+
+**HDR, upscale and the route all hold at once.** After the change:
+
+```text
+scan-out layer:  sourceCrop=[0 0 1280 720]  dataspace=BT2020_PQ (163971072)
+                 displayFrame=[0 0 1080 1920]
+```
+
+The plane is scanning the guest's **1280×720 10-bit** buffer and SurfaceFlinger is
+scaling it to 1080p — so the upscale moved from gamescope's composite shader to the
+display compositor, with the HDR dataspace intact.
+
+30 s of steady state:
+
+```text
+acquires 3030   direct 3030   fallback 0   discarded 0
+slot_waits 0    park_timeouts 0    superseded 0
+```
+
+Every frame direct, and every counter that indicates trouble is zero — including the
+1:1 pairing defect of §13.5, which does not appear at this frame rate.
+
+**The cost of the composite, visible in the overlay with no instrument attached:**
+
+```text
+              composited (16:24)     direct (18:27)
+FPS           59.4                   60.5
+GPU           65 %                   55 %
+GPU temp      61 °C                  49 °C
+CPU / GPU clk 4.32 / 3.53 GHz        1.02 / 0.96 GHz
+LIMIT         CAP                    --
+```
+
+Twelve degrees and 10 points of GPU on a **title screen**, and the clocks fell by
+more than 4× because the GPU stopped being the bottleneck. That is not a matched
+A/B — different moments, and the earlier one carried a cap-limited 59.4 — so it does
+not replace §9.10's numbers. It does show the direction is large enough to see
+without a harness, which is the one claim the matched measurement could not make
+(it measured CPU and GPU-busy, not watts).
+
+**What the fourcc fix still bought:** Ori presents `AB30` and would have composited
+on format alone if the plane had not listed it, even with the filter off. The two
+gates are independent, and both had to be open.
 
 **Observed, not explained:** SurfaceFlinger logs
 `gatherBufferInfo: Received unknown dataspace from gralloc` once per published
