@@ -70,8 +70,9 @@ use jni::signature::{Primitive, ReturnType};
 use gndrm_daemon::diag;
 use gndrm_daemon::server;
 use gndrm_daemon::{
-    reset_hdr_output_cache, reset_scanout_layout, reset_scanout_pool_layouts, reset_verbose_logging,
-    select_scanout_layout, select_scanout_pool_layouts, Device, FrameCap, NullPresenter, PanelDesc,
+    reset_hdr_output_cache, reset_modifier_family, reset_scanout_layout,
+    reset_scanout_pool_layouts, reset_verbose_logging, select_modifier_family, select_scanout_layout,
+    select_scanout_pool_layouts, Device, FrameCap, NullPresenter, PanelDesc,
 };
 use gndrm_uapi::wire::LsfgConfig;
 
@@ -1027,7 +1028,14 @@ fn start(
     layout::reset();
     reset_scanout_layout();
     reset_scanout_pool_layouts();
+    reset_modifier_family();
     select_scanout_layout(layout::session_layout());
+    // The plane may name a compressed modifier only where this stack knows the
+    // vendor's mode word, which is Qualcomm's UBWC and nothing else. The probe
+    // below measures *that* the pool's buffer is compressed; this says *whose*
+    // layout it is, and the two answers together decide both what the plane
+    // promises and whether the pool is allowed to keep a compressed allocation.
+    select_modifier_family(layout::modifier_family());
     // First JNI entry point to run: capture the VM so the scan-out thread can
     // push the booting-splash event when the game's window is reported.
     cache_java_vm(env);

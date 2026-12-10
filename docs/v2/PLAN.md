@@ -748,28 +748,36 @@ linearly inside a UBWC allocation. That is precisely the §9.12 failure mode, an
 `allocate_ahb` forces linear in the first place. So the decision has to key on the
 **measured verdict**, not on a refusal.
 
-**Steps.**
+**Steps, and the one reordering the work forced.**
 
-1. **Measure the ceiling first, before changing anything.** One session with both knobs
-   moved together: the pool allowed to stay compressed (skip the `NO_OVERLAY` retry) and
-   the export emulation on the AHB path (`GNDRM_EXPORT_AHB=1`). Read: does the direct route
-   still engage, is the picture correct, does the probe report `Compressed`, and does the
-   panel's bandwidth/power move. If the picture is wrong, (B) is dead and E7 collapses into
-   step 3 alone.
-2. **Make the route a function of the verdict, not of a refusal.** `PoolVerdict::Compressed`
-   → AHB import; `Linear` → the explicit-`LINEAR` dma-buf path that works today. Keep the
-   failure fallback as it is.
-3. **Stop advertising a family that is not the device's.** `modifiers_for` gains the
-   device's vendor (`ro.board.platform` / `ro.hardware`, read in `gndrm-android` beside the
-   existing `ro.build.version.sdk` read in `layout.rs`) and answers `LINEAR` alone when the
-   vendor is unknown. `LINEAR` is never removed from the list: a list without it makes the
-   export emulation decline the create outright.
-4. **Census, on the existing one-shot line.** The family, the verdict, the export route, and
-   the AHB's allocation length — so the next reader can tell "linear because the pool chose
-   it" from "linear because we forced it".
-5. **Document the families we cannot name.** Samsung and MediaTek tiles get constants
-   because they are single numbers and the cost is four lines; AFBC gets a comment saying
-   why it has none. Shipping a guessed AFBC mode is worse than shipping nothing.
+1. **Measure first — impossible as written, and the plan said so wrongly.** The measurement
+   was meant to run with `GNDRM_EXPORT_AHB=1` and the pool's linear retry skipped, before any
+   code changed. There was no way to skip the retry: `allocate_ahb` forced a linear
+   allocation unconditionally, so a session could not hold a compressed pool buffer at all.
+   The mechanism has to exist before the arm can be measured, so steps 2–4 were built first
+   and the measurement closes the step. **Not yet run** — it needs a payload repack and an
+   APK build, because the pool lives in the daemon (`jniLibs`) and the image create lives in
+   the shim (payload).
+2. **DONE. The route is a function of the verdict, not of a refusal.**
+   `ScanoutAllocResp.pool` carries `SCANOUT_POOL_{UNKNOWN,LINEAR,COMPRESSED}` in the reply's
+   spare byte — offset 20 of the 24-byte frame, so no message changed length, and zero means
+   *unknown* rather than linear so an out-of-step pair keeps the old behaviour.
+   `try_create_image` takes the AHB route when the buffer came back compressed, and declining
+   the export (rather than importing it as linear rows) when no handle came with it.
+3. **DONE, both halves.** `modifiers_for` gained the vendor gate:
+   `modifier_family_from_props(ro.hardware, ro.board.platform)` → `Qualcomm` only for `qcom`
+   / `msm…` / `sm…`, `Other` otherwise *including when both are empty*, so a new family needs
+   no entry to be safe. And `allocate_ahb` keeps a compressed allocation only when
+   `advertises_compressed(format)` — the plane's promise and the pool's contents are now the
+   same decision, read from two sides.
+4. **DONE.** The one-shot line gained `vendor=`, and the first kept-compressed allocation
+   prints `asc: pool format N WxH kept compressed (len=…)` ungated — a session where the
+   answer is not what the plane promised has to say so without a log variable.
+5. **Revised: no constants are added.** The plan said Samsung and MediaTek tiles would get
+   constants because they are single numbers. Under (B) nothing may *produce* them — the ICD
+   imports the buffer and the driver knows its own layout — so a constant would be vocabulary
+   without a producer, plus a test pinning our own arithmetic. The families are documented in
+   `DESIGN.md` §9.15 instead, and AFBC is documented as the reason the design is (B).
 
 **Gate.** On the UBWC device: the probe reports `Compressed`, the route engages, the
 presented rate is unchanged, the picture is correct, and the panel's measured
@@ -779,10 +787,10 @@ faster, and saying so is the deliverable.
 
 **Risk, named before the run.**
 
-* `slot_signature` (`proxy.rs:931`) returns `(0, 0, [0; 4])` for any slot whose modifier is
-  not LINEAR. On a compressed route the always-on present trace reads as "the guest wrote
-  nothing", which is a false fault of exactly the kind §9.14 was deleted for. It must gain
-  the route before the route changes, or the trace is untrustworthy in the arm that matters.
+* `slot_signature` (`proxy.rs:931`) returned `(0, 0, [0; 4])` for any slot whose modifier is
+  not LINEAR, which on a compressed buffer reads as "the guest wrote nothing". **Fixed before
+  the route changed**: it returns `Option` now and the trace prints `sig=n/a`, and it gates on
+  `scanout::pool_is_compressed()` as well as the modifier.
 * SurfaceFlinger must accept a compressed AHB it did not allocate. It does so for every app
   on the device, so the risk is low — but "low" is not "measured", and this is a
   whole-session arm, not a per-frame fallback.

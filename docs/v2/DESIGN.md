@@ -2344,6 +2344,78 @@ across the workspace.
 
 ---
 
+### 9.15 Compression: the plane promises a layout, the ICD decides one
+
+The route has been optimised for CPU wakeups and present pacing and has never asked for a
+byte. A scan-out buffer is written by whoever renders into it and read by the display on
+every frame, and that is the traffic every vendor's compression exists for. On this stack it
+was also impossible by construction: the pool forced a linear allocation whenever gralloc
+returned anything else.
+
+**Why the table cannot simply grow.** A DRM modifier is not a family name, it is the vendor's
+exact mode word. Arm's is `fourcc_mod_code(ARM, (type << 52) | mode)` and its AFBC `mode` is a
+13-bit field — block size `16x16`/`32x8`/`64x4`/`32x8_64x4` plus `YTR`, `SPLIT`, `SPARSE`,
+`CBR`, `TILED`, `SC`, `DB`, `BCH`, `USM` — so there is no "AFBC modifier" to copy: there are up
+to 8 192, and which one a device uses is gralloc's decision. Samsung's and MediaTek's *are*
+single numbers, which makes those two writable down and AFBC not. And nothing can read the
+choice back: `AHardwareBuffer_Desc` has no modifier field, `AHardwareBuffer_describe` returns
+a stride, and `vkGetAndroidHardwareBufferPropertiesANDROID` returns a format, an external
+format and an allocation size. A per-vendor table is therefore not merely laborious — nothing
+on the platform can confirm an entry is right, and a wrong entry produces wrong pixels rather
+than a refusal, which is §9.12 again.
+
+**So the layout is delegated instead of named.** The shim already holds an `AHardwareBuffer*`
+for every pool buffer (`asc.rs` sends the handle; `ScanoutBuf.ahb` is the reference), and it
+already had an import path that takes one — `create_ahb_backed`, which asks the driver
+`vkGetAndroidHardwareBufferPropertiesANDROID` and lets it create the image. Whatever gralloc
+produced is what the driver writes and what the panel reads. Nothing is named, so nothing can
+be named wrongly, and the answer is vendor-neutral by construction rather than by table.
+
+**What that costs, and what it needed.**
+
+* **The route was chosen by failure, not by fact.** `try_create_image` tried the dma-buf route
+  first and switched to the AHB one when that *failed*. A compressed buffer does not fail:
+  the explicit-`LINEAR` create succeeds, describes a tiled allocation as tight rows, and the
+  driver writes into it wrongly and silently. The route is now chosen by the buffer's
+  measured layout, per buffer, before any create is attempted.
+* **The measurement has to reach the shim.** The daemon is the process that allocated and
+  measured; the shim is the process that has to act. `ScanoutAllocResp` gained one byte —
+  `pool`, one of `SCANOUT_POOL_{UNKNOWN,LINEAR,COMPRESSED}` — encoded at offset 20 of the
+  existing 24-byte reply, so no message changed length. A daemon that predates the field
+  leaves it zero, and **zero means unknown rather than linear**: an unknown verdict licenses
+  no new route, so an out-of-step pair behaves exactly as it did before.
+* **The promise and the pool move together.** `allocate_ahb` no longer forces a linear
+  allocation unconditionally. It keeps what gralloc gave only when
+  `advertises_compressed(format)` is true — i.e. only when the plane's own modifier list names
+  a compressed layout for that format. The two halves cannot disagree: an advertised LINEAR
+  implies a linear pool (forced if need be), and an advertised UBWC implies a compressed one.
+* **Only the vendor that owns the word may be named.** `modifiers_for` gained a second gate
+  beside the measurement: `modifier_family()`. It is `Qualcomm` when `ro.hardware` says
+  `qcom` (or `ro.board.platform` says `msm…`/`sm…`), and `Other` otherwise — including when
+  neither property is set, so a new SoC family needs no entry here to be safe. On `Other` the
+  plane advertises LINEAR alone and the pool forces a linear allocation, which is the
+  conservative pair rather than a guess. The classification itself
+  (`modifier_family_from_props`) is Android-free and unit-tested on the host; `gndrm-android`
+  only reads the two properties.
+* **A one-byte lie in the diagnostics had to be removed.** `slot_signature` maps a pool slot
+  on the CPU and reads it row by row; on a compressed buffer that reads metadata as pixels and
+  reports "every pixel is transparent", which is a false fault of exactly the kind §9.14 was
+  deleted for. It now returns `None` and the trace prints `sig=n/a`, which is different from a
+  signature of zero.
+
+**Where the compression actually pays**, stated before measuring so the result cannot be
+reinterpreted: on the *composited* path, where gamescope renders into the pool image and
+SurfaceFlinger reads it back to upscale. On the 1:1 direct path the panel scans out the
+guest's own swapchain buffer, whose layout this stack does not choose — so no change there is
+expected, and a null there is not a failure.
+
+**What was deliberately not added.** No AFBC mode table, no Samsung or MediaTek constant. Under
+this design no code path needs to name them: the ICD imports the buffer and the driver knows
+its own layout. Writing down a constant that nothing may produce would be vocabulary without a
+producer, and a test would only pin our own arithmetic.
+
+---
+
 ## 10. What this does not buy
 
 - **Not watts.** A 9-point CPU change on this stack produced *no* measurable watt

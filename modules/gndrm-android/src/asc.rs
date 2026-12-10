@@ -72,7 +72,7 @@ use gndrm_daemon::pace::DirectFrame;
 use gndrm_uapi::wire::{
     scanout_ahb_format, BufferReleased, FrameAcquired, FrameCapSubscribe, LsfgConfig, PresentMark,
     PresentRequest, ScanoutAllocReq, ScanoutAllocResp, CAP_FRAME_CAP, CAP_PRESENT_ID,
-    CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE,
+    CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE, SCANOUT_POOL_COMPRESSED, SCANOUT_POOL_LINEAR,
 };
 
 use crate::ffi;
@@ -1308,6 +1308,11 @@ struct PoolBuf {
     ahb: *mut ffi::AHardwareBuffer,
     ctx: *mut ReleaseCtx,
     stride: u32,
+    /// This buffer's layout, one of the `SCANOUT_POOL_*` constants, carried so
+    /// the reply can state it. Measured on the buffer itself rather than taken
+    /// from the session's probe: the probe is a prediction about the next
+    /// allocation, and this is the allocation.
+    pool: u8,
 }
 
 /// A buffer taken out of the pool to be released: its `AHardwareBuffer`
@@ -1569,6 +1574,7 @@ impl ScanoutPool {
                 ahb,
                 ctx,
                 stride: buffer.stride,
+                pool: pool_kind(width, height, buffer.size),
             },
             latched,
             cold,
@@ -1721,6 +1727,7 @@ impl ForeignSlot {
             ahb: c.ahb,
             ctx: self.ctx,
             stride: c.stride,
+            pool: SCANOUT_POOL_LINEAR,
         })
     }
 }
@@ -4316,11 +4323,11 @@ pub fn serve_scanout(
                             }
                             handed_ahb = payload.ahb;
                             break (
-                                ScanoutAllocResp {
-                                    ret: 0,
-                                    ino: buffer.ino,
-                                    stride: buffer.stride,
-                                },
+                                ScanoutAllocResp::served(
+                                    buffer.ino,
+                                    buffer.stride,
+                                    pool_kind(width, height, buffer.size),
+                                ),
                                 Some(buffer.fd),
                                 true,
                                 false,
@@ -4364,11 +4371,11 @@ pub fn serve_scanout(
                     }
                     handed_ahb = warm.ahb;
                     break (
-                        ScanoutAllocResp {
-                            ret: 0,
-                            ino: warm.buffer.ino,
-                            stride: warm.buffer.stride,
-                        },
+                        ScanoutAllocResp::served(
+                            warm.buffer.ino,
+                            warm.buffer.stride,
+                            pool_kind(width, height, warm.buffer.size),
+                        ),
                         Some(warm.buffer.fd),
                         true,
                         true,
@@ -4423,11 +4430,11 @@ pub fn serve_scanout(
                             }
                             handed_ahb = ahb;
                             break (
-                                ScanoutAllocResp {
-                                    ret: 0,
-                                    ino: buffer.ino,
-                                    stride: buffer.stride,
-                                },
+                                ScanoutAllocResp::served(
+                                    buffer.ino,
+                                    buffer.stride,
+                                    pool_kind(width, height, buffer.size),
+                                ),
                                 Some(buffer.fd),
                                 true,
                                 true,
@@ -4548,19 +4555,11 @@ fn serve_lookup(fd: RawFd, req: ScanoutAllocReq, pool: &Arc<TrackedMutex<Scanout
     let dup = found.and_then(|b| api.and_then(|api| dup_scanout_fd(&api, b.ahb)));
     let (resp, fd_out) = match (found, dup) {
         (Some(b), Some((dfd, dino, _))) => (
-            ScanoutAllocResp {
-                ret: 0,
-                ino: dino,
-                stride: b.stride,
-            },
+            ScanoutAllocResp::served(dino, b.stride, b.pool),
             Some(dfd),
         ),
         _ => (
-            ScanoutAllocResp {
-                ret: -libc::ENOENT,
-                ino,
-                stride: 0,
-            },
+            ScanoutAllocResp::refused(-libc::ENOENT),
             None,
         ),
     };
@@ -4850,9 +4849,24 @@ fn served_ahb_format(wire_format: u32) -> u32 {
 /// it happened at all, and the line must never appear per frame.
 static POOL_LAYOUT_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// One line the first time a compressed allocation is kept rather than forced
+/// linear. Ungated: whether the pool holds a compressed buffer decides which
+/// import route the shim takes, so a session where the answer is not what the
+/// plane promised has to say so without anyone having set a log variable.
+static POOL_COMPRESSED_LOGGED: AtomicBool = AtomicBool::new(false);
+
 /// Whether `len` bytes is a linear allocation of `width`x`height`.
 fn is_linear(width: u32, height: u32, len: u64) -> bool {
     gndrm_daemon::scanout::is_linear_len(width, height, len)
+}
+
+/// `len` as one of the `SCANOUT_POOL_*` constants, for the reply.
+fn pool_kind(width: u32, height: u32, len: u64) -> u8 {
+    if is_linear(width, height, len) {
+        SCANOUT_POOL_LINEAR
+    } else {
+        SCANOUT_POOL_COMPRESSED
+    }
 }
 
 /// Drop the reference and the descriptor of a buffer this call owns and never
@@ -4914,6 +4928,27 @@ pub(crate) fn allocate_ahb(
     let (buffer, ahb) =
         allocate_ahb_with(api, width, height, ahb_format, ffi::SCANOUT_POOL_USAGE)?;
     if is_linear(width, height, buffer.size) {
+        return Ok((buffer, ahb));
+    }
+    // gralloc gave a compressed layout. Whether the pool may *keep* it is the
+    // plane's question, not gralloc's: the two answers have to agree, because the
+    // plane's advertisement is a promise about this buffer. Where the plane names
+    // a compressed modifier for the format, the buffer stays as it is and the
+    // shim imports it as an `AHardwareBuffer` — the only importer that asks
+    // gralloc for the layout. Where it does not, forcing a linear allocation is
+    // what keeps the promise true, and it is what the pool did unconditionally
+    // before there was a compressed arm at all.
+    let keep = gndrm_daemon::advertises_compressed(ahb_format);
+    if keep {
+        if !POOL_COMPRESSED_LOGGED.swap(true, Ordering::Relaxed) {
+            log_always!(
+                "{}",
+                format_args!(
+                    "asc: pool format {ahb_format} {width}x{height} kept compressed (len={}); the plane advertises a compressed modifier for it",
+                    buffer.size
+                )
+            );
+        }
         return Ok((buffer, ahb));
     }
     release_scanout(&buffer, ahb);

@@ -609,16 +609,40 @@ pub unsafe fn try_create_image(
     }
     let route = DMABUF_IMPORT.load(Ordering::Relaxed);
     let (w, h) = (ci.extent.width, ci.extent.height);
-    let buf = if route == DMABUF_WORKS {
-        None
-    } else {
-        crate::scanout::allocate_ahb(w, h)
-    }
-    .or_else(|| crate::scanout::allocate(w, h));
+    // The `AHardwareBuffer` handle is asked for on every allocation now, not only
+    // once the dma-buf route has failed. It used to be skipped while that route
+    // was proven, because the handle was only ever needed for the fallback — but
+    // whether it is needed depends on the buffer's *layout*, and that arrives
+    // with the reply, after the request that would have asked for it. The cost
+    // is one handle transfer per pool allocation (three buffers, reused), not per
+    // frame, and the alternative is a compressed buffer that cannot be imported
+    // at all on a process where the dma-buf route happens to work.
+    let buf = crate::scanout::allocate_ahb(w, h).or_else(|| crate::scanout::allocate(w, h));
     let Some(buf) = buf else {
         crate::logf!("export-emu: pool allocation {w}x{h} refused; driver create");
         return None;
     };
+    // A compressed pool buffer cannot take the dma-buf route, whatever the
+    // process-wide verdict says: the explicit-LINEAR create below describes the
+    // allocation as tight rows, the driver accepts it, and every write lands in
+    // the wrong place — §9.12's failure, silent and total. Only the
+    // `AHardwareBuffer` import asks gralloc for the layout, so a compressed
+    // buffer goes there and nowhere else. The verdict is per buffer, so it is
+    // deliberately not folded into `DMABUF_IMPORT`: a linear buffer in the same
+    // process keeps the route that is already proven.
+    let compressed = buf.compressed;
+    if compressed && buf.ahb.is_null() {
+        // No `AHardwareBuffer` means no importer that could be right. Handing
+        // the buffer back leaves the client creating its own image, which costs
+        // the export (and therefore the direct route) but never shows wrong
+        // pixels — the same bargain the driver-refusal path makes.
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            crate::logf!("export-emu: pool buffer ino={} is compressed and no AHardwareBuffer came with it; declining the export rather than importing it as linear rows", buf.ino);
+        }
+        close_fd(buf.fd);
+        return None;
+    }
     let fl = unsafe { find_in(ci.pNext, STYPE_IMAGE_FORMAT_LIST_CREATE_INFO) }
         as *const ImageFormatListCreateInfo;
     let fl_copy = if fl.is_null() {
@@ -635,7 +659,7 @@ pub unsafe fn try_create_image(
         .as_ref()
         .map_or(ptr::null(), |f| f as *const _ as *const c_void);
     let mut refused = None;
-    if route != DMABUF_REFUSED {
+    if route != DMABUF_REFUSED && !compressed {
         match unsafe { create_dmabuf_backed(gd, ci, &buf, fl_ptr, alloc) } {
             Ok((image, mem, linear_tiling)) => {
                 DMABUF_IMPORT.store(DMABUF_WORKS, Ordering::Relaxed);
@@ -678,7 +702,16 @@ pub unsafe fn try_create_image(
     match res {
         Ok((image, mem)) => {
             unsafe { *out = image };
-            log_image(ci, &buf, image, "ahb");
+            log_image(
+                ci,
+                &buf,
+                image,
+                if compressed {
+                    "ahb-compressed"
+                } else {
+                    "ahb"
+                },
+            );
             register_image(EmuImage {
                 image,
                 fd: buf.fd,

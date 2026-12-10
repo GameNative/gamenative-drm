@@ -259,10 +259,27 @@ mod device {
     pub(crate) fn reset() {
         *DECISION.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+
+    /// The device's SoC family, read once per process.
+    ///
+    /// The classification itself is [`gndrm_daemon::modifier_family_from_props`]
+    /// — Android-free and unit-tested on the host — so this is only the property
+    /// read. `ro.hardware` is the vendor string; `ro.board.platform` is the SoC
+    /// codename and is passed as a fallback, which is why `modifier_family_from_props`
+    /// accepts either.
+    pub(crate) fn modifier_family() -> gndrm_daemon::ModifierFamily {
+        static FAMILY: OnceLock<gndrm_daemon::ModifierFamily> = OnceLock::new();
+        *FAMILY.get_or_init(|| {
+            gndrm_daemon::modifier_family_from_props(
+                &property("ro.hardware"),
+                &property("ro.board.platform"),
+            )
+        })
+    }
 }
 
 #[cfg(target_os = "android")]
-pub(crate) use device::{reset, session_layout};
+pub(crate) use device::{modifier_family, reset, session_layout};
 
 #[cfg(test)]
 mod tests {

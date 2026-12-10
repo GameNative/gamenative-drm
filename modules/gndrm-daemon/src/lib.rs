@@ -2200,10 +2200,11 @@ impl Device {
                 format!(
                     "{}",
                     format_args!(
-                        "gndrm-daemon: scan-out layout={} ahb={ahb_format} hdr={} formats={} measured={measured} advertised=[{advertised}]",
+                        "gndrm-daemon: scan-out layout={} ahb={ahb_format} hdr={} formats={} vendor={} measured={measured} advertised=[{advertised}]",
                         layout.as_env_value(),
                         u8::from(hdr),
                         formats.len(),
+                        modifier_family().name(),
                     )
                 )
             });
@@ -3079,20 +3080,113 @@ fn in_formats_blob_data(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
 fn modifiers_for(ahb_format: u32) -> &'static [u64] {
     static LINEAR_ONLY: [u64; 1] = [DRM_FORMAT_MOD_LINEAR];
     static LINEAR_AND_UBWC: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED];
-    // A measurement can **narrow** the table, never widen it. "Measured tight" is
-    // always safe to act on — LINEAR alone is precisely what a tight buffer is,
-    // and it is the answer that lets a client allocate a buffer the pool can own.
-    // "Measured compressed" is not: the only compressed modifier this stack can
-    // name is Qualcomm's, so on another vendor's gralloc the honest response is
-    // to make the pool allocate linearly rather than to promise a layout whose
-    // number we do not know. Until that is done, the table stands.
+    // Two gates, and both have to hold before a compressed modifier is named.
+    //
+    // **The measurement.** "Measured tight" is always safe to act on — LINEAR
+    // alone is precisely what a tight buffer is, and it is the answer that lets a
+    // client allocate a buffer the pool can own. "Measured compressed" only says
+    // the pool holds *some* compressed layout; it does not say whose.
+    //
+    // **The vendor.** A compressed modifier is a vendor's exact mode word, not a
+    // family name, so the measurement cannot supply it: `AHardwareBuffer_Desc`
+    // carries no modifier and no Android API reports one back. This stack can
+    // name exactly one family — Qualcomm's UBWC — and only on a Qualcomm SoC is
+    // that the family in use. On anything else the plane keeps LINEAR alone, and
+    // the pool is made to allocate linearly (see `advertises_compressed`), which
+    // is the honest pair: a linear buffer and a linear promise.
     if scanout_pool_verdict(ahb_format) == Some(PoolVerdict::Linear) {
         return &LINEAR_ONLY;
     }
     match ahb_format {
-        SCANOUT_FORMAT_RGBA_8888 => &LINEAR_AND_UBWC,
+        SCANOUT_FORMAT_RGBA_8888 if modifier_family() == ModifierFamily::Qualcomm => {
+            &LINEAR_AND_UBWC
+        }
         _ => &LINEAR_ONLY,
     }
+}
+
+/// Whether the plane promises a compressed layout for `ahb_format` this session.
+///
+/// This is the pool's licence to keep what gralloc hands it: a pool buffer may
+/// stay compressed only when the plane has said so, because the plane's promise
+/// and the pool's contents are the same fact from two sides. Where the answer is
+/// false the pool forces a linear allocation, exactly as it did before there was
+/// a compressed arm at all.
+#[must_use]
+pub fn advertises_compressed(ahb_format: u32) -> bool {
+    modifiers_for(ahb_format).len() > 1
+}
+
+/// The SoC family whose compressed layout this stack can name.
+///
+/// Defaults to [`ModifierFamily::Other`], which names nothing and forces the pool
+/// linear: a family we cannot name is a layout we cannot promise. `gndrm-android`
+/// sets it from the device's own properties at session start, beside the SDK
+/// level and render engine the layout rule reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierFamily {
+    /// Qualcomm, whose `DRM_FORMAT_MOD_QCOM_COMPRESSED` (UBWC) this stack knows.
+    Qualcomm,
+    /// Every other SoC: Arm's AFBC, Samsung's SBWC, MediaTek's tiles. Their
+    /// layouts exist and gralloc will still produce them; what is missing is a
+    /// *name* — an AFBC modifier is a 13-bit block-size-and-feature word that no
+    /// API reports — so the plane cannot promise one and the pool does not keep
+    /// one. The buffers themselves are still handled correctly, because the ICD
+    /// imports them as `AHardwareBuffer`s and lets the driver decide the layout;
+    /// naming is what is unnecessary there, not support.
+    Other,
+}
+
+impl ModifierFamily {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Qualcomm => "qualcomm",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The family from the device's `ro.hardware` and `ro.board.platform`.
+///
+/// Only the Qualcomm answer matters: everything else — including a device that
+/// reports neither property — takes the conservative branch, so a new SoC family
+/// needs no entry here to be safe. `qcom` is `ro.hardware` on every Qualcomm
+/// Android build; `ro.board.platform` is the SoC codename (`sun`, `kalama`, …)
+/// and is matched too because a few builds carry the vendor only there.
+#[must_use]
+pub fn modifier_family_from_props(hardware: &str, platform: &str) -> ModifierFamily {
+    let qcom = |s: &str| s.eq_ignore_ascii_case("qcom") || s.starts_with("msm") || s.starts_with("sm");
+    if qcom(hardware) || qcom(platform) {
+        return ModifierFamily::Qualcomm;
+    }
+    // `ro.board.platform` on Qualcomm devices is the SoC codename rather than a
+    // vendor string, and the codenames do not follow the `sm` prefix (`sun` is
+    // SM8750). `ro.hardware` is authoritative when present; when it is not, the
+    // caller passes an empty string and we stay conservative.
+    ModifierFamily::Other
+}
+
+static MODIFIER_FAMILY: Mutex<ModifierFamily> = Mutex::new(ModifierFamily::Other);
+
+/// Record the device's SoC family for this session.
+pub fn select_modifier_family(family: ModifierFamily) {
+    *MODIFIER_FAMILY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = family;
+}
+
+/// Drop the recorded family; the next session reads its own device's.
+pub fn reset_modifier_family() {
+    select_modifier_family(ModifierFamily::Other);
+}
+
+/// The family recorded for this session.
+#[must_use]
+pub fn modifier_family() -> ModifierFamily {
+    *MODIFIER_FAMILY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The measured verdict by name, for the scan-out line.
@@ -3347,6 +3441,10 @@ mod tests {
         use gndrm_uapi::wire::{SCANOUT_FORMAT_BGRA_8888, SCANOUT_FORMAT_R10G10B10A2_UNORM};
         let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         reset_scanout_pool_layouts();
+        // On the device these answers were measured on — a Qualcomm SoC — the
+        // compressed arm is nameable. The family is a separate gate and has its
+        // own test below.
+        select_modifier_family(ModifierFamily::Qualcomm);
 
         // Measured with tools/check-ahb-layout.c at the pool's own usage set: a
         // BGRA and a 10-bit buffer come back tight linear, an RGBA one carries
@@ -3382,6 +3480,81 @@ mod tests {
             SCANOUT_FORMAT_R10G10B10A2_UNORM,
         ] {
             assert!(modifiers_for(format).contains(&DRM_FORMAT_MOD_LINEAR));
+        }
+        reset_modifier_family();
+    }
+
+    /// The measurement says the pool holds *a* compressed layout; only the
+    /// vendor says whose. The plane names a compressed modifier on a Qualcomm
+    /// SoC and on nothing else, and `advertises_compressed` is what makes the
+    /// pool keep the buffer instead of forcing a linear one — so the two answers
+    /// have to move together or the plane promises a layout the pool does not
+    /// hold.
+    #[test]
+    fn a_compressed_modifier_is_named_only_on_the_vendor_that_owns_it() {
+        use gndrm_uapi::wire::SCANOUT_FORMAT_RGBA_8888;
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_scanout_pool_layouts();
+        // Measured compressed, which is the interesting arm: the pool would hand
+        // out an RGBA buffer with 61 440 auxiliary bytes at 1080p.
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Compressed)]);
+
+        select_modifier_family(ModifierFamily::Qualcomm);
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "UBWC is the layout a Qualcomm gralloc produces, so naming it is honest"
+        );
+        assert!(advertises_compressed(SCANOUT_FORMAT_RGBA_8888));
+
+        // The same measurement on another SoC: the layout is just as compressed,
+        // but its modifier is a vendor word this stack cannot write down, so the
+        // plane keeps LINEAR alone and the pool is made to allocate linearly.
+        select_modifier_family(ModifierFamily::Other);
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an unnamed family is a promised layout we would be guessing at"
+        );
+        assert!(!advertises_compressed(SCANOUT_FORMAT_RGBA_8888));
+
+        // A tight measurement narrows whichever family is in force.
+        select_modifier_family(ModifierFamily::Qualcomm);
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Linear)]);
+        assert_eq!(modifiers_for(SCANOUT_FORMAT_RGBA_8888), [DRM_FORMAT_MOD_LINEAR]);
+        assert!(!advertises_compressed(SCANOUT_FORMAT_RGBA_8888));
+
+        reset_scanout_pool_layouts();
+        reset_modifier_family();
+    }
+
+    /// `ro.hardware` is the authoritative vendor string and `ro.board.platform`
+    /// the SoC codename; only Qualcomm is recognised, and everything else —
+    /// including a device that reports neither — takes the conservative branch,
+    /// so a new SoC family needs no entry to be safe.
+    #[test]
+    fn the_soc_family_is_recognised_from_its_own_properties() {
+        use ModifierFamily::{Other, Qualcomm};
+        let cases = [
+            ("qcom", "sun", Qualcomm),
+            ("qcom", "", Qualcomm),
+            ("", "msm8996", Qualcomm),
+            ("", "sm8750", Qualcomm),
+            ("qcom", "kalama", Qualcomm),
+            // A codename is not a vendor string: `sun` is SM8750 and would be
+            // `Other` on its own, which is why `ro.hardware` is read first.
+            ("", "sun", Other),
+            ("exynos", "exynos990", Other),
+            ("mt6877", "mt6877", Other),
+            ("", "", Other),
+            ("QCOM", "SUN", Qualcomm),
+        ];
+        for (hardware, platform, want) in cases {
+            assert_eq!(
+                modifier_family_from_props(hardware, platform),
+                want,
+                "ro.hardware={hardware:?} ro.board.platform={platform:?}"
+            );
         }
     }
 
@@ -3422,11 +3595,14 @@ mod tests {
     /// this device, and LINEAR alone is exactly what a tight buffer is. Widening
     /// is deliberately not attempted — the only compressed modifier this stack can
     /// name is Qualcomm's, so a device that compresses in some other vendor's
-    /// layout proves the table wrong without saying what to write instead.
+    /// layout proves the table wrong without saying what to write instead. That
+    /// is what the family gate below is: a measurement may not *widen* past
+    /// LINEAR on a device whose compressed modifier this stack cannot write down.
     #[test]
     fn a_tight_measurement_narrows_the_advertisement_to_linear() {
         use gndrm_uapi::wire::SCANOUT_FORMAT_BGRA_8888;
         let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        select_modifier_family(ModifierFamily::Qualcomm);
 
         select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Compressed)]);
         assert_eq!(
@@ -3451,6 +3627,7 @@ mod tests {
             "no measurement means the compiled-in table decides"
         );
         assert_eq!(modifiers_for(SCANOUT_FORMAT_BGRA_8888), [DRM_FORMAT_MOD_LINEAR]);
+        reset_modifier_family();
     }
 
     /// A ten-bit pool format the allocator refuses keeps the session in SDR.

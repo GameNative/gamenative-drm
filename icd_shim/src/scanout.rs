@@ -19,6 +19,7 @@
 use gndrm_uapi::wire::{
     scanout_ahb_format, FrameCapNote, FrameCapSubscribe, LsfgConfig, ScanoutAllocReq,
     BufferReleased, PresentRequest, RouteNote, ScanoutAllocResp, ScanoutLayout, VsyncNote,
+    SCANOUT_POOL_COMPRESSED,
     CAP_FRAME_CAP, CAP_PRESENT_ID, CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE, FPS_UNCAPPED,
     ROUTE_COMPOSITED, ROUTE_DIRECT, SCANOUT_LAYOUT_ENV, SCANOUT_REQ_AHB_HANDLE,
 };
@@ -45,6 +46,31 @@ pub struct ScanoutBuf {
     /// asked for ([`allocate_ahb`]); null otherwise. The caller releases it
     /// with [`ahb_release`].
     pub ahb: *mut c_void,
+    /// Whether gralloc gave this buffer a compressed layout, as the daemon
+    /// measured it.
+    ///
+    /// The shim needs this because it is the one that decides *how* to create an
+    /// image over the buffer, and the two ways are not interchangeable: a dma-buf
+    /// import with an explicit LINEAR modifier describes a compressed allocation
+    /// as if it were rows of pixels, which the driver accepts and then writes
+    /// wrongly. Only the `AHardwareBuffer` import asks gralloc for the layout.
+    /// `false` for a daemon that predates the field ([`SCANOUT_POOL_UNKNOWN`]),
+    /// which keeps the old behaviour because an unknown verdict licenses nothing.
+    pub compressed: bool,
+}
+
+/// Whether any pool buffer this process has received was compressed.
+///
+/// A linear read of a compressed buffer returns metadata and tiling as if it
+/// were pixels, so anything in this process that maps a pool buffer directly has
+/// to know. There is one such reader — the X11 present trace's content signature
+/// — and this is what tells it not to.
+static POOL_COMPRESSED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the pool has handed this process a compressed buffer.
+pub fn pool_is_compressed() -> bool {
+    POOL_COMPRESSED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 struct AhbRecvApi {
@@ -699,11 +725,16 @@ fn exchange_req(fd: RawFd, req: ScanoutAllocReq) -> Result<ScanoutBuf, Failure> 
                         }
                     }
                     note_pool_fd_kind(recv_fd, r.ino);
+                    let compressed = r.pool == SCANOUT_POOL_COMPRESSED;
+                    if compressed {
+                        POOL_COMPRESSED.store(true, core::sync::atomic::Ordering::Relaxed);
+                    }
                     return Ok(ScanoutBuf {
                         fd: recv_fd,
                         ino: r.ino,
                         stride: r.stride,
                         ahb,
+                        compressed,
                     });
                 }
             }
@@ -1674,12 +1705,13 @@ mod tests {
                 assert!(payload >= 0);
                 let mut st: libc::stat = core::mem::zeroed();
                 assert_eq!(libc::fstat(payload, &mut st), 0);
-                let resp = ScanoutAllocResp {
-                    ret: 0,
-                    ino: st.st_ino as u64,
-                    stride: 5120,
-                }
-                .encode();
+                let resp =
+                    ScanoutAllocResp::served(
+                        st.st_ino as u64,
+                        5120,
+                        gndrm_uapi::wire::SCANOUT_POOL_LINEAR,
+                    )
+                    .encode();
                 send_with_fd(conn, &resp, payload);
                 libc::close(payload);
                 libc::close(conn);
@@ -1749,11 +1781,11 @@ mod tests {
                 let mut st: libc::stat = core::mem::zeroed();
                 assert_eq!(libc::fstat(payload, &mut st), 0);
                 let ino = st.st_ino as u64;
-                let resp = ScanoutAllocResp {
-                    ret: 0,
+                let resp = ScanoutAllocResp::served(
                     ino,
-                    stride: 5120,
-                }
+                    5120,
+                    gndrm_uapi::wire::SCANOUT_POOL_LINEAR,
+                )
                 .encode();
                 send_with_fd(conn, &resp, payload);
                 libc::close(payload);

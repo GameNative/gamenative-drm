@@ -423,18 +423,65 @@ impl ScanoutAllocReq {
 /// Allocation response, accompanied by one dma-buf fd via `SCM_RIGHTS`.
 ///
 /// Encoded little-endian, 24 bytes:
-/// `magic:u32, ret:i32, ino:u64, stride:u32, reserved:u32`.
-/// `ret` is 0 or negative errno; `ino`/`stride` are meaningless unless it is
-/// 0.
+/// `magic:u32, ret:i32, ino:u64, stride:u32, pool:u8, reserved:[u8;3]`.
+/// `ret` is 0 or negative errno; `ino`/`stride`/`pool` are meaningless unless
+/// it is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanoutAllocResp {
     pub ret: i32,
     pub ino: u64,
     pub stride: u32,
+    /// The layout gralloc actually gave this buffer, one of the
+    /// `SCANOUT_POOL_*` constants.
+    ///
+    /// The response carries it because the daemon is the process that measured
+    /// it, and the shim is the process that has to act on it: a buffer whose
+    /// length is not a linear one holds a compressed plane plus its metadata,
+    /// so the shim must not create an image over it that assumes linear rows —
+    /// that is the §9.12 wrong-pixels failure, and it happens *inside* the
+    /// driver, silently. [`SCANOUT_POOL_UNKNOWN`] is what a daemon that
+    /// predates the field sends; the shim then behaves as it did before,
+    /// because an unknown verdict licenses no new route.
+    pub pool: u8,
 }
+
+/// The pool's layout was not reported (a daemon that predates the field, or a
+/// refusal with no buffer behind it).
+pub const SCANOUT_POOL_UNKNOWN: u8 = 0;
+
+/// The buffer's length is a linear one: either tight for the image, or a row
+/// padding of it. Safe to map and write row by row.
+pub const SCANOUT_POOL_LINEAR: u8 = 1;
+
+/// The buffer carries a compressed plane and its auxiliary metadata region.
+/// Only an importer that asks gralloc for the layout — i.e. the driver through
+/// `VK_ANDROID_external_memory_android_hardware_buffer` — may write it.
+pub const SCANOUT_POOL_COMPRESSED: u8 = 2;
 
 impl ScanoutAllocResp {
     pub const LEN: usize = 24;
+
+    /// A served buffer, with the layout it was measured to have.
+    #[must_use]
+    pub fn served(ino: u64, stride: u32, pool: u8) -> Self {
+        Self {
+            ret: 0,
+            ino,
+            stride,
+            pool,
+        }
+    }
+
+    /// A refusal: no descriptor follows, so no layout is claimed either.
+    #[must_use]
+    pub fn refused(ret: i32) -> Self {
+        Self {
+            ret,
+            ino: 0,
+            stride: 0,
+            pool: SCANOUT_POOL_UNKNOWN,
+        }
+    }
 
     #[must_use]
     pub fn encode(self) -> [u8; Self::LEN] {
@@ -443,6 +490,7 @@ impl ScanoutAllocResp {
         b[4..8].copy_from_slice(&self.ret.to_le_bytes());
         b[8..16].copy_from_slice(&self.ino.to_le_bytes());
         b[16..20].copy_from_slice(&self.stride.to_le_bytes());
+        b[20] = self.pool;
         b
     }
 
@@ -456,6 +504,7 @@ impl ScanoutAllocResp {
             ret: i32::from_le_bytes(b[4..8].try_into().ok()?),
             ino: u64::from_le_bytes(b[8..16].try_into().ok()?),
             stride: u32::from_le_bytes(b[16..20].try_into().ok()?),
+            pool: b[20],
         })
     }
 }
@@ -1438,20 +1487,23 @@ mod tests {
         assert_eq!(ScanoutAllocReq::decode(&by_len.encode()), Some(by_len));
         assert!(by_len.is_length_only());
 
-        let resp = ScanoutAllocResp {
-            ret: 0,
-            ino: 0xDEAD_BEEF_1234_5678,
-            stride: 5120,
-        };
+        let resp = ScanoutAllocResp::served(0xDEAD_BEEF_1234_5678, 5120, SCANOUT_POOL_COMPRESSED);
         let enc = resp.encode();
         assert_eq!(enc.len(), ScanoutAllocResp::LEN);
         assert_eq!(ScanoutAllocResp::decode(&enc), Some(resp));
 
-        let err = ScanoutAllocResp {
-            ret: -errno::EINVAL,
-            ..Default::default()
-        };
+        let err = ScanoutAllocResp::refused(-errno::EINVAL);
         assert_eq!(ScanoutAllocResp::decode(&err.encode()), Some(err));
+
+        // A daemon that predates the field leaves the byte zero, and zero has to
+        // mean "no verdict" rather than "linear": the shim licenses a new route
+        // only on a layout it was told about.
+        let mut old = resp.encode();
+        old[20] = 0;
+        assert_eq!(
+            ScanoutAllocResp::decode(&old).map(|r| r.pool),
+            Some(SCANOUT_POOL_UNKNOWN)
+        );
     }
 
     #[test]
@@ -1475,11 +1527,7 @@ mod tests {
                 0x00, 0x00, 0x4B, 0x00, 0x00, 0x00, 0x00, 0x00, // 4915200
             ]
         );
-        let resp = ScanoutAllocResp {
-            ret: 0,
-            ino: 0xDEAD_BEEF_1234_5678,
-            stride: 5120,
-        };
+        let resp = ScanoutAllocResp::served(0xDEAD_BEEF_1234_5678, 5120, SCANOUT_POOL_COMPRESSED);
         assert_eq!(
             resp.encode(),
             [
@@ -1487,7 +1535,7 @@ mod tests {
                 0x00, 0x00, 0x00, 0x00, // ret = 0
                 0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0xDE, // ino
                 0x00, 0x14, 0x00, 0x00, // 5120
-                0x00, 0x00, 0x00, 0x00, // reserved
+                0x02, 0x00, 0x00, 0x00, // pool = compressed, reserved
             ]
         );
     }

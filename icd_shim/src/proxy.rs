@@ -926,10 +926,22 @@ const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
 /// (alpha=0 pixel count, non-zero byte count, first pixel RGBA). Used by the
 /// always-on acquire/present trace so an all-zero present can be attributed to
 /// the guest writing nothing rather than to the shim presenting a stale slot.
-unsafe fn slot_signature(sc: *mut GnSwapchain, s: *mut GnSlot) -> (usize, usize, [u8; 4]) {
+unsafe fn slot_signature(
+    sc: *mut GnSwapchain,
+    s: *mut GnSlot,
+) -> Option<(usize, usize, [u8; 4])> {
     unsafe {
-        if (*s).modifier != GN_DRM_MOD_LINEAR || (*s).fd < 0 {
-            return (0, 0, [0; 4]);
+        // Both halves matter. A slot bound to a compressed pool buffer is a
+        // tiled allocation with a metadata region: a linear `mmap` of it reads
+        // that metadata as pixels, and reporting "alpha0 = every pixel" would be
+        // a false fault of exactly the kind this trace exists to avoid. `None`
+        // says the signature was not taken, which is different from a signature
+        // of zero.
+        if (*s).modifier != GN_DRM_MOD_LINEAR
+            || (*s).fd < 0
+            || crate::scanout::pool_is_compressed()
+        {
+            return None;
         }
         let w = (*sc).extent.width as usize;
         let h = (*sc).extent.height as usize;
@@ -945,7 +957,7 @@ unsafe fn slot_signature(sc: *mut GnSwapchain, s: *mut GnSlot) -> (usize, usize,
             0,
         );
         if base == libc::MAP_FAILED {
-            return (0, 0, [0; 4]);
+            return None;
         }
         let begin = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START;
         libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &begin);
@@ -968,7 +980,7 @@ unsafe fn slot_signature(sc: *mut GnSwapchain, s: *mut GnSlot) -> (usize, usize,
         let end = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
         libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &end);
         libc::munmap(base, len);
-        (a0, nz, first)
+        Some((a0, nz, first))
     }
 }
 
@@ -1045,16 +1057,22 @@ unsafe fn x11_present_slot(sc: *mut GnSwapchain, s: *mut GnSlot, idx: i32) -> bo
     let trace_n = unsafe { (*sc).x11_trace };
     if (trace_n as usize) < X11_TRACE_N {
         unsafe { (*sc).x11_trace = trace_n + 1 };
-        let (a0, nz, px) = unsafe { slot_signature(sc, s) };
         let acq = unsafe { (*s).acq_seq };
-        crate::logf!("x11 trace {trace_n}: sc={sc:?} idx={idx} acq#{acq} {}x{} alpha0={a0}/{} nz={nz} px0=({},{},{},{})",
-            unsafe { (*sc).extent.width },
-            unsafe { (*sc).extent.height },
-            unsafe { (*sc).extent.width as usize * (*sc).extent.height as usize },
-            px[0],
-            px[1],
-            px[2],
-            px[3]);
+        match unsafe { slot_signature(sc, s) } {
+            Some((a0, nz, px)) => crate::logf!(
+                "x11 trace {trace_n}: sc={sc:?} idx={idx} acq#{acq} {}x{} alpha0={a0}/{} nz={nz} px0=({},{},{},{})",
+                unsafe { (*sc).extent.width },
+                unsafe { (*sc).extent.height },
+                unsafe { (*sc).extent.width as usize * (*sc).extent.height as usize },
+                px[0],
+                px[1],
+                px[2],
+                px[3]
+            ),
+            None => crate::logf!(
+                "x11 trace {trace_n}: sc={sc:?} idx={idx} acq#{acq} sig=n/a (slot is not a linear pool buffer)"
+            ),
+        }
         // Bounded one-shot two-view probe (first presents): the shim's own
         // linear mmap above vs the driver's own mapping of the same dma-buf
         // (vkMapMemory of the slot's imported memory). They only differ if the

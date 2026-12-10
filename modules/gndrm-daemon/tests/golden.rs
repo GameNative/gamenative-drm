@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use gndrm_daemon::pod::{pod_read, pod_write};
 use gndrm_daemon::{
-    find_prop_id, select_scanout_layout, Device, DispatchResult, Framebuffer, NullPresenter,
+    find_prop_id, modifier_family, reset_modifier_family, select_modifier_family,
+    select_scanout_layout, Device, DispatchResult, Framebuffer, ModifierFamily, NullPresenter,
     PanelDesc, PlaneState, Presenter, CONNECTOR_ID, CRTC_ID, ENCODER_ID, PLANE_CURSOR_ID,
     PLANE_PRIMARY_ID, UNKNOWN_PANEL_HZ,
 };
@@ -835,12 +836,21 @@ fn blob_lifecycle() {
 /// Both planes must serve a fetchable `IN_FORMATS` blob: libliftoff creates
 /// a plane object for *every* plane and aborts DRM backend creation when the
 /// blob lookup fails (a zero/garbage value yields ENOENT).
+/// Both families, because the advertisement now depends on one: a compressed
+/// modifier is a vendor's mode word, so the plane names UBWC on a Qualcomm SoC
+/// and returns LINEAR alone on any other. The blob is the same struct either
+/// way, so both arms have to encode correctly — the difference is only how many
+/// modifier entries it carries.
 #[test]
 fn in_formats_blob_on_both_planes() {
-    for layout in LAYOUTS {
-        let _layout = with_layout(layout);
-        in_formats_blobs(layout);
+    for family in [ModifierFamily::Qualcomm, ModifierFamily::Other] {
+        select_modifier_family(family);
+        for layout in LAYOUTS {
+            let _layout = with_layout(layout);
+            in_formats_blobs(layout);
+        }
     }
+    reset_modifier_family();
 }
 
 fn in_formats_blobs(layout: ScanoutLayout) {
@@ -861,10 +871,15 @@ fn in_formats_blobs(layout: ScanoutLayout) {
             // keys the advertisement on, and an HDR session's format 43 falls into
             // the LINEAR-only arm.
             match scanout_pool_ahb_format(layout, false) {
-                SCANOUT_FORMAT_RGBA_8888 => &[
-                    DRM_FORMAT_MOD_LINEAR,
-                    DRM_FORMAT_MOD_QCOM_COMPRESSED,
-                ][..],
+                SCANOUT_FORMAT_RGBA_8888
+                    if modifier_family() == ModifierFamily::Qualcomm =>
+                {
+                    &[DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED][..]
+                }
+                // Either the format is measured tight linear, or the SoC is not
+                // the one whose compressed modifier this stack can write down.
+                // Both answers are LINEAR alone, and both are a promise the pool
+                // keeps — on the second the pool forces the linear allocation.
                 _ => &[DRM_FORMAT_MOD_LINEAR][..],
             },
         ),
