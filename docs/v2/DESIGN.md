@@ -1865,6 +1865,64 @@ name the modifier. On a non-Qualcomm device that compresses, the honest behaviou
 is to make the pool allocate linearly (step 5) rather than to invent a number for
 `IN_FORMATS`.
 
+#### 9.13.1 Run: the probe agrees with the table, and the route still engages without the flag
+
+Built as payload `20261210.1` (the archive renamed to match `GamescopePayload.VERSION`,
+no repack — the payload embeds no version) and run on the Odin 3 against Hades II,
+with `GNDRM_SCANOUT_LINEAR_ONLY` **removed from the container** — the flag that had
+been load-bearing since §9.5. Every claim the section above makes is in this log,
+in this order:
+
+```text
+15:30:13.676  gndrm-daemon: gndrm-daemon: scan-out layout bgra (rule: sdk=35 re=gles)
+15:30:13.677  scan-out probe: fmt=5  1920x1080 len=8294400 tight=8294400 verdict=Linear
+15:30:13.677  scan-out probe: fmt=43 1920x1080 len=8294400 tight=8294400 verdict=Linear
+15:30:17.576  gndrm-daemon: scan-out layout=bgra ahb=5 hdr=0 formats=5 measured=linear advertised=[linear]
+```
+
+Four things to read out of that:
+
+* **The probe ran before the first read, and on the session's real geometry** —
+  `1920x1080`, the mode the connector advertises (`scanout_geometry`), not a
+  placeholder. 3.9 s before the advertisement was consumed.
+* **Both candidate formats were measured** even though the session is SDR, which is
+  the deliberate choice: the HDR intent is not knowable at `nativeStart`, so
+  measuring both is what lets a device that refuses the 10-bit format withdraw it
+  before gamescope's first plane query.
+* **`measured=linear` matched the compiled-in table**, so the probe agreed and the
+  advertisement is unchanged from the derived answer. On this device the probe is
+  a check, not a correction — which is the expected result and is exactly why the
+  table was allowed to stay as the fallback.
+* **`advertised=[linear]` for `ahb=5`** — the derived answer, with no env var.
+
+The forced-linear retry from step 5 **did not fire** (`grep -c 'not linear under
+COMPOSER_OVERLAY'` → 0), because the first attempt at format 5 is already tight.
+The path exists for the device where it isn't.
+
+**The route engages anyway.** This is the regression that mattered, since the
+removed flag was what made Xwayland's pixmap linear in §9.5:
+
+```text
+direct: engaged (commit scanned out a buffer the guest presented, at crtc 1920x1080+(0,0))
+gn-vkshim: scanout route: composited -> direct seq=1
+```
+
+and 90 s later, `dr=direct`, `acquires=95867`, `direct=95862`, `fallback=0` — every
+present on the direct route. The flag was never the thing that made this work; the
+advertisement was, and it now derives the same answer without being told.
+
+**Picture.** A screenshot at the time of the run shows Hades II's menu with natural
+skin and garment tones and legible text — no channel swap, no tiling. That is the
+failure mode the whole section is arranged to prevent (a LINEAR advertisement over
+a compressed buffer), so it is worth stating that it was checked rather than
+inferred.
+
+**Also noted, not fixed here:** the APK built for this run initially carried two
+payloads, because `merge*Assets` in `build/intermediates` does not prune a payload
+whose source was deleted. Harmless at runtime — `ARCHIVE` selects by name — but it
+inflates the APK, and it means the asset directory is not the place to check which
+payload an APK carries.
+
 ---
 
 ## 10. What this does not buy

@@ -666,8 +666,15 @@ regression rather than noise.
   **Gates:** `gndrm-daemon` 141 lib + 42 golden + 24 uapi + 8 + 2 + 16, clippy
   `--workspace --all-targets -D warnings` clean, `build-android.sh` PASS with
   `libgamenative_drm.so` back to **91** undefined symbols (the hard `isSupported`
-  import removed). **Not verified on device** — the app was not rebuilt, so the new
-  probe and the one-shot line have not been seen in a real session.
+  import removed).
+
+  **Verified on device** against Hades II as payload `20261210.1`, with
+  `GNDRM_SCANOUT_LINEAR_ONLY` removed from the container: the probe measured both
+  candidate formats at 1920x1080 before the first `IN_FORMATS` read, agreed with
+  the table (`measured=linear advertised=[linear]`), the forced-linear retry did
+  not fire, and the direct route engaged anyway (`dr=direct`, 95 862 of 95 867
+  presents, `fallback=0`). A screenshot showed a correct picture. `DESIGN.md`
+  §9.13.1 has the log.
 
 ---
 
