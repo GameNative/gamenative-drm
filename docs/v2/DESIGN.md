@@ -2501,6 +2501,35 @@ format     width x height   fd0 length   tight      verdict
 Format 5 is tight under **every** usage tried, so the arm cannot be reached by changing the pool's
 usage set either — only formats 1 and 2 compress on this gralloc, and both are `rgba`/SDR only.
 
+**A second vendor inverts the table, which is why the usage set cannot be a constant.** Measured
+the same way on a MediaTek MT6899 / Mali-G720 device (API 36, GLES render engine), 1920×1080:
+
+```text
+format   usage   fd length   tight      verdict
+5 B8G8R8A8 0xb03  8 294 400  8 294 400  linear
+1 R8G8B8A8 0xb03  8 294 400  8 294 400  linear
+1 R8G8B8A8 0x303  8 294 400  8 294 400  linear
+1 R8G8B8A8 0x300  8 986 624  8 294 400  compressed  (+692 224 = AFBC superblock metadata)
+43 R10G10B10A2 0xb03 8 294 400 8 294 400 linear
+```
+
+So on Adreno the pool's own usage set (`0xb03`) is what compresses format 1 and `0x300` is tight,
+while on Mali `0xb03` is tight and `0x300` compresses. **No single `SCANOUT_POOL_USAGE` compresses on
+both**, which means E7's "keep what gralloc gives" needs the usage set to follow the measured
+verdict per vendor — not just the modifier list. That is the concrete shape of the remaining work,
+and it is only visible because a second device existed to measure.
+
+Two consequences worth stating while they are cheap:
+
+* the MediaTek handle is **three descriptors** — a leading shared one that is not a dma-buf and has
+  length 0, then the plane, then a 6 480-byte metadata fd. `asc.rs`'s `scanout_dmabuf_fd` already
+  picks the plane by the largest-dmabuf rule (that is why the pool works there), but
+  `tools/check-ahb-layout.c` read `data[0]` blindly and reported `SHORT` until it was given the
+  same rule. A measurement tool that does not share the code's selection logic measures a different
+  buffer than the code does.
+* HDR is a *different* format (43) and is tight on both vendors, so E7's compression cannot ride on
+  the HDR path on either device.
+
 **Why the compressed arm still ships off.** The only pool format this device's gralloc
 compresses is format 1, and format 1 under SDR is the one configuration that does not route.
 Compression is therefore unreachable in any session that carries every frame, on this device,

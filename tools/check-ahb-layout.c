@@ -41,7 +41,11 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <stdio.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <unistd.h>
 
 // `native_handle_t`'s prefix (<cutils/native_handle.h>); the NDK does not expose
 // the type. `data` is a flexible array whose first `numFds` entries are the
@@ -103,22 +107,79 @@ static int trial(const char *label, uint32_t w, uint32_t h, uint32_t fmt, uint64
         printf("no handle (getNativeHandle unavailable)\n");
     } else {
         uint64_t tight = (uint64_t)real.width * (uint64_t)real.height * 4u;
-        uint64_t fd0 = 0;
-        struct stat st;
-        if (fstat(nh->data[0], &st) == 0) {
-            fd0 = (uint64_t)st.st_size;
+        // Which descriptor is the buffer's dma-buf, by the daemon's own rule
+        // (`asc.rs`, `scanout_dmabuf_fd`): the first one when it is a dma-buf,
+        // else the largest dma-buf, else the longest descriptor. MediaTek's
+        // handles lead with a descriptor shared by every buffer — same inode,
+        // no length, not a dma-buf — so reading `data[0]` reports a size of 0
+        // and this tool used to call the buffer SHORT on that gralloc.
+        int nfds = nh->numFds < 8 ? nh->numFds : 8;
+        printf("nfds=%d ", nfds);
+        int pick = 0;
+        uint64_t best_dmabuf = 0, best_any = 0;
+        int best_dmabuf_i = -1, best_any_i = -1;
+        for (int i = 0; i < nfds; i++) {
+            int fd = nh->data[i];
+            struct stat st;
+            uint64_t size = 0;
+            uint64_t ino = 0;
+            if (fstat(fd, &st) == 0) {
+                size = (uint64_t)st.st_size;
+                ino = (uint64_t)st.st_ino;
+            }
+            struct statfs fs;
+            int dmabuf = 0;
+            if (fstatfs(fd, &fs) == 0 && (uint64_t)fs.f_type == 0x444d4142ull) {
+                dmabuf = 1;
+            } else {
+                char link[64];
+                char proc[32];
+                snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+                ssize_t n = readlink(proc, link, sizeof link - 1);
+                if (n > 0) {
+                    link[n] = 0;
+                    if (strstr(link, "dmabuf") != NULL) {
+                        dmabuf = 1;
+                    }
+                }
+            }
+            uint64_t len = size;
+            if (len == 0 && dmabuf) {
+                off_t end = lseek(fd, 0, SEEK_END);
+                if (end > 0) {
+                    len = (uint64_t)end;
+                    lseek(fd, 0, SEEK_SET);
+                }
+            }
+            printf("[%d:ino=%llu,size=%llu,len=%llu,dmabuf=%d] ", i, (unsigned long long)ino,
+                   (unsigned long long)size, (unsigned long long)len, dmabuf);
+            if (dmabuf && (best_dmabuf_i < 0 || len > best_dmabuf)) {
+                best_dmabuf = len;
+                best_dmabuf_i = i;
+            }
+            if (len > 0 && (best_any_i < 0 || len > best_any)) {
+                best_any = len;
+                best_any_i = i;
+            }
         }
-        printf("nfds=%d fd0=%-9llu tight=%-9llu  ", nh->numFds, (unsigned long long)fd0,
+        pick = best_dmabuf_i >= 0 ? best_dmabuf_i : (best_any_i >= 0 ? best_any_i : 0);
+        uint64_t len = 0;
+        if (pick == best_dmabuf_i && best_dmabuf_i >= 0) {
+            len = best_dmabuf;
+        } else if (best_any_i >= 0) {
+            len = best_any;
+        }
+        printf("\n    pick fd%d len=%-9llu tight=%-9llu  ", pick, (unsigned long long)len,
                (unsigned long long)tight);
-        if (fd0 == tight) {
+        if (len == tight) {
             printf("LINEAR (tight)\n");
             verdict = 1;
-        } else if (fd0 > tight) {
-            printf("NOT LINEAR (+%llu aux bytes)\n", (unsigned long long)(fd0 - tight));
+        } else if (len > tight) {
+            printf("NOT LINEAR (+%llu aux bytes)\n", (unsigned long long)(len - tight));
             verdict = 0;
         } else {
             printf("SHORT (%llu bytes missing) — check the format's bpp\n",
-                   (unsigned long long)(tight - fd0));
+                   (unsigned long long)(tight - len));
         }
     }
     AHardwareBuffer_release(b);
