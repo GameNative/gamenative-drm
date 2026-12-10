@@ -2838,6 +2838,30 @@ refuse — falling back to the composite path — when `fmt.format != (*sc).form
 `AHardwareBuffer` format. Refusing the swapchain outright is not the fix: the 8-bit + PQ pairs are
 advertised on purpose for vkd3d's DXGI wildcard, and a create that fails is worse than a composite.
 
+**The fix, as shipped.** A guest swapchain may take a pool buffer only when the pool's format can
+describe that buffer's pixels. `pool_buffer_serves(format, layout, hdr, allow_other)` answers that from
+the same two inputs the allocator used, and `slot_init_with_usage` gates both pool-buffer paths on it
+— the `import_ahb` route and the dma-buf route — falling through to the existing local
+`dma_heap_alloc` when it says no, with `(*s).ino = 0` so the buffer is not guest memory.
+
+The one-shot line names the decision, so a demoted swapchain cannot be mistaken for a working one:
+
+```text
+proxy slot: swapchain format 44 is not the scan-out pool's format (HDR session);
+  using a local allocation, so this swapchain composites instead of scanning out
+```
+
+A local allocation is not in `GUEST_INOS`, so the route never engages for that swapchain and
+gamescope composites it normally — correct, at the composite's cost, which is the honest trade for a
+guest that asked for a format the pool does not have. Note the gate is on **taking a pool buffer**,
+not on the swapchain create: the 8-bit + PQ pairs stay advertised, so vkd3d's DXGI wildcard still
+finds its entry and no client loops on a refused create.
+
+The SDR branch is deliberately identical to the old behaviour — `layout`'s own 8-bit format plus the
+opt-in sibling — because that configuration already renders correctly and the fix must not narrow it.
+Two tests pin both branches: `a_ten_bit_pool_only_serves_ten_bit_requests` and
+`an_eight_bit_pool_still_serves_its_own_layout`.
+
 **What this explains, and what it does not.** It explains every neon frame measured so far: the Ori
 arms on both SoCs were container-HDR-on with the title's own HDR off, and the Witcher 3 arm (which
 was correct) held `fmt 64` for its whole session. It does not explain a neon image in an SDR

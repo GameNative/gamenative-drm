@@ -8111,6 +8111,45 @@ mod tests {
         assert_eq!(other_eight_bit_env(Rgba8888), "GN_VKSHIM_ALLOW_BGRA");
     }
 
+    /// The pool's format and the guest's request are two decisions, and only the
+    /// guest's can move mid-session. An HDR pool is 10-bit, so an 8-bit request
+    /// must not take a pool buffer: the image would be created from the request
+    /// over an allocation in the other packing, and the panel would read the
+    /// guest's bytes under the wrong channel order — the measured neon image.
+    #[test]
+    fn a_ten_bit_pool_only_serves_ten_bit_requests() {
+        use gndrm_uapi::wire::ScanoutLayout::{Bgra8888, Rgba8888};
+        const A2B10: VkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        const A2R10: VkFormat = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+        const B8: VkFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        const R8: VkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        for layout in [Bgra8888, Rgba8888] {
+            assert!(pool_buffer_serves(A2B10, layout, true, false));
+            assert!(pool_buffer_serves(A2R10, layout, true, true));
+            // The demoted-format arm: Ori's in-game HDR off in an HDR container.
+            assert!(!pool_buffer_serves(B8, layout, true, false));
+            assert!(!pool_buffer_serves(R8, layout, true, true));
+        }
+    }
+
+    /// The SDR arm is unchanged, and that is the point: it is the configuration
+    /// that already renders correctly, so the gate must not narrow it.
+    #[test]
+    fn an_eight_bit_pool_still_serves_its_own_layout() {
+        use gndrm_uapi::wire::ScanoutLayout::{Bgra8888, Rgba8888};
+        const B8: VkFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        const R8: VkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        const A2B10: VkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        assert!(pool_buffer_serves(B8, Bgra8888, false, false));
+        assert!(!pool_buffer_serves(R8, Bgra8888, false, false));
+        assert!(pool_buffer_serves(R8, Bgra8888, false, true));
+        assert!(pool_buffer_serves(R8, Rgba8888, false, false));
+        assert!(pool_buffer_serves(B8, Rgba8888, false, true));
+        // A 10-bit request in an SDR session has no pool buffer either: the
+        // allocation is 8-bit, so importing it as 10-bit is the same defect.
+        assert!(!pool_buffer_serves(A2B10, Bgra8888, false, false));
+    }
+
     /// Each layout serves its own 8-bit format, and the other one only under
     /// the opt-in.
     #[test]
@@ -12631,6 +12670,43 @@ fn hdr_session() -> bool {
     std::env::var_os("GNDRM_HDR").is_some_and(|v| v == "1")
 }
 
+/// Whether a pool buffer can back a swapchain created with `format`.
+///
+/// The daemon allocates every scan-out buffer in **its** session format, chosen
+/// from the container's HDR flag (`scanout_pool_ahb_format`), while the guest
+/// picks its swapchain format from what this shim advertises. The two only agree
+/// when the guest asks for the layout the pool actually has, and the
+/// disagreement is silent and total: the slot image is created from the guest's
+/// format over an allocation in the other one, so the same 32 bits per pixel are
+/// written in one channel packing and scanned out in another. A warm sunset
+/// arrives cyan and magenta, at full frame rate, with every counter healthy.
+///
+/// [`swapchain_format_allowed`] deliberately still accepts the 8-bit names in an
+/// HDR session — vkd3d's DXGI wildcard needs the `(<8-bit>, PQ)` pair advertised,
+/// and a create that fails is worse than a composite, because the client takes
+/// the offer and then retries forever. So the refusal belongs here, at the
+/// allocation: a guest that asked for a format the pool cannot describe gets a
+/// local allocation, which keeps it off the direct route (that route only
+/// publishes pool buffers) and lets gamescope composite the frame at the format
+/// the guest declared.
+fn pool_buffer_serves(
+    format: VkFormat,
+    layout: ScanoutLayout,
+    hdr: bool,
+    allow_other: bool,
+) -> bool {
+    if hdr {
+        // The pool is `R10G10B10A2`; only a 10-bit request describes its pixels.
+        format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+            || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
+    } else {
+        // Unchanged: the layout's own 8-bit format, plus the opt-in sibling the
+        // guard above already admits.
+        format == scanout_swapchain_format(layout)
+            || (allow_other && format == other_eight_bit_format(layout))
+    }
+}
+
 unsafe fn slot_release(sc: *mut GnSwapchain, s: *mut GnSlot) {
     let gd = (*sc).dev;
     unsafe {
@@ -13033,13 +13109,30 @@ unsafe fn slot_init_with_usage(
     usage: VkImageUsageFlags,
 ) -> VkResult {
     let gd = (*sc).dev;
+    // A pool buffer can only back a swapchain whose pixels it can describe
+    // ([`pool_buffer_serves`]). Everything below that takes one is gated on this,
+    // and a refused format falls through to the local allocation.
+    let pool_serves = pool_buffer_serves(
+        (*sc).format,
+        crate::scanout::layout(),
+        hdr_session(),
+        allows_other_eight_bit(crate::scanout::layout()),
+    );
+    if !pool_serves {
+        crate::logf!(
+            "proxy slot: swapchain format {} is not the scan-out pool's format ({} session); \
+             using a local allocation, so this swapchain composites instead of scanning out",
+            (*sc).format,
+            if hdr_session() { "HDR" } else { "SDR" }
+        );
+    }
     if !SLOT_DMABUF_REFUSED.load(Ordering::Relaxed)
         && std::env::var_os("GNDRM_EXPORT_AHB").is_some_and(|v| v == "1")
     {
         SLOT_DMABUF_REFUSED.store(true, Ordering::Relaxed);
         crate::logf!("proxy slot: GNDRM_EXPORT_AHB=1, importing pool buffers as AHardwareBuffers from the start");
     }
-    if unsafe { (*gd).import_ahb } || SLOT_DMABUF_REFUSED.load(Ordering::Relaxed) {
+    if pool_serves && (unsafe { (*gd).import_ahb } || SLOT_DMABUF_REFUSED.load(Ordering::Relaxed)) {
         return unsafe { slot_init_ahb(sc, s, usage) };
     }
     let dev = unsafe { (*gd).real };
@@ -13048,6 +13141,11 @@ unsafe fn slot_init_with_usage(
     (*s).stride = ((*sc).extent.width * 4 + 255) & !255;
     (*s).offset = 0;
     (*s).modifier = GN_DRM_MOD_LINEAR;
+    // A local allocation is not guest memory: `0` here is what keeps the direct
+    // route from scanning this buffer out (the route's evidence is that the
+    // guest marked the committed inode, see `note_guest_ino`), which is the
+    // whole point of taking the local path for a mismatched format.
+    (*s).ino = 0;
     unsafe {
         if (*s).fd >= 0 {
             libc::close((*s).fd);
@@ -13058,9 +13156,13 @@ unsafe fn slot_init_with_usage(
     // the scan-out channel explicitly rather than relying on the
     // LD_PRELOAD shim to intercept this process's heap allocation. The
     // returned stride is authoritative for the image this fd backs.
-    match crate::scanout::allocate_ahb((*sc).extent.width, (*sc).extent.height)
-        .or_else(|| crate::scanout::allocate((*sc).extent.width, (*sc).extent.height))
-    {
+    let pool = if pool_serves {
+        crate::scanout::allocate_ahb((*sc).extent.width, (*sc).extent.height)
+            .or_else(|| crate::scanout::allocate((*sc).extent.width, (*sc).extent.height))
+    } else {
+        None
+    };
+    match pool {
         Some(buf) => {
             // The pool's buffer has a layout gralloc chose, and a LINEAR image
             // over a compressed one would be written in one layout and read in
