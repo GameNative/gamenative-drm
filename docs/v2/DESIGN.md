@@ -2855,6 +2855,87 @@ carrying `51ae739`: it is the only arm where gralloc will produce a compressed
 
 ---
 
+### 9.15.3 Six arms on one payload: the ladder fires, and the 500 ms race has a cause
+
+The §9.15.2 matrix was run again, in the user's stated order, one device at a time
+with every other device's `app.gamenative` confirmed stopped first, and all three
+devices on payload `20261211.2` — the first payload carrying the usage ladder
+(`51ae739`). Nothing else changed: same containers, same titles.
+
+| # | device / GPU | title | HDR | pool | plane rect | fps cap | route | key counters |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Poco X7 Pro / Mali-G720 | Nidhogg | off | `rgba` ahb=1 | 1152x720+(63,0) | 60 | abandoned at 500 ms | `direct=0/2792` |
+| 2 | Odin 3 / Adreno 830 | Ori | off | `bgra` ahb=5 | 1920x1080+(0,0) | 60 | direct | `direct=3193/3198 fallback=0`, lead 36.1 % |
+| 3 | Odin 3 / Adreno 830 | Witcher 3 | on | `bgra` ahb=43 | 1280x720+(0,0) | 60 | direct | `direct=4768/4772 fallback=0`, lead 36.6 % |
+| 4 | Odin 3 / Adreno 830 | Hades II | off | `bgra` ahb=5 | 1920x1080+(0,0) | **off** | direct | `direct=21226/21228`, lead 36.4 %, 356 fps |
+| 5 | RP Nova / Adreno 740 | Dave the Diver | off | `bgra` ahb=5 | 1280x960+(0,0) | off | abandoned at 500 ms | `direct=0/4697`, 59 fps after load |
+| 6 | RP Nova / Adreno 740 | Hades II | off | `bgra` ahb=5 | 1280x960+(0,0) | 120 | direct | `published 9600`, lead 37.2 %, 119.8 fps |
+
+All six: `measured=linear advertised=[linear]`, and every picture correct on a
+screencap. Four of six carry the route; both failures are the same 500 ms verdict
+and both are now explained.
+
+**The ladder is verified on hardware.** Arm 1 is the first session to print the
+third rung:
+
+```
+gndrm-daemon: asc: pool format 1 1280x720 needed usage 0x303 (not 0xb00);
+              the plane names no compressed modifier for it
+scan-out probe: fmt=1 1280x720 len=3686400 tight=3686400 verdict=Linear
+```
+
+`0x303` is `pool_usage(true, false)` — the ladder walked past the compressing set
+(`0xb00`) and past Adreno's lever (`0x300`, which compresses on Mali), and stopped
+on the CPU-readable set that is tight there. The pool is `len=3686400` =
+1280×720×4, i.e. exactly tight. So the guard works: **Mali can no longer end up
+holding a compressed pool under a plane that says LINEAR.**
+
+**But that is also the honest ceiling for this change.** The ladder descends
+because `advertises_compressed` names only Qualcomm UBWC and Mali is
+`ModifierFamily::Other`. Step 2 therefore changes nothing functional on Mali: the
+pool that used to be allocated linear directly is now allocated linear after two
+discarded attempts. Compression on Mali stays unreachable until the plane can name
+an ARM AFBC word, which is the E7 remainder and not this change.
+
+**The 500 ms race has a cause, and it is the loading screen.** Arm 5's first
+screencap, taken at the moment of the verdict, is Dave the Diver's load screen:
+black, a pixel-art sprite, a nearly-full progress bar, `FPS 14.3`, `GPU 0%`. The
+daemon promoted on a guest-presented commit, waited 500 ms, and withdrew the note
+while the guest was still loading — before any direct present could exist:
+
+```
+direct: engaged (commit scanned out a buffer the guest presented, at crtc 1280x960+(0,0))
+direct: switch abandoned after 500 ms (the shim never presented); compositing for the rest of the session
+scanout route: composited -> direct seq=1
+scanout route: direct -> composited seq=2
+```
+
+The session then ran the whole way composited — `direct=0` of 4697 commits — at 59
+fps with a correct picture. So the defect is not "the shim is slow": it is that a
+**wall-clock deadline cannot distinguish a guest that is loading from a shim that is
+broken**, and the withdrawal is one-way. A load screen is the single most likely
+moment for a session to be presenting slowly, which makes this the common case, not
+an edge one.
+
+**Arm 1 changed behaviour between payloads, and the cause is not yet separated.**
+On `20261211.1` arm 1 engaged, `shim switched`, then disengaged after two foreign
+commits. On `20261211.2` the shim never presented at all. Two candidate causes and
+no experiment between them yet: (a) the ladder's extra allocate/release cycles delay
+slot init past the 500 ms deadline, or (b) Nidhogg presents 960×600 into a 1280×720
+output, so gamescope composites the pillarbox and there is no direct frame to
+present. (b) is the more likely and would mean the earlier `shim switched` was the
+route engaging on a frame the compositor then replaced. The experiment that
+separates them is an unscaled title on Mali — Hades II or Ori at the `rgba` layout
+with `gamescopeOutputResolution: off` — which does not need a payload rebuild.
+
+**Two arms are not comparable to each other.** Arms 4 and 6 are the same title on
+two Adreno devices, but arm 4 runs uncapped (356 fps) at 1920×1080 and arm 6 is
+capped at 120 (119.8 fps) at 1280×960, because the two containers carry different
+`fpsLimiterEnabled` and output-resolution settings. The only like-for-like pair in
+the table is arms 2 and 3 (same device, same cap, different HDR).
+
+---
+
 ### 9.16 A black screen is a dropped copy, not a broken render
 
 Ori on the MediaTek MT6899 / Mali-G720 with `hdrEnabled: false` renders — the guest's own counters
