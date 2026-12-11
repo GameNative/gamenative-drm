@@ -5,7 +5,13 @@
 //! external texture it wraps the buffer in, so `SurfaceFlinger` aborts as soon
 //! as it has to draw the layer on the GPU. Those devices get `RGBA_8888`; the
 //! Vulkan and Graphite render engines, and earlier releases, keep `BGRA_8888`.
+//! Later releases stop aborting and leave the channel order to the GPU driver's
+//! external-format import, which some drivers get wrong, so the rule stays.
 //! `GNDRM_SCANOUT_LAYOUT` overrides the rule.
+//!
+//! The render engine is not readable by an app, so [`render_engine`] repeats
+//! `SurfaceFlinger`'s own selection (`chooseRenderEngineType`) from the
+//! properties and flags an app can read. The selection differs per release.
 //!
 //! The rule and the aconfig decoder are Android-free and have their unit tests
 //! run on the host by `tests/layout.rs`; only the property and file reads below
@@ -15,6 +21,10 @@ use gndrm_uapi::wire::ScanoutLayout;
 
 /// First SDK level whose Skia GLES render engine cannot wrap `BGRA_8888`.
 const SDK_GLES_BGRA_ABORT: u32 = 36;
+
+/// First SDK level whose `SurfaceFlinger` ignores the two render-engine flags
+/// and selects Graphite from `ro.surface_flinger.renderengine_graphite_vulkan`.
+const SDK_FLAGS_IGNORED: u32 = 37;
 
 /// The aconfig package of the render-engine flags.
 const SF_FLAGS_PACKAGE: &str = "com.android.graphics.surfaceflinger.flags";
@@ -44,17 +54,82 @@ impl RenderEngine {
     }
 }
 
-/// The render engine named by `debug.renderengine.backend` (`backend`), or, when
-/// that is unset or empty, by the aconfig flags.
-pub(crate) fn render_engine(backend: &str, vulkan_flag: bool, graphite_flag: bool) -> RenderEngine {
-    match backend {
-        "skiagl" | "skiaglthreaded" => RenderEngine::Gles,
-        "skiavk" | "skiavkthreaded" => RenderEngine::Vulkan,
-        "graphite" => RenderEngine::Graphite,
-        "" if graphite_flag => RenderEngine::Graphite,
-        "" if vulkan_flag => RenderEngine::Vulkan,
-        "" => RenderEngine::Gles,
-        _ => RenderEngine::Unknown,
+/// `android::base::ParseBool`: the value of a boolean property, `None` when it
+/// is unset or not one of the accepted spellings (case-sensitive).
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "y" | "yes" | "on" | "true" => Some(true),
+        "0" | "n" | "no" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// The sysprop-library boolean parser (`ro.surface_flinger.*`): `1`/`true`,
+/// case-insensitive; anything else is unset.
+pub(crate) fn parse_sysprop_bool(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+/// What an app can read of the inputs to `SurfaceFlinger`'s render-engine
+/// selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EngineInputs<'a> {
+    /// `debug.renderengine.backend`.
+    pub backend: &'a str,
+    /// The fixed read-only `vulkan_renderengine` flag (`aconfig_flags.pb`).
+    pub vulkan_flag: bool,
+    /// The fixed read-only `graphite_renderengine` flag (`aconfig_flags.pb`).
+    pub graphite_flag: bool,
+    /// `debug.renderengine.vulkan`.
+    pub debug_vulkan: Option<bool>,
+    /// `debug.renderengine.graphite`.
+    pub debug_graphite: Option<bool>,
+    /// `ro.surface_flinger.renderengine_graphite_vulkan`.
+    pub graphite_sysprop: bool,
+    /// Any `debug.renderengine.graphite_*_optin` property is true. Each one
+    /// selects Graphite only with its read-write rollout flag, whose live value
+    /// an app cannot read.
+    pub graphite_optin: bool,
+    /// `ro.debuggable`.
+    pub debuggable: bool,
+}
+
+/// The render engine `SurfaceFlinger` selects on SDK level `sdk` for `i`.
+/// [`RenderEngine::Unknown`] when the answer depends on a rollout flag.
+pub(crate) fn render_engine(sdk: u32, i: EngineInputs<'_>) -> RenderEngine {
+    let backend = match i.backend {
+        "skiagl" | "skiaglthreaded" => Some(RenderEngine::Gles),
+        "skiavk" | "skiavkthreaded" => Some(RenderEngine::Vulkan),
+        // Every other value is treated as unset.
+        _ => None,
+    };
+    if sdk >= SDK_FLAGS_IGNORED {
+        // Graphite is decided first; the backend property applies only
+        // without it, and the two flags are not read.
+        let forced = i.debug_graphite == Some(true)
+            || (i.graphite_sysprop && !(i.debuggable && i.debug_graphite == Some(false)));
+        return if forced {
+            RenderEngine::Graphite
+        } else if i.graphite_optin && !(i.debuggable && i.debug_graphite == Some(false)) {
+            RenderEngine::Unknown
+        } else {
+            backend.unwrap_or(RenderEngine::Gles)
+        };
+    }
+    if let Some(re) = backend {
+        return re;
+    }
+    // The debug properties override their flags. A flag that is on falls back
+    // to GLES when `SurfaceFlinger`'s own Vulkan check fails, which an app
+    // cannot repeat; a device that ships the flag passes it.
+    if i.debug_graphite.unwrap_or(i.graphite_flag) {
+        RenderEngine::Graphite
+    } else if i.graphite_optin {
+        RenderEngine::Unknown
+    } else if i.debug_vulkan.unwrap_or(i.vulkan_flag) {
+        RenderEngine::Vulkan
+    } else {
+        RenderEngine::Gles
     }
 }
 
@@ -95,11 +170,14 @@ pub(crate) fn decide(env: Option<ScanoutLayout>, sdk: u32, re: RenderEngine) -> 
             source: Source::Env,
         };
     }
-    let layout = if sdk >= SDK_GLES_BGRA_ABORT && re == RenderEngine::Gles {
-        ScanoutLayout::Rgba8888
-    } else {
-        ScanoutLayout::Bgra8888
-    };
+    // An engine that cannot be determined gets the layout every engine shows
+    // correctly.
+    let layout =
+        if sdk >= SDK_GLES_BGRA_ABORT && matches!(re, RenderEngine::Gles | RenderEngine::Unknown) {
+            ScanoutLayout::Rgba8888
+        } else {
+            ScanoutLayout::Bgra8888
+        };
     Decision {
         layout,
         source: Source::Rule { sdk, re },
@@ -190,6 +268,13 @@ mod device {
         "/vendor/etc/aconfig_flags.pb",
     ];
 
+    /// The opt-in properties of the Graphite rollout flags.
+    const GRAPHITE_OPTINS: [&str; 3] = [
+        "debug.renderengine.graphite_preview_optin",
+        "debug.renderengine.graphite_preview2_optin",
+        "debug.renderengine.graphite_desktop_optin",
+    ];
+
     /// A system property, or an empty string when it is unset.
     fn property(name: &str) -> String {
         let Ok(name) = std::ffi::CString::new(name) else {
@@ -204,38 +289,43 @@ mod device {
         String::from_utf8_lossy(&value[..n]).trim().to_owned()
     }
 
-    /// Whether the render-engine flag `name` is enabled in any aconfig file or
-    /// by its `persist.device_config` override.
-    fn flag_enabled(files: &[Vec<u8>], name: &str) -> bool {
-        let prop = format!("persist.device_config.aconfig_flags.surfaceflinger.{name}");
-        let qualified =
-            format!("persist.device_config.aconfig_flags.surfaceflinger.{SF_FLAGS_PACKAGE}.{name}");
-        property(&prop) == "true"
-            || property(&qualified) == "true"
-            || files
-                .iter()
-                .any(|buf| aconfig_flag_enabled(buf, SF_FLAGS_PACKAGE, name))
-    }
-
     /// The SDK level and render engine, read once per process.
     fn device_state() -> (u32, RenderEngine) {
         static STATE: OnceLock<(u32, RenderEngine)> = OnceLock::new();
         *STATE.get_or_init(|| {
             let sdk = property("ro.build.version.sdk").parse().unwrap_or(0);
             let backend = property("debug.renderengine.backend");
-            let re = if backend.is_empty() {
-                let files: Vec<Vec<u8>> = ACONFIG_FILES
+            // The two flags are fixed read-only, so the files hold their value.
+            let files: Vec<Vec<u8>> = if sdk < SDK_FLAGS_IGNORED {
+                ACONFIG_FILES
                     .iter()
                     .filter_map(|p| std::fs::read(p).ok())
-                    .collect();
-                render_engine(
-                    "",
-                    flag_enabled(&files, FLAG_VULKAN),
-                    flag_enabled(&files, FLAG_GRAPHITE),
-                )
+                    .collect()
             } else {
-                render_engine(&backend, false, false)
+                Vec::new()
             };
+            let flag = |name| {
+                files
+                    .iter()
+                    .any(|buf| aconfig_flag_enabled(buf, SF_FLAGS_PACKAGE, name))
+            };
+            let re = render_engine(
+                sdk,
+                EngineInputs {
+                    backend: &backend,
+                    vulkan_flag: flag(FLAG_VULKAN),
+                    graphite_flag: flag(FLAG_GRAPHITE),
+                    debug_vulkan: parse_bool(&property("debug.renderengine.vulkan")),
+                    debug_graphite: parse_bool(&property("debug.renderengine.graphite")),
+                    graphite_sysprop: parse_sysprop_bool(&property(
+                        "ro.surface_flinger.renderengine_graphite_vulkan",
+                    )),
+                    graphite_optin: GRAPHITE_OPTINS
+                        .iter()
+                        .any(|p| parse_bool(&property(p)) == Some(true)),
+                    debuggable: parse_bool(&property("ro.debuggable")) == Some(true),
+                },
+            );
             (sdk, re)
         })
     }
@@ -350,26 +440,271 @@ mod tests {
     }
 
     #[test]
-    fn render_engine_from_property_and_flags() {
+    fn bool_parsers() {
+        for v in ["1", "y", "yes", "on", "true"] {
+            assert_eq!(parse_bool(v), Some(true), "{v}");
+        }
+        for v in ["0", "n", "no", "off", "false"] {
+            assert_eq!(parse_bool(v), Some(false), "{v}");
+        }
+        for v in ["", "True", "2", "enabled"] {
+            assert_eq!(parse_bool(v), None, "{v}");
+        }
+        assert!(parse_sysprop_bool("1"));
+        assert!(parse_sysprop_bool("TRUE"));
+        assert!(!parse_sysprop_bool(""));
+        assert!(!parse_sysprop_bool("yes"));
+        assert!(!parse_sysprop_bool("0"));
+    }
+
+    #[test]
+    fn render_engine_on_sdk_36() {
         use RenderEngine::*;
+        let d = EngineInputs::default();
+        let flags = |vulkan_flag, graphite_flag| EngineInputs {
+            vulkan_flag,
+            graphite_flag,
+            ..d
+        };
         let cases = [
-            ("skiagl", true, true, Gles),
-            ("skiaglthreaded", false, false, Gles),
-            ("skiavk", false, false, Vulkan),
-            ("skiavkthreaded", false, false, Vulkan),
-            ("graphite", false, false, Graphite),
-            ("", false, false, Gles),
-            ("", true, false, Vulkan),
-            ("", false, true, Graphite),
-            ("", true, true, Graphite),
-            ("gles", false, false, Unknown),
+            (d, Gles),
+            (flags(true, false), Vulkan),
+            (flags(false, true), Graphite),
+            (flags(true, true), Graphite),
+            (
+                EngineInputs {
+                    backend: "skiagl",
+                    ..flags(true, true)
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    backend: "skiaglthreaded",
+                    ..d
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    backend: "skiavk",
+                    ..d
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    backend: "skiavkthreaded",
+                    ..d
+                },
+                Vulkan,
+            ),
+            // Not a value SurfaceFlinger knows: as if unset.
+            (
+                EngineInputs {
+                    backend: "graphite",
+                    ..d
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    backend: "gles",
+                    ..flags(true, false)
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    debug_vulkan: Some(true),
+                    ..d
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    debug_vulkan: Some(false),
+                    ..flags(true, false)
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    debug_graphite: Some(true),
+                    ..d
+                },
+                Graphite,
+            ),
+            (
+                EngineInputs {
+                    debug_graphite: Some(false),
+                    ..flags(true, true)
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    ..d
+                },
+                Unknown,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    ..flags(true, false)
+                },
+                Unknown,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    ..flags(false, true)
+                },
+                Graphite,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    backend: "skiagl",
+                    ..d
+                },
+                Gles,
+            ),
+            // Read only from SDK 37.
+            (
+                EngineInputs {
+                    graphite_sysprop: true,
+                    ..d
+                },
+                Gles,
+            ),
         ];
-        for (backend, vk, graphite, want) in cases {
-            assert_eq!(
-                render_engine(backend, vk, graphite),
-                want,
-                "{backend:?} {vk} {graphite}"
-            );
+        for (inputs, want) in cases {
+            assert_eq!(render_engine(36, inputs), want, "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn render_engine_on_sdk_37() {
+        use RenderEngine::*;
+        let d = EngineInputs::default();
+        let cases = [
+            (d, Gles),
+            // The two flags are not read.
+            (
+                EngineInputs {
+                    vulkan_flag: true,
+                    graphite_flag: true,
+                    ..d
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    debug_vulkan: Some(true),
+                    ..d
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    backend: "skiagl",
+                    ..d
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    backend: "skiavk",
+                    ..d
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    backend: "skiavkthreaded",
+                    ..d
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    backend: "graphite",
+                    ..d
+                },
+                Gles,
+            ),
+            (
+                EngineInputs {
+                    graphite_sysprop: true,
+                    ..d
+                },
+                Graphite,
+            ),
+            // Graphite wins over the backend property.
+            (
+                EngineInputs {
+                    graphite_sysprop: true,
+                    backend: "skiagl",
+                    ..d
+                },
+                Graphite,
+            ),
+            (
+                EngineInputs {
+                    debug_graphite: Some(true),
+                    backend: "skiagl",
+                    ..d
+                },
+                Graphite,
+            ),
+            // The debug property turns Graphite off on a debuggable build only.
+            (
+                EngineInputs {
+                    graphite_sysprop: true,
+                    debug_graphite: Some(false),
+                    ..d
+                },
+                Graphite,
+            ),
+            (
+                EngineInputs {
+                    graphite_sysprop: true,
+                    debug_graphite: Some(false),
+                    debuggable: true,
+                    backend: "skiavk",
+                    ..d
+                },
+                Vulkan,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    ..d
+                },
+                Unknown,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    backend: "skiavk",
+                    ..d
+                },
+                Unknown,
+            ),
+            (
+                EngineInputs {
+                    graphite_optin: true,
+                    debug_graphite: Some(false),
+                    debuggable: true,
+                    ..d
+                },
+                Gles,
+            ),
+        ];
+        for (inputs, want) in cases {
+            assert_eq!(render_engine(37, inputs), want, "{inputs:?}");
         }
     }
 
@@ -383,7 +718,10 @@ mod tests {
             (None, 34, Gles, BGRA),
             (None, 36, Vulkan, BGRA),
             (None, 36, Graphite, BGRA),
-            (None, 36, Unknown, BGRA),
+            (None, 36, Unknown, RGBA),
+            (None, 37, Vulkan, BGRA),
+            (None, 37, Graphite, BGRA),
+            (None, 35, Unknown, BGRA),
             (None, 0, Gles, BGRA),
             (Some(RGBA), 34, Vulkan, RGBA),
             (Some(BGRA), 36, Gles, BGRA),

@@ -449,6 +449,26 @@ impl Device {
                 return Err(errno::EINVAL);
             }
         }
+        // A framebuffer goes on the primary plane only in a format the plane
+        // lists, as in a kernel driver. The publish path shows a pool buffer
+        // as the `AHardwareBuffer` it is, so a buffer in the other channel
+        // order would reach the panel with red and blue exchanged. libliftoff
+        // answers the EINVAL by compositing the layer.
+        if let Some(fb) = self.stores.fbs.get(&primary.fb_id) {
+            if !crate::primary_formats().contains(&fb.pixel_format) {
+                self.diag(|| {
+                    format!(
+                        "{}",
+                        format_args!(
+                            "atomic: reject EINVAL primary fb={} format {} not on the plane",
+                            primary.fb_id,
+                            crate::foreign::fourcc_name(fb.pixel_format)
+                        )
+                    )
+                });
+                return Err(errno::EINVAL);
+            }
+        }
         // The cursor plane takes a cursor-sized rectangle and nothing larger.
         // A client driving the cursor layer (GNCL) is also held to a
         // cursor-sized framebuffer: a game-sized buffer with a cropped source
