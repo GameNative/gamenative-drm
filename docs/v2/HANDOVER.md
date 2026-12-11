@@ -1,6 +1,6 @@
 # Handover — the direct present route, as it stands
 
-Written at `1ac083a`, branch `rework/gamescope`. Every fact here was read from the tree or
+Written at `d508ce7`, branch `rework/gamescope`. Every fact here was read from the tree or
 measured on a device in this round; where a number came from a log it is quoted, not
 summarised. `DESIGN.md` is the *why*, `PLAN.md` is the *what next*, this file is *what
 state things are in right now and what will bite you*.
@@ -24,9 +24,9 @@ state things are in right now and what will bite you*.
 `files/gamescope/lib/libadrenotools_gamescope.so` via
 `run-as app.gamenative sh -c 'cat > …'` so a device could be tested without an APK
 build. Both originals are saved at
-`/home/joshua/.hermes/cache/scratch/a17/{icd_before.so,nova_icd_before.so}`. **A device
-that re-extracts its payload loses the fix again** — the payload is the durable carrier,
-and it has not been cut.
+`/home/joshua/.hermes/cache/scratch/a17/{icd_before.so,nova_icd_before.so}`. The durable
+carrier is `20261212.1` (§2), which carries a fresh build of the same commit — so the next
+payload install moves both devices onto the packaged ICD, and the hand-push stops mattering.
 
 ## 2. What shipped, and what is only in the tree
 
@@ -35,8 +35,22 @@ and it has not been cut.
 | neon image fix | `20261211.1` | `pool_buffer_serves` gates both pool paths |
 | usage ladder | `20261211.2` | `pool_usage_ladder` 0xb00 / 0x300 / 0x303 |
 | drawn-frame switch budget | `20261211.3` | `RouteState` charges drawn frames, not wall time |
-| **Android 17 / Mali driver fix** | **none yet** | `1ac083a` — advertised up, masked down, LINEAR-tiled creates |
+| **Android 17 / Mali driver fix** | **`20261212.1`** | `1ac083a` — advertised up, masked down, LINEAR-tiled creates |
 | **layout cache fix** | **none, and not committed** | `stash@{0}` "layout cache fix + EnvAgainstRule (pending review)" |
+
+`20261212.1` was cut by `gamescope/android/package-gamescope.sh 20261212.1` and lands through
+the app: `GameNative` PR **#2613** bumps `GamescopePayload.VERSION` and the daemon library.
+**The archive is gitignored**, so the PR does not carry it — it must be published to
+`downloads.gamenative.app` (or shipped in an APK built with the asset in the tree) or a clean
+install has nothing to fetch.
+
+One honest wrinkle: Rust builds of the same commit are not byte-identical run to run. The ICD
+inside `20261212.1` is `058d86c7…` (894 128 B), a **fresh build of `1ac083a`**, while the
+binary actually exercised on both devices was the previous build `add72544…` of that same
+commit — same size, same strings for all three new branches (`proxy device: masking`, the
+LINEAR-only mode line, the upward advertisement). So "verified on device" and "shipped in the
+payload" are the same commit and the same code paths, not the same bytes.
+
 
 `git stash list` is not empty on purpose. The layout cache work (`+172 −19` across
 `modules/gndrm-android/src/layout.rs` and its tests) is correct and was measured, but it
@@ -81,10 +95,10 @@ the A55 train applied in place, and it must not be committed.
 
 ## 4. Open items, in the order I would take them
 
-1. **Cut the payload.** `1ac083a` is on no device that has not been hand-pushed, and a
-   payload re-extract silently reverts it. Builder (`gamenative-drm`) first, packager
-   (`gamescope`) second naming the ICD, then `GamescopePayload.VERSION`. The app side of
-   that is an APK rebuild, which was out of scope this round.
+1. **Publish `20261212.1`.** The payload is cut and the app PR (#2613) names it, but the
+   archive is gitignored, so it has to reach `downloads.gamenative.app` before that PR lands
+   — otherwise a clean install fetches a 404. The devices still carry the `.3` payload with a
+   hand-pushed ICD (`add72544…`); the first launch after `.1` installs replaces it.
 2. **The layout cache fix.** Restore `stash@{0}`, review, commit, and correct
    `GameNativeDrm.kt:51` in the same change. Then the *second* half: even a keyed cache
    re-reads a process global, so the layout must be written once per session for both

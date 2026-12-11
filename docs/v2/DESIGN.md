@@ -3389,6 +3389,13 @@ regression into a dead compositor. It should classify *how* a driver can be used
 And: an OS update can remove a driver extension, so anything measured on a vendor blob is
 valid only for that blob's build.
 
+**Packaged.** The fix ships as payload **`20261212.1`** (`package-gamescope.sh 20261212.1`,
+named by `GameNative` PR #2613). The ICD inside it is a fresh build of the same commit —
+Rust builds are not byte-identical run to run — so the binary exercised above (`add72544…`)
+and the packaged one (`058d86c7…`) are the same code, same size, and carry the same three
+new branch strings. The archive is gitignored and must be published to
+`downloads.gamenative.app`, which is a release step rather than a code change.
+
 ---
 
 ## 10. What this does not buy

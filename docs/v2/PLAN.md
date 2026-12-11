@@ -931,12 +931,11 @@ the most is not in either long document — it is *which device is running which
   is compiled for `aarch64-linux-android`); recorded, not fixed.
 * **Two-PR rule held**: no gamescope patch was added, the highest is still `0051-A55`, and
   the next number is `0052-A56`.
-* **The one artifact-level gap, stated rather than smoothed over**: the Android 17 shim fix
-  (`1ac083a`, `DESIGN.md` §9.18) is committed but in **no payload** — it reached the Poco
-  and the Nova by
-  pushing `libadrenotools_gamescope.so` into an already-extracted payload, so a re-extract
-  reverts it. Cutting `20261211.4` is the first open item in `HANDOVER.md`, and the app
-  side of it is an APK rebuild that was out of scope for this round.
+* **The artifact gap is closed**: the Android 17 shim fix (`1ac083a`, `DESIGN.md` §9.18) is
+  packaged as **`20261212.1`**, cut by `package-gamescope.sh` and named by `GameNative` PR
+  **#2613**. The archive is gitignored, so the PR does not carry it — it has to be published
+  to `downloads.gamenative.app` before that PR lands, or a clean install has nothing to
+  fetch. Until then the two test devices run a hand-pushed ICD of the same commit.
 * **E7 parked**, with the reason and the reopen condition written into its own section
   above and into `HANDOVER.md` §5 rather than left as an unexplained inactive arm.
 
