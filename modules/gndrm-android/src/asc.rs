@@ -4909,21 +4909,43 @@ fn allocate_buffer(
     allocate_ahb(api, width, height, served_ahb_format(format))
 }
 
+/// Whether this session still needs the pool's pixels on the CPU.
+///
+/// Both reasons are opt-in diagnostics — the panel dump (`GNDRM_DUMP_DIR`) and
+/// the per-frame content sample in the `GNDRM_LOG_DAEMON` line — so a shipped
+/// session allocates without the CPU-read field, and on Mali that is the
+/// difference between a linear pool and a compressed one (DESIGN §9.15.1).
+/// Nothing the session needs depends on the pixels being CPU-visible: gamescope
+/// maps the raw dma-buf to render, which does not go through the lock.
+pub(crate) fn pool_cpu_readable() -> bool {
+    gndrm_daemon::usage::pool_cpu_readable(dump_dir().is_some(), gndrm_daemon::verbose_logging())
+}
+
 /// Allocate one scan-out `AHardwareBuffer` in `ahb_format` itself, with no
 /// wire-format translation, and in a layout this stack can describe.
 ///
-/// **The allocation is forced linear.** The plane advertises LINEAR, and the
-/// emulated DRM path tells gamescope the pool's dma-buf is linear — a
-/// `PRIME_FD_TO_HANDLE` here carries no modifier — so a compressed allocation
-/// would be pixels written in one layout and read in another. `AHardwareBuffer_Desc`
-/// has no modifier field to ask for linearity with, so the only lever is usage:
-/// measured on this gralloc, dropping `COMPOSER_OVERLAY` is what turns an 8-bit
-/// RGBA allocation from compressed into tight.
+/// **The layout is described, not assumed.** The plane advertises what
+/// [`gndrm_daemon::scanout_pool_verdict`] measured, and the emulated DRM path
+/// tells gamescope the same thing — a `PRIME_FD_TO_HANDLE` here carries no
+/// modifier — so a compressed allocation is only kept when the plane names a
+/// compressed modifier for this format ([`gndrm_daemon::advertises_compressed`]).
+/// `AHardwareBuffer_Desc` has no modifier field to ask for a layout with, so the
+/// only lever is usage: see [`gndrm_daemon::usage::pool_usage`] for the sets
+/// measured on Adreno and Mali.
 ///
-/// The retry costs one allocation and only happens on a device whose first attempt
-/// came back non-linear. A buffer that is *still* non-linear after it is returned
-/// anyway, and [`gndrm_daemon::scanout_pool_verdict`] reports it, so the plane
-/// advertises the layout the pool really holds instead of the session failing.
+/// **Two vendors, two linear-forcing levers, one ladder.** When the plane cannot
+/// name a compressed modifier the pool must not keep a compressed buffer, and
+/// which usage change forces a tight allocation differs by family: dropping
+/// `COMPOSER_OVERLAY` on Adreno, adding the CPU-read field on Mali (DESIGN
+/// §9.15.1). [`gndrm_daemon::usage::pool_usage_ladder`] is both rungs in order,
+/// so this function does not need to know which SoC it is on — it walks the
+/// ladder and stops at the first tight allocation. The last rung is the one that
+/// keeps the invariant on Mali, where the no-overlay set still compresses.
+///
+/// If no rung produces a tight buffer the allocation is returned anyway, loudly:
+/// a pool it cannot describe is a colour bug, while no pool at all is a dead
+/// session. [`gndrm_daemon::scanout_pool_verdict`] records what was measured, so
+/// the mismatch is visible rather than silent.
 ///
 /// Split from [`allocate_buffer`] for the caller that already knows the
 /// `AHardwareBuffer` format: the start-up probe measures each candidate format,
@@ -4936,50 +4958,58 @@ pub(crate) fn allocate_ahb(
     height: u32,
     ahb_format: u32,
 ) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
-    let (buffer, ahb) =
-        allocate_ahb_with(api, width, height, ahb_format, ffi::SCANOUT_POOL_USAGE)?;
-    if is_linear(width, height, buffer.size) {
-        return Ok((buffer, ahb));
-    }
-    // gralloc gave a compressed layout. Whether the pool may *keep* it is the
-    // plane's question, not gralloc's: the two answers have to agree, because the
-    // plane's advertisement is a promise about this buffer. Where the plane names
-    // a compressed modifier for the format, the buffer stays as it is and the
-    // shim imports it as an `AHardwareBuffer` — the only importer that asks
-    // gralloc for the layout. Where it does not, forcing a linear allocation is
-    // what keeps the promise true, and it is what the pool did unconditionally
-    // before there was a compressed arm at all.
     let keep = gndrm_daemon::advertises_compressed(ahb_format);
-    if keep {
-        if !POOL_COMPRESSED_LOGGED.swap(true, Ordering::Relaxed) {
+    let ladder = gndrm_daemon::usage::pool_usage_ladder(pool_cpu_readable());
+    for (i, usage) in ladder.iter().enumerate() {
+        let (buffer, ahb) = allocate_ahb_with(api, width, height, ahb_format, *usage)?;
+        let tight = is_linear(width, height, buffer.size);
+        if tight || keep {
+            // A tight buffer always satisfies the plane; a compressed one only
+            // when the plane has named a compressed modifier for this format.
+            if !tight && !POOL_COMPRESSED_LOGGED.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "asc: pool format {ahb_format} {width}x{height} kept compressed at usage {usage:#x} (len={}); the plane advertises a compressed modifier for it",
+                        buffer.size
+                    )
+                );
+            }
+            if tight && i > 0 && !POOL_LAYOUT_LOGGED.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "asc: pool format {ahb_format} {width}x{height} needed usage {usage:#x} (not {:#x}); the plane names no compressed modifier for it",
+                        ladder[0]
+                    )
+                );
+            }
+            return Ok((buffer, ahb));
+        }
+        // Still compressed under a plane that cannot describe it. Move on only
+        // if the next rung is a different set — the ladder repeats its last rung
+        // when the session is already CPU-readable, and re-trying an identical
+        // usage can only fail the same way.
+        let has_next = ladder
+            .get(i + 1)
+            .is_some_and(|next| *next != *usage);
+        if has_next {
+            release_scanout(&buffer, ahb);
+            continue;
+        }
+        if !POOL_LAYOUT_LOGGED.swap(true, Ordering::Relaxed) {
             log_always!(
                 "{}",
                 format_args!(
-                    "asc: pool format {ahb_format} {width}x{height} kept compressed (len={}); the plane advertises a compressed modifier for it",
+                    "asc: pool format {ahb_format} {width}x{height} is compressed at every usage tried ({:x?}) and the plane names no compressed modifier for it; keeping it anyway (len={})",
+                    &ladder[..=i],
                     buffer.size
                 )
             );
         }
         return Ok((buffer, ahb));
     }
-    release_scanout(&buffer, ahb);
-    let (buffer, ahb) =
-        allocate_ahb_with(api, width, height, ahb_format, ffi::SCANOUT_POOL_USAGE_NO_OVERLAY)?;
-    if !POOL_LAYOUT_LOGGED.swap(true, Ordering::Relaxed) {
-        log_always!(
-            "{}",
-            format_args!(
-                "asc: pool format {ahb_format} {width}x{height} is not linear under COMPOSER_OVERLAY; without it {} (len={})",
-                if is_linear(width, height, buffer.size) {
-                    "linear"
-                } else {
-                    "still not linear"
-                },
-                buffer.size,
-            )
-        );
-    }
-    Ok((buffer, ahb))
+    Err(-libc::EINVAL)
 }
 
 /// One allocation attempt in `usage`. See [`allocate_ahb`].

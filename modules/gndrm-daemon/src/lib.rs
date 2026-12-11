@@ -26,6 +26,7 @@ mod props;
 pub mod pushes;
 pub mod scanout;
 pub mod server;
+pub mod usage;
 pub mod vblank;
 
 use std::collections::{HashSet, VecDeque};

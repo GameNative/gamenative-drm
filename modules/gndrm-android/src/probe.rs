@@ -42,7 +42,11 @@ fn verdict_for(
         height,
         layers: 1,
         format,
-        usage: crate::ffi::SCANOUT_POOL_USAGE,
+        // The same set `asc::allocate_ahb` allocates with, so the verdict this
+        // probe records is a verdict about the buffer the session will really
+        // hold — including whether the CPU-read field is absent, which is what
+        // decides compression on Mali (DESIGN §9.15.1).
+        usage: gndrm_daemon::usage::pool_usage(crate::asc::pool_cpu_readable(), true),
         ..Default::default()
     };
     if let Some(is_supported) = api.ahb_is_supported {

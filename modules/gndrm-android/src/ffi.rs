@@ -77,39 +77,31 @@ pub struct AHardwareBufferDesc {
 
 /// `AHARDWAREBUFFER_USAGE_*` bits the scan-out pool uses.
 ///
-/// `CPU_READ_NEVER`/`CPU_WRITE_NEVER` are both `0`, i.e. absent from `usage`
-/// when unset. The pool declares `CPU_READ_OFTEN` because the daemon locks the
-/// buffer to dump the published frame (see `asc::dump_published`); gamescope
-/// still maps the raw dma-buf to render, it does not go through the lock.
-pub const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 1 << 1;
-/// `AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN`: only the foreign-buffer copy
-/// targets carry it (see `foreign`).
-pub const AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN: u64 = 3 << 4;
-pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
-pub const AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT: u64 = 1 << 9;
-pub const AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY: u64 = 1 << 11;
+/// The values and the sets they compose live in [`gndrm_daemon::usage`], which is
+/// host-testable: the choice of bits decides whether gralloc hands back a
+/// compressed allocation or a tight one, and that behaviour differs per vendor
+/// (DESIGN §9.15.1), so it is not something to bury in an Android-only crate.
+pub use gndrm_daemon::usage::{
+    AHB_USAGE_COMPOSER_OVERLAY as AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
+    AHB_USAGE_CPU_READ_OFTEN as AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+    AHB_USAGE_CPU_WRITE_OFTEN as AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+    AHB_USAGE_GPU_COLOR_OUTPUT as AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
+    AHB_USAGE_GPU_SAMPLED_IMAGE as AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+};
 
-/// The scan-out pool's usage: CPU-readable for the panel dump, sampled by the
-/// composer, written by the GPU as a colour attachment, and usable as an
-/// overlay plane. `GPU_SAMPLED_IMAGE`/`GPU_COLOR_OUTPUT`/`COMPOSER_OVERLAY`
-/// are the flags the shim allocated with before the daemon owned the pool;
-/// `CPU_READ_OFTEN` was added afterwards for the panel dump, so the
-/// linear-and-directly-composable result does not attest this set — gralloc
-/// may pick a different layout once a CPU-visible usage is present.
-pub const SCANOUT_POOL_USAGE: u64 = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
-    | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
-    | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
-    | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
-
-/// [`SCANOUT_POOL_USAGE`] minus the overlay hint: the usage set measured to make
-/// this gralloc hand back a **linear** allocation for an 8-bit RGBA format.
+/// The scan-out pool's usage **including** the CPU-read field — the set the
+/// foreign-buffer copy targets allocate with.
 ///
-/// Only ever a retry. A buffer that came back linear under the full set keeps the
-/// overlay hint, because that hint is what lets SurfaceFlinger give the layer to
-/// the display instead of compositing it on the GPU.
-pub const SCANOUT_POOL_USAGE_NO_OVERLAY: u64 = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
-    | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
-    | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
+/// Those targets are written by the daemon on the CPU, so they must stay
+/// CPU-visible (and therefore linear); [`AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN`]
+/// is added on top. The pool itself allocates [`pool_usage`], which omits the
+/// CPU-read field unless a diagnostic is enabled this session — that omission is
+/// what lets Mali compress the pool (DESIGN §9.15.1).
+pub const SCANOUT_POOL_USAGE: u64 = gndrm_daemon::usage::pool_usage(true, true);
+
+/// [`SCANOUT_POOL_USAGE`] minus the overlay hint: the retry set that forces a
+/// tight allocation on a gralloc that compresses under `COMPOSER_OVERLAY`.
+pub const SCANOUT_POOL_USAGE_NO_OVERLAY: u64 = gndrm_daemon::usage::pool_usage(true, false);
 
 /// `native_handle_t` prefix (`<cutils/native_handle.h>`); the NDK does not
 /// expose the type. `data` is a flexible array whose first `num_fds` entries
