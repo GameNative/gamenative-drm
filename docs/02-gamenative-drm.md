@@ -275,11 +275,15 @@ documented in 06-presenter-latency.md; the shape is:
   creates.
 - **Layout per session.** BGRA (`XR24`/`AR24` byte order) is the default.
   RGBA (`XB24`/`AB24`) is chosen at `nativeStart` on SDK 36+ when
-  SurfaceFlinger's render engine is Skia GLES (`debug.renderengine.backend`,
-  else the `vulkan_renderengine`/`graphite_renderengine` aconfig flags):
-  that engine aborts on a `BGRA_8888` layer it has to draw. nubia (RedMagic)
-  devices get RGBA on every release and render engine: their display stack
-  shows a `BGRA_8888` layer with red and blue exchanged. `GNDRM_SCANOUT_LAYOUT`
+  SurfaceFlinger's render engine is Skia GLES or cannot be determined: that
+  engine aborts on a `BGRA_8888` layer it has to draw (first Android 16
+  releases) or leaves the channel order to the driver (later ones). The engine
+  is found by repeating SurfaceFlinger's own selection, which differs per
+  release (`layout.rs` `render_engine`): on SDK 36 `debug.renderengine.backend`,
+  else the `vulkan_renderengine`/`graphite_renderengine` aconfig flags and
+  their `debug.renderengine.*` overrides; from SDK 37 the flags are not read,
+  Graphite comes from `ro.surface_flinger.renderengine_graphite_vulkan`, and
+  GLES is the default. `GNDRM_SCANOUT_LAYOUT`
   (`bgra`/`rgba`) overrides the rule; the app passes the result
   (`nativeScanoutLayout()`) to the guest in the same variable, and the shim's
   request format must match it.

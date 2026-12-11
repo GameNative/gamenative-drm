@@ -1417,7 +1417,7 @@ impl Drop for ForeignSlot {
 
 /// The cursor image on the cursor layer: a daemon-owned copy of the cursor
 /// framebuffer in the session's scan-out layout (`ForeignCopy` follows the
-/// layout rule, so an RGBA session gets an RGBA layer here too).
+/// layout rule, so a GLES sdk>=36 session gets an RGBA layer here too).
 struct CursorSlot {
     ino: u64,
     layout: Layout,

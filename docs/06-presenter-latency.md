@@ -21,8 +21,7 @@ from a bare fd.
 The pool is BGRA (`BGRA_8888`, byte-for-byte DRM `XRGB8888`/`ARGB8888`) by
 default and RGBA (`RGBA_8888`, byte-for-byte `XBGR8888`/`ABGR8888`) on SDK 36+
 devices whose SurfaceFlinger render engine is Skia GLES, which aborts on a
-`BGRA_8888` layer it has to draw, and on nubia (RedMagic) devices, which show
-one with red and blue exchanged; `GNDRM_SCANOUT_LAYOUT=bgra|rgba` overrides
+`BGRA_8888` layer it has to draw; `GNDRM_SCANOUT_LAYOUT=bgra|rgba` overrides
 the choice (doc 02 §7). Either way the frames gamescope renders need no
 conversion and no shader: gamescope renders in the first format the primary
 plane offers, `XRGB8888` under BGRA and `XBGR8888` under RGBA. Under RGBA the

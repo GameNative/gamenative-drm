@@ -1498,6 +1498,11 @@ fn create_mode_blob(d: &mut Device) -> ModeBlob {
 }
 
 fn import_fb(d: &mut Device) -> (u32, u32, RawFd) {
+    import_fb_format(d, DRM_FORMAT_XBGR8888)
+}
+
+/// `import_fb` in the format `pixel_format`.
+fn import_fb_format(d: &mut Device, pixel_format: u32) -> (u32, u32, RawFd) {
     let fd = memfd(1280 * 720 * 4);
     // `call_fd` duplicates the descriptor into the daemon (SCM_RIGHTS), so the
     // test keeps this reference and closes it at the end while the daemon owns
@@ -1515,7 +1520,7 @@ fn import_fb(d: &mut Device) -> (u32, u32, RawFd) {
         &pod(&DrmModeFbCmd2 {
             width: 1280,
             height: 720,
-            pixel_format: DRM_FORMAT_XBGR8888,
+            pixel_format,
             handles: [handle, 0, 0, 0],
             pitches: [1280 * 4, 0, 0, 0],
             offsets: [0; 4],
@@ -1837,6 +1842,38 @@ fn compressed_fb_is_refused_at_the_atomic_check() {
         DRM_IOCTL_MODE_ATOMIC,
         &atomic_req(&sets, DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
     ));
+
+    // SAFETY: caller's fds.
+    unsafe {
+        libc::close(fd1);
+        libc::close(fd2);
+    }
+}
+
+/// The primary plane takes only the formats it lists: a framebuffer in the
+/// other channel order is refused, so it is composited and never published as
+/// it is.
+#[test]
+fn primary_plane_rejects_a_format_it_does_not_list() {
+    let _layout = with_layout(ScanoutLayout::Rgba8888);
+    let mut d = dev();
+    let blob = create_mode_blob(&mut d).0;
+    let (_h1, listed, fd1) = import_fb_format(&mut d, DRM_FORMAT_XBGR8888);
+    let (_h2, unlisted, fd2) = import_fb_format(&mut d, DRM_FORMAT_XRGB8888);
+
+    for flags in [
+        DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY,
+        DRM_MODE_ATOMIC_ALLOW_MODESET,
+    ] {
+        let req = atomic_req(&modeset_sets(&d, blob, unlisted), flags, 0);
+        is_err(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &req), errno::EINVAL);
+    }
+    let req = atomic_req(
+        &modeset_sets(&d, blob, listed),
+        DRM_MODE_ATOMIC_ALLOW_MODESET,
+        0,
+    );
+    ok(&call(&mut d, DRM_IOCTL_MODE_ATOMIC, &req));
 
     // SAFETY: caller's fds.
     unsafe {
