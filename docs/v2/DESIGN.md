@@ -2934,6 +2934,34 @@ that window and is called when a connection is handed the current note, but noth
 rearms it for a note sitting unread in a socket; `timeout()`'s `shim_waiting` check
 covers "no subscriber", not "subscriber has not read".
 
+**Fixed: the deadline now charges drawn frames.** Option 1 below is implemented —
+`RouteState::timeout` charges each commit tick against a budget of
+`ROUTE_SWITCH_MAX_NS` and a gap longer than `ROUTE_TICK_MAX_NS` (100 ms, a 10 fps
+floor) charges nothing, so time in which the shim had no frame to act on is not
+counted against it. A guest alternating stalls with drawing still expires after
+500 ms of real drawing; a guest permanently below the floor never expires, which is
+the intended trade because `Switching` publishes every commit exactly as `Composited`
+does.
+
+Verified on the Retroid Pocket Nova with the arm that failed, same container, payload
+`20261211.2` before and `20261211.3` after:
+
+```text
+before (wall clock)                     after (drawn frames)
+24.472 engaged                          16.881 engaged
+25.920 release stall 1454 ms            18.333 release stall 1460 ms
+26.920 wsi stall 2453 ms                19.334 wsi stall 2460 ms
+27.264 switch abandoned                 19.607 composited -> direct
+27.265 composited -> direct             19.610 shim switched
+27.265 direct -> composited             (no abandonment)
+direct = 0 / 4697                       direct = 16615 / 16619, fallback = 0
+```
+
+The stall is the same event to within 7 ms in both runs, so the A/B holds the cause
+constant and changes only the deadline. Lead window 36.4–38.0 %, picture correct,
+58 fps. `tests`: `a_stall_does_not_spend_the_attempt`,
+`drawn_frames_alone_exhaust_the_budget`.
+
 **Can the route be recovered automatically? Yes, at three levels of cost.**
 
 1. *A deadline that only advances while frames move.* Refuse to expire when the gap
