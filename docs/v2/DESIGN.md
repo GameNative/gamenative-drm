@@ -2855,7 +2855,7 @@ carrying `51ae739`: it is the only arm where gralloc will produce a compressed
 
 ---
 
-### 9.15.3 Six arms on one payload: the ladder fires, and the 500 ms race has a cause
+### 9.15.3 Six arms on one payload: the ladder fires, and the 500 ms verdict is a late note read
 
 The §9.15.2 matrix was run again, in the user's stated order, one device at a time
 with every other device's `app.gamenative` confirmed stopped first, and all three
@@ -2864,16 +2864,18 @@ devices on payload `20261211.2` — the first payload carrying the usage ladder
 
 | # | device / GPU | title | HDR | pool | plane rect | fps cap | route | key counters |
 |---|---|---|---|---|---|---|---|---|
-| 1 | Poco X7 Pro / Mali-G720 | Nidhogg | off | `rgba` ahb=1 | 1152x720+(63,0) | 60 | abandoned at 500 ms | `direct=0/2792` |
+| 1 | Poco X7 Pro / Mali-G720 | Nidhogg | off | `rgba` ahb=1 | 1152x720+(63,0) | 60 | composited | `direct=0/2792` |
 | 2 | Odin 3 / Adreno 830 | Ori | off | `bgra` ahb=5 | 1920x1080+(0,0) | 60 | direct | `direct=3193/3198 fallback=0`, lead 36.1 % |
 | 3 | Odin 3 / Adreno 830 | Witcher 3 | on | `bgra` ahb=43 | 1280x720+(0,0) | 60 | direct | `direct=4768/4772 fallback=0`, lead 36.6 % |
 | 4 | Odin 3 / Adreno 830 | Hades II | off | `bgra` ahb=5 | 1920x1080+(0,0) | **off** | direct | `direct=21226/21228`, lead 36.4 %, 356 fps |
-| 5 | RP Nova / Adreno 740 | Dave the Diver | off | `bgra` ahb=5 | 1280x960+(0,0) | off | abandoned at 500 ms | `direct=0/4697`, 59 fps after load |
+| 5 | RP Nova / Adreno 740 | Dave the Diver | off | `bgra` ahb=5 | 1280x960+(0,0) | off | composited | `direct=0/4697`, 59 fps after load |
 | 6 | RP Nova / Adreno 740 | Hades II | off | `bgra` ahb=5 | 1280x960+(0,0) | 120 | direct | `published 9600`, lead 37.2 %, 119.8 fps |
 
 All six: `measured=linear advertised=[linear]`, and every picture correct on a
-screencap. Four of six carry the route; both failures are the same 500 ms verdict
-and both are now explained.
+screencap. Four of six carry the route. Both failures are the same 500 ms verdict;
+only one of the two is explained. `composited` in the route column means the switch
+timed out and was not retried — the session is healthy and on the always-works path,
+not a failure of the picture.
 
 **The ladder is verified on hardware.** Arm 1 is the first session to print the
 third rung:
@@ -2897,36 +2899,85 @@ pool that used to be allocated linear directly is now allocated linear after two
 discarded attempts. Compression on Mali stays unreachable until the plane can name
 an ARM AFBC word, which is the E7 remainder and not this change.
 
-**The 500 ms race has a cause, and it is the loading screen.** Arm 5's first
-screencap, taken at the moment of the verdict, is Dave the Diver's load screen:
-black, a pixel-art sprite, a nearly-full progress bar, `FPS 14.3`, `GPU 0%`. The
-daemon promoted on a guest-presented commit, waited 500 ms, and withdrew the note
-while the guest was still loading — before any direct present could exist:
+**The 500 ms verdict has a cause, and it is not the shim.** Arm 5's first screencap,
+taken at the moment of the verdict, is Dave the Diver's load screen: black, a
+pixel-art sprite, a nearly-full progress bar, `FPS 14.3`, `GPU 0%`. But the load
+screen is only the trigger. The timestamps show what actually happened:
 
 ```
-direct: engaged (commit scanned out a buffer the guest presented, at crtc 1280x960+(0,0))
-direct: switch abandoned after 500 ms (the shim never presented); compositing for the rest of the session
-scanout route: composited -> direct seq=1
-scanout route: direct -> composited seq=2
+24.472  direct: engaged (commit scanned out a buffer the guest presented, at crtc 1280x960+(0,0))
+25.920  release stall: 1 commit(s) await wl_buffer.release, none for 1454ms
+26.920  wsi stall: no guest call for 2453ms last=acquire
+27.250  (guest resumes drawing)
+27.264  direct: switch abandoned after 500 ms (the shim never presented)
+27.265  scanout route: composited -> direct seq=1
+27.265  scanout route: direct -> composited seq=2
 ```
 
-The session then ran the whole way composited — `direct=0` of 4697 commits — at 59
-fps with a correct picture. So the defect is not "the shim is slow": it is that a
-**wall-clock deadline cannot distinguish a guest that is loading from a shim that is
-broken**, and the withdrawal is one-way. A load screen is the single most likely
-moment for a session to be presenting slowly, which makes this the common case, not
-an edge one.
+The note was published at 24.472 and **read at 27.265 — 2.8 s later, one millisecond
+after the daemon had already given up.** Both notes then arrived in one read, and
+`apply_route`'s seq ordering made `seq=2` (composited) win. The shim never refused the
+route; it never heard about it in time. The session then ran composited throughout —
+`direct=0` of 4697 commits — at 59 fps with a correct picture.
 
-**Arm 1 changed behaviour between payloads, and the cause is not yet separated.**
+**Why the read was late: every `poll_notes` call site is on the frame path.** The
+reader is reached from three places only — the direct present (`proxy.rs:2728`, which
+cannot run before promotion, so it is circular), the acquire path when no slot is free
+(`:3805`), and the wl release callback (`:9102`). The comment at the release callback
+states the assumption: *"a push from the daemon is read here because a release is the
+one event this shim sees on every frame."* A loading guest breaks exactly that —
+`release stall … none for 1454ms`, then no releases at all — so no note reads.
+
+So the defect is an **asymmetric clock**. The daemon measures how long the *shim* has
+had to act from the moment it published. `rearm_switch` exists precisely to restart
+that window and is called when a connection is handed the current note, but nothing
+rearms it for a note sitting unread in a socket; `timeout()`'s `shim_waiting` check
+covers "no subscriber", not "subscriber has not read".
+
+**Can the route be recovered automatically? Yes, at three levels of cost.**
+
+1. *A deadline that only advances while frames move.* Refuse to expire when the gap
+   since the previous commit exceeds a period: a guest that is not presenting cannot
+   be judged. Five lines in `commit.rs` and one `route_tests` case, no wire change.
+   Arm 5's 2.8 s stall would never burn the attempt. Arm 1 had no stall, so this does
+   not explain arm 1 on its own.
+2. *Read-evidence instead of publish-evidence.* Start the clock when the shim has
+   demonstrably read the note — a small `NoteAck { seq }` on the shim→daemon direction
+   calling the existing `rearm_switch`, or, with no wire change, the first message
+   from that connection after the publish.
+3. *A reader that is not on the frame path.* Give `poll_notes` a periodic caller (a
+   thread, or the present worker's idle tick) so a note is adopted within one poll
+   period whatever the guest is doing. This is the root fix: the current design makes
+   route adoption depend on the guest presenting, which is the one thing a loading
+   guest is not doing.
+
+**Recovery after `spent` differs by reason.** `spent` is set by two paths:
+`timeout()` (nothing was presented in time) and `disengage()` (two consecutive foreign
+commits — the compositor has its own pixels, e.g. upscaling or an overlay). The second
+is a real verdict and should stay one-way; re-engaging it would flap every time a game
+opened a menu. The first is a guess that events disproved, and it is the one worth
+re-arming once the cause is a stall rather than a refusal.
+
+**Do not simply linger in `Switching`.** It looks free — `Switching` presents every
+commit exactly as `Composited` does — but the shim's direct send is only
+failure-safe: `send_present_request` returning true means the frame was handed over and
+the shim returns without a wl commit (`proxy.rs:2709`). If the daemon then refuses it
+because the route was retired (the `request on a retired connection refused` line),
+that frame is dropped. An unbounded `Switching` widens the window for exactly that
+race, so the fix has to be a deadline that starts when the shim has read the note, not
+no deadline at all.
+
+**Arm 1 changed behaviour between payloads, and the cause is still not separated.**
 On `20261211.1` arm 1 engaged, `shim switched`, then disengaged after two foreign
-commits. On `20261211.2` the shim never presented at all. Two candidate causes and
-no experiment between them yet: (a) the ladder's extra allocate/release cycles delay
-slot init past the 500 ms deadline, or (b) Nidhogg presents 960×600 into a 1280×720
-output, so gamescope composites the pillarbox and there is no direct frame to
-present. (b) is the more likely and would mean the earlier `shim switched` was the
-route engaging on a frame the compositor then replaced. The experiment that
-separates them is an unscaled title on Mali — Hades II or Ori at the `rgba` layout
-with `gamescopeOutputResolution: off` — which does not need a payload rebuild.
+commits. On `20261211.2` the shim never presented at all. Its note was late too —
+published 29.158, read 29.662 — but the guest was active (no stall lines in that
+window), so a starved reader does not explain it by itself. Candidates: (a) the
+ladder's extra allocate/release cycles delay slot init past the deadline, or (b)
+Nidhogg presents 960×600 into a 1280×720 output, so gamescope composites the
+pillarbox and no direct present is possible at that geometry at all. (b) predicts
+that the earlier `shim switched` was the route engaging on a frame the compositor
+then replaced. The separating experiment is an unscaled title on Mali — Hades II or
+Ori at the `rgba` layout with `gamescopeOutputResolution: off` — no payload rebuild.
 
 **Two arms are not comparable to each other.** Arms 4 and 6 are the same title on
 two Adreno devices, but arm 4 runs uncapped (356 fps) at 1920×1080 and arm 6 is
