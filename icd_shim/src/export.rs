@@ -45,6 +45,10 @@ static LOGGED_QUERY: AtomicBool = AtomicBool::new(false);
 /// the images take the AHardwareBuffer route from the first one.
 static LINEAR_MODIFIER_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// One notice for the driver that imports dma-bufs but cannot describe a layout
+/// (`VK_EXT_image_drm_format_modifier` absent). See `proxy::modifier_ext_absent`.
+static MOD_EXT_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
+
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
@@ -787,6 +791,23 @@ pub unsafe fn try_create_import_image(
     }
     let create = unsafe { (*gd).f.create_image }?;
     let dev = unsafe { (*gd).real };
+    // A driver without the modifier extension cannot be told a layout, and the
+    // client's modifier node in `pNext` is then either refused or ignored. The
+    // node is unlinked and the image asked for as LINEAR tiling, which describes
+    // the same rows without the extension. The list node comes first because the
+    // create-info chain carries one or the other, never both.
+    let list_info = list as *const VkImageDrmFormatModifierListCreateInfoEXT;
+    // SAFETY: `VkImageCreateInfo` is a plain struct of scalars and pointers; the
+    // caller's value stays alive and is not modified.
+    let mut rewritten = unsafe { core::ptr::read(ci) };
+    if crate::proxy::modifier_ext_absent() && !list.is_null() {
+        rewritten.pNext = unsafe { (*list_info).pNext };
+        rewritten.tiling = VK_IMAGE_TILING_LINEAR;
+    } else if crate::proxy::modifier_ext_absent() && !explicit.is_null() {
+        rewritten.pNext = unsafe { (*explicit).pNext };
+        rewritten.tiling = VK_IMAGE_TILING_LINEAR;
+    }
+    let ci = &rewritten;
     if DMABUF_IMPORT.load(Ordering::Relaxed) != DMABUF_REFUSED {
         let res = unsafe { create(dev, ci, alloc, out) };
         if res == VK_SUCCESS {
@@ -1066,16 +1087,35 @@ unsafe fn create_dmabuf_backed(
         ..*ci
     };
     let mut image: VkImage = 0;
-    let mut linear_tiling = false;
-    let mut res = unsafe { create(dev, &ci2, alloc, &mut image) };
-    if res != VK_SUCCESS {
-        let r1 = res;
+    let (res, linear_tiling) = if crate::proxy::modifier_ext_absent() {
+        // The driver has no `VK_EXT_image_drm_format_modifier`, so it has no way
+        // to be told the layout. `VK_IMAGE_TILING_LINEAR` says the same thing
+        // without the extension: tight rows at the pitch the create asks for,
+        // which is what `VkImageCreateInfo` plus the exported fd already describe.
+        // Handing it the explicit-modifier node instead would either be refused or
+        // — worse — ignored, and an ignored layout is the sheared-scan-out failure
+        // rather than a refusal.
         ci2.pNext = &ext_img as *const _ as *const c_void;
         ci2.tiling = VK_IMAGE_TILING_LINEAR;
-        res = unsafe { create(dev, &ci2, alloc, &mut image) };
-        linear_tiling = true;
-        crate::logf!("export-emu: explicit LINEAR create {r1}; LINEAR tiling create {res}");
-    }
+        let r = unsafe { create(dev, &ci2, alloc, &mut image) };
+        if !MOD_EXT_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+            crate::logf!(
+                "export-emu: driver has no VK_EXT_image_drm_format_modifier; pool images are LINEAR-tiling (first create {r})"
+            );
+        }
+        (r, true)
+    } else {
+        let r = unsafe { create(dev, &ci2, alloc, &mut image) };
+        if r == VK_SUCCESS {
+            (r, false)
+        } else {
+            ci2.pNext = &ext_img as *const _ as *const c_void;
+            ci2.tiling = VK_IMAGE_TILING_LINEAR;
+            let r2 = unsafe { create(dev, &ci2, alloc, &mut image) };
+            crate::logf!("export-emu: explicit LINEAR create {r}; LINEAR tiling create {r2}");
+            (r2, true)
+        }
+    };
     if res != VK_SUCCESS {
         return Err(res);
     }

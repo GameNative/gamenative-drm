@@ -7686,7 +7686,7 @@ mod tests {
 
     #[test]
     fn external_memory_counts_as_present_once_it_is_core() {
-        let listed = |e: &CStr| DMA_BUF_EXTS[1..].contains(&e);
+        let listed = |e: &CStr| DMA_BUF_CORE_EXTS[1..].contains(&e) || e == MODIFIER_EXT;
         assert_eq!(import_mode(&listed, false), None);
         EXTERNAL_MEMORY_CORE.store(true, Ordering::Relaxed);
         assert_eq!(import_mode(&listed, false), Some(false));
@@ -8089,6 +8089,61 @@ mod tests {
             0,
             "unknown formats are refused"
         );
+    }
+
+    /// **A driver with dma-buf import but no modifier extension still serves
+    /// every process.** Measured on a MediaTek MT6899 / Mali-G720 after its
+    /// Android 17 update: the driver dropped `VK_EXT_image_drm_format_modifier`,
+    /// the probe refused it, and gamescope aborted in `CVulkanDevice::BInit`
+    /// because no ICD answered `vkCreateInstance`.
+    ///
+    /// The extension is not what makes dma-buf import work — LINEAR tiling plus a
+    /// row pitch is — so its absence is not a refusal. What changes is which route
+    /// each caller takes: a guest keeps the `AHardwareBuffer` import its device
+    /// has proven, and a process that can only import dma-bufs continues LINEAR-only
+    /// rather than not starting.
+    /// `has` over a fixed list of extension names.
+    fn has_in<'a>(set: &'a [&'static CStr]) -> impl Fn(&CStr) -> bool + 'a {
+        move |e: &CStr| set.iter().any(|x| **x == *e)
+    }
+
+    #[test]
+    fn a_driver_without_the_modifier_extension_is_still_usable() {
+        let full: [&CStr; 5] = [
+            c"VK_KHR_external_memory",
+            c"VK_KHR_external_memory_fd",
+            c"VK_EXT_external_memory_dma_buf",
+            c"VK_EXT_image_drm_format_modifier",
+            c"VK_ANDROID_external_memory_android_hardware_buffer",
+        ];
+        let no_mod: [&CStr; 4] = [
+            c"VK_KHR_external_memory",
+            c"VK_KHR_external_memory_fd",
+            c"VK_EXT_external_memory_dma_buf",
+            c"VK_ANDROID_external_memory_android_hardware_buffer",
+        ];
+        let full_has = has_in(&full);
+        let no_mod_has = has_in(&no_mod);
+
+        // Everything present: dma-buf import with a describable layout, unchanged.
+        assert_eq!(decide_import(&full_has, true), Some(ImportMode::DmaBuf));
+        assert_eq!(decide_import(&full_has, false), Some(ImportMode::DmaBuf));
+
+        // Modifier missing, guest: the AHB route, which needs no extension.
+        assert_eq!(decide_import(&no_mod_has, true), Some(ImportMode::Ahb));
+
+        // Modifier missing, gamescope: dma-buf import, LINEAR only — not a refusal.
+        assert_eq!(
+            decide_import(&no_mod_has, false),
+            Some(ImportMode::DmaBufLinearOnly)
+        );
+
+        // A driver with neither the core trio nor AHB is still refused, and the
+        // reason names the core extension rather than the modifier one.
+        let bare: [&CStr; 0] = [];
+        let bare_has = has_in(&bare);
+        assert_eq!(decide_import(&bare_has, false), None);
+        assert_eq!(decide_import(&bare_has, true), None);
     }
 
     /// Only the scan-out pool's layout is accepted by default, so a guest cannot
@@ -9876,12 +9931,20 @@ unsafe fn slice_or_empty<'a, T>(p: *const T, n: usize) -> &'a [T] {
 
 // ------------------------------------------------------- prereq probe
 
-const DMA_BUF_EXTS: [&CStr; 4] = [
+/// The dma-buf extensions without which no dma-buf import is possible at all.
+///
+/// `VK_EXT_image_drm_format_modifier` is deliberately **not** here: it is the
+/// extension that lets a caller *describe* a buffer's layout, and a driver
+/// without it can still import LINEAR rows. Whether its absence is fatal depends
+/// on what the caller asks for, which is what [`import_mode`] decides.
+const DMA_BUF_CORE_EXTS: [&CStr; 3] = [
     c"VK_KHR_external_memory",
     c"VK_KHR_external_memory_fd",
     c"VK_EXT_external_memory_dma_buf",
-    c"VK_EXT_image_drm_format_modifier",
 ];
+
+/// The extension that lets a caller describe a buffer's layout.
+const MODIFIER_EXT: &CStr = c"VK_EXT_image_drm_format_modifier";
 
 const AHB_EXTS: [&CStr; 2] = [
     c"VK_KHR_external_memory",
@@ -9893,22 +9956,93 @@ const AHB_EXTS: [&CStr; 2] = [
 /// the list does not mean the driver lacks it.
 static EXTERNAL_MEMORY_CORE: AtomicBool = AtomicBool::new(false);
 
+/// Set when the driver imports dma-bufs but has no
+/// `VK_EXT_image_drm_format_modifier` — measured on a MediaTek MT6899 / Mali-G720
+/// after its Android 17 update, which ships a driver that dropped the extension.
+///
+/// Such a driver can still import a LINEAR buffer: the layout is implicit in
+/// `VK_IMAGE_TILING_LINEAR` plus the row pitch, which needs no extension. What it
+/// cannot do is honour a modifier, so the shim stops handing it one — the export
+/// and import creates take the LINEAR-tiling shape, and the extension the shim
+/// serves to gamescope reports `DRM_FORMAT_MOD_LINEAR` only.
+///
+/// Without this the prerequisite probe refused every driver on that device and
+/// `gamescope` aborted in `CVulkanDevice::BInit` (`vkCreateInstance` returned
+/// `VK_ERROR_INCOMPATIBLE_DRIVER`), because the probe is a hard gate: one missing
+/// extension means no driver at all.
+static MODIFIER_EXT_ABSENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the active driver imports dma-bufs but cannot describe their layout.
+#[must_use]
+pub fn modifier_ext_absent() -> bool {
+    MODIFIER_EXT_ABSENT.load(Ordering::Relaxed)
+}
+
+/// Whether the notice for the extension the shim serves on such a driver has been
+/// printed, so a per-device query does not repeat it.
+static MOD_EXT_FAKED: AtomicBool = AtomicBool::new(false);
+
+/// How slots reach the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportMode {
+    /// dma-buf import, and the driver can describe a buffer's layout.
+    DmaBuf,
+    /// dma-buf import, but the driver cannot describe a layout: LINEAR only.
+    DmaBufLinearOnly,
+    /// `AHardwareBuffer` import.
+    Ahb,
+}
+
+/// [`import_mode`]'s decision, without the side effects.
+fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportMode> {
+    let ahb = allow_ahb && AHB_EXTS.iter().all(|e| has(e));
+    let Some(missing) = DMA_BUF_CORE_EXTS.iter().copied().find(|e| !has(e)) else {
+        if has(MODIFIER_EXT) {
+            return Some(ImportMode::DmaBuf);
+        }
+        // dma-buf import is available, a modifier is not. A guest prefers the
+        // route its own device has proven — the `AHardwareBuffer` import needs no
+        // extension and is what an Adreno system driver takes anyway — while a
+        // process that can only import dma-bufs (gamescope, which imports the
+        // clients' buffers) continues in LINEAR-only mode rather than not starting.
+        return Some(if ahb {
+            ImportMode::Ahb
+        } else {
+            ImportMode::DmaBufLinearOnly
+        });
+    };
+    if ahb {
+        return Some(ImportMode::Ahb);
+    }
+    crate::log_reason!("proxy prereq: device lacks {}", missing.to_str().unwrap());
+    None
+}
+
 /// How swapchain slots reach the driver, from its device extensions: `Some(false)`
 /// for dma-buf import, `Some(true)` for `AHardwareBuffer` import (only when
 /// `allow_ahb`), `None` when neither set is complete.
 fn import_mode(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<bool> {
     let core = EXTERNAL_MEMORY_CORE.load(Ordering::Relaxed);
     let has = |e: &CStr| has(e) || (core && e == c"VK_KHR_external_memory");
-    let missing = DMA_BUF_EXTS.iter().copied().find(|e| !has(e));
-    let Some(missing) = missing else {
-        return Some(false);
-    };
-    if allow_ahb && AHB_EXTS.iter().all(|e| has(e)) {
-        return Some(true);
+    match decide_import(&has, allow_ahb)? {
+        ImportMode::DmaBuf => Some(false),
+        ImportMode::Ahb => {
+            if !has(MODIFIER_EXT) {
+                crate::logi!(
+                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers"
+                );
+            }
+            Some(true)
+        }
+        ImportMode::DmaBufLinearOnly => {
+            MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
+            crate::logi!(
+                "proxy prereq: no {MODIFIER_EXT:?}; dma-buf import is LINEAR-only, \
+                 so nothing may describe this driver's layout as a modifier"
+            );
+            Some(false)
+        }
     }
-    crate::log_reason!("proxy prereq: device lacks {}",
-        missing.to_str().unwrap());
-    None
 }
 
 fn dev_exts_satisfied(
@@ -10530,7 +10664,7 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
                 extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
                 specVersion: 0,
             };
-            n as usize + 4 + shim_wsi.len()
+            n as usize + 5 + shim_wsi.len()
         ];
         let mut got = n;
         let res = real(pd, layer, &mut got, buf.as_mut_ptr());
@@ -10541,6 +10675,7 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
         let mut has_hdr_metadata = false;
         let mut has_robustness2 = false;
         let mut has_placed = false;
+        let mut has_modifier_ext = false;
         let mut has_divisor_ext = false;
         let mut has_divisor_khr = false;
         for i in 0..got as usize {
@@ -10562,6 +10697,9 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             }
             if name == crate::placed::EXT_NAME {
                 has_placed = true;
+            }
+            if name == MODIFIER_EXT {
+                has_modifier_ext = true;
             }
             if name == crate::divisor::EXT_NAME {
                 has_divisor_ext = true;
@@ -10589,6 +10727,32 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             buf[kept] = prop;
             kept += 1;
             crate::logf!("proxy: advertised VK_EXT_hdr_metadata (driver does not list it)");
+        }
+        if !has_modifier_ext && layer.is_null() && modifier_ext_absent() {
+            // The driver imports LINEAR dma-bufs but has no modifier extension, so
+            // it cannot describe a layout. The shim can, and does: it serves every
+            // modifier entry point itself (`export::gn_vk*`), answering LINEAR for
+            // the queries and creating LINEAR-tiled images for the creates, which
+            // is exactly what this driver can honour.
+            //
+            // gamescope needs to *see* the name: it sets `m_bSupportsModifiers`
+            // from the device extension list alone, and with that false it takes a
+            // path that never reaches the pool — measured on the MT6899 after its
+            // Android 17 update, where the probe refused the driver outright.
+            let mut prop = VkExtensionProperties {
+                extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                specVersion: 1,
+            };
+            for (j, b) in MODIFIER_EXT.to_bytes().iter().enumerate() {
+                prop.extensionName[j] = *b as std::os::raw::c_char;
+            }
+            buf[kept] = prop;
+            kept += 1;
+            if !MOD_EXT_FAKED.swap(true, Ordering::Relaxed) {
+                crate::logf!(
+                    "proxy: advertised {MODIFIER_EXT:?} (driver does not list it; the shim serves LINEAR only)"
+                );
+            }
         }
         if !has_robustness2 && layer.is_null() && FAKE_ROBUSTNESS2.load(Ordering::Relaxed) {
             let mut prop = VkExtensionProperties {
@@ -12041,7 +12205,19 @@ unsafe extern "C" fn gn_vkCreateDevice(
     if import_ahb && !AHB_MODE_LOGGED.swap(true, Ordering::Relaxed) {
         crate::logf!("proxy device: importing swapchain slots as AHardwareBuffers");
     }
-    let add_exts: &[&CStr] = if import_ahb { &AHB_EXTS } else { &DMA_BUF_EXTS };
+    // A driver that does not export the modifier extension must not be asked to
+    // enable it: `vkCreateDevice` fails the whole call with
+    // `VK_ERROR_EXTENSION_NOT_PRESENT`. The shim serves the name itself (see
+    // `gn_vkEnumerateDeviceExtensionProperties`), so it is requested only when
+    // the driver has it.
+    let dma_buf_add: Vec<&CStr> = {
+        let mut v = DMA_BUF_CORE_EXTS.to_vec();
+        if !modifier_ext_absent() {
+            v.push(MODIFIER_EXT);
+        }
+        v
+    };
+    let add_exts: &[&CStr] = if import_ahb { &AHB_EXTS } else { &dma_buf_add };
     let mut n: usize = 0;
     let names = unsafe {
         slice_or_empty(
@@ -12088,6 +12264,12 @@ unsafe extern "C" fn gn_vkCreateDevice(
                 && !have.iter().any(|h| h.as_c_str() == n_))
             || (strip_robustness2 && n_ == c"VK_EXT_robustness2")
             || (crate::placed::faked() && n_ == crate::placed::EXT_NAME)
+            // Advertised upward, never forwarded: the driver has no such
+            // extension, and asking it to enable one it does not export fails the
+            // whole create with `VK_ERROR_EXTENSION_NOT_PRESENT` (measured: -7 on
+            // gamescope's device create, which enables every extension it sees).
+            // The shim answers those entry points itself.
+            || (modifier_ext_absent() && n_ == MODIFIER_EXT)
         {
             crate::logf!("proxy device: masking {}",
                 n_.to_string_lossy());
