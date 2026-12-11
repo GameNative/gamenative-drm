@@ -2549,6 +2549,15 @@ Three rules fall out, and the first two are new:
   SC` at **+692 224 B (8.3 %)**. The overlay hint is not what costs compression on Mali — the CPU
   read is — and the overlay-bearing mode is the **cheaper** of the two.
 
+**The fix is a ladder, not a set, because the two vendors need opposite moves to force a tight
+allocation.** `pool_usage_ladder` is, in order: `SAMP|COLOR|OVERLAY` (`0xb00`, the compressing set),
+`SAMP|COLOR` (`0x300`, Adreno's linear-forcing lever), and `CPU_READ|SAMP|COLOR` (`0x303`, Mali's).
+`asc::allocate_ahb` walks it, stopping at the first tight allocation, and keeps a compressed one only
+when the plane names a compressed modifier for that format. The third rung is not decoration: with
+`CPU_READ` dropped, rungs 1 *and* 2 both come back compressed on Mali, so without it the pool would
+hold a compressed buffer while the plane advertised LINEAR — §9.12's mismatch, silently, on every
+Mali session. Adding the CPU-read field back is the only remaining lever there.
+
 Consequences worth stating plainly:
 
 * **The pool is linear on Mali today because of a diagnostic flag.** `SCANOUT_POOL_USAGE` sets
