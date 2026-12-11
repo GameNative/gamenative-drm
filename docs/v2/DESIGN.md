@@ -2514,10 +2514,55 @@ format   usage   fd length   tight      verdict
 ```
 
 So on Adreno the pool's own usage set (`0xb03`) is what compresses format 1 and `0x300` is tight,
-while on Mali `0xb03` is tight and `0x300` compresses. **No single `SCANOUT_POOL_USAGE` compresses on
-both**, which means E7's "keep what gralloc gives" needs the usage set to follow the measured
-verdict per vendor — not just the modifier list. That is the concrete shape of the remaining work,
-and it is only visible because a second device existed to measure.
+while on Mali `0xb03` is tight and `0x300` compresses. **No single `SCANOUT_POOL_USAGE` in that
+sweep compresses on both**, which means E7's "keep what gralloc gives" cannot reuse one usage set
+chosen for the modifier list alone.
+
+**That sweep was missing a cell, and the missing cell is the useful one.** A later probe
+(`gn-usage-matrix`, which sweeps single bits and reads the modifier back) found the set that
+compresses on Mali **and keeps the overlay hint**:
+
+```text
+Mali-G720, MT6899, 1920x1080, format 1 (R8G8B8A8), gralloc sizes measured:
+  usage 0xb03  CPU_READ_OFTEN | SAMPLED | COLOR_OUTPUT | OVERLAY   8 294 400  LINEAR
+  usage 0xb02  CPU_READ_RARELY | SAMPLED | COLOR_OUTPUT | OVERLAY   8 294 400  LINEAR   ← what ships
+  usage 0xb00  SAMPLED | COLOR_OUTPUT | OVERLAY                     8 486 912  COMPRESSED  (mod 0x…072)
+  usage 0xa00  COLOR_OUTPUT | OVERLAY                              8 986 624  COMPRESSED  (mod 0x…351)
+  usage 0x300  SAMPLED | COLOR_OUTPUT                              8 986 624  COMPRESSED  (mod 0x…351)
+  usage 0x200  COLOR_OUTPUT alone                                  8 986 624  COMPRESSED  (mod 0x…351)
+  usage 0x100  SAMPLED alone                                       8 294 400  LINEAR
+  usage 0x800  OVERLAY alone                                       8 294 400  LINEAR
+  usage 0x302  CPU_READ_RARELY | SAMPLED | COLOR_OUTPUT             8 294 400  LINEAR
+```
+
+Three rules fall out, and the first two are new:
+
+* **`GPU_COLOR_OUTPUT` is necessary.** `0x100` and `0x800` are both linear; nothing compresses
+  unless the buffer is a render target.
+* **Any CPU-readable bit *suppresses* compression on Mali.** `0xb02` and `0xb03` differ from
+  `0xb00` only in the `CPU_READ_*` field, and both are linear. This is the bit the pool carries
+  **for the panel dump alone** — `AHardwareBuffer_lock` in `asc::content_sample` — and that whole
+  path is already disabled unless `GNDRM_DUMP_DIR` is set.
+* **`COMPOSER_OVERLAY` selects a different AFBC mode, not linear.** `0xb00` (overlay + sampled +
+  color output) compresses into `0x08…0072` = `AFBC 32x8 | YTR | SPLIT | SPARSE` with **+192 512 B
+  (2.3 %)**, while the overlay-less `0x300` gives `0x08…0351` = `AFBC 16x16 | YTR | SPARSE | TILED |
+  SC` at **+692 224 B (8.3 %)**. The overlay hint is not what costs compression on Mali — the CPU
+  read is — and the overlay-bearing mode is the **cheaper** of the two.
+
+Consequences worth stating plainly:
+
+* **The pool is linear on Mali today because of a diagnostic flag.** `SCANOUT_POOL_USAGE` sets
+  `CPU_READ`, and the daemon's own constant is `1 << 1` = `CPU_READ_RARELY` (2) while the NDK's
+  `AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN` is **3** — so the product allocates `0xb02` and every tool
+  that links `<android/hardware_buffer.h>` allocates `0xb03`. Both are linear on Mali; the tables and
+  the product were never the same set. Dropping the read bit when the dump is off would make the
+  pool compressed on this device at 2.3 % overhead with no modifier table at all.
+* **The platform *does* report the modifier on MediaTek.** `/vendor/lib64/hw/mapper.mediatek.so`
+  exports `drm_modifier_from_handle(private_handle_t*)` and returns the exact word
+  (`0x0800000000000072`, `0x0800000000000351`, and `0` for linear). This corrects §9.15's "nothing on
+  the platform can confirm it is right" — on this SoC something can. The caveat is that it is a
+  vendor-private symbol, not an NDK API, so using it makes the advertisement a measurement on
+  devices that have it and a fallback elsewhere.
 
 Two consequences worth stating while they are cheap:
 
