@@ -3294,6 +3294,103 @@ counters, not a reading of the pixels — it is corrected in place.
 
 ---
 
+### 9.18 An OS update deleted a driver extension, and a hard gate made that fatal
+
+The Poco X7 Pro took an OTA from Android 16 to **Android 17 / SDK 37** between two
+sessions. The next launch of a gamescope container did not composite badly — it aborted
+before its first frame, three times, each time one gate further in:
+
+```text
+[1] gn-vkshim: proxy prereq: device 'Mali-G720 MC7' api 1.3.278 vendor 0x13b5 …
+    gn-vkshim: proxy prereq: device lacks VK_EXT_image_drm_format_modifier
+    gn-vkshim: proxy prereq: FAILED
+    gn-vkshim: no driver selected [shim …]: every entry point resolves to NULL
+    [gamescope] [Error] vulkan: vkCreateInstance failed (VkResult: -9)
+    libc: rendervulkan.cpp:317: assertion "instance" failed            → SIGABRT
+
+[2] gn-vkshim: proxy prereq: passed
+    [gamescope] [Info] vulkan: physical device supports DRM format modifiers
+    [gamescope] [Error] vulkan: vkCreateDevice failed (VkResult: -7)
+
+[3] gn-vkshim: proxy prereq: passed
+    gn-vkshim: proxy device: masking VK_EXT_image_drm_format_modifier
+    gn-vkshim: export-emu: dma-buf import failed (-1000158000), importing pool buffer as AHardwareBuffer
+    direct: engaged … crtc 1280x720+(0,0)
+    direct: shim switched (first direct present ino=6869)              → picture correct
+```
+
+**The measurement.** The extension is gone from the new blob, not merely unadvertised:
+`strings /vendor/lib64/egl/mt6899/libGLES_mali.so | grep -c VK_EXT_image_drm_format_modifier`
+answers **0** on a 52 420 008-byte library (the previous blob was 52 354 720 B, vendor
+build 2026-11-25), and the independent `gn-mod-probe` reports
+`EXT_image_drm_format_modifier=0  EXT_external_memory_dma_buf=1`, *"no DRM format modifier
+support"*. `GNDRM_SCANOUT_LAYOUT` and the layout rule are unchanged; §9.15's format
+asymmetry is simply no longer reachable on this device.
+
+**Why the first two gates were wrong to exist.** The extension is not what makes dma-buf
+import work — `VK_IMAGE_TILING_LINEAR` plus a row pitch is, and that needs no extension
+at all (this is the same fact §9.12 and §9.15 established for the *plane*; it applies to
+the *ICD* too). So the prerequisite probe was refusing a driver that can do the job, and
+the honest model is a mode:
+
+| driver | guest (`allow_ahb`) | gamescope | why |
+|---|---|---|---|
+| core trio + modifier ext | `ImportMode::DmaBuf` | `DmaBuf` | full vocabulary |
+| core trio only | `Ahb` | `DmaBufLinearOnly` | a guest keeps its proven AHB import; a dma-buf-only process is LINEAR |
+| no core trio | `None` | `None` | genuinely unusable |
+
+`decide_import` answers that table with no side effects, so it is a host test
+(`a_driver_without_the_modifier_extension_is_still_usable`), and `modifier_ext_absent()`
+records the mode for the rest of the process.
+
+**Advertised upward, masked downward — and both are required.** gamescope sets
+`m_bSupportsModifiers` **from the device extension list alone**
+(`rendervulkan.cpp:485`–`:500`) and takes a different path when it is false — one that
+never reaches a flippable pool image. So the shim adds the name to what it reports upward.
+But gamescope also enables every name it sees (`:708`–`:712`), and a driver asked to
+create a device with an extension it does not export fails the whole call: that is the
+`-7` in stage [2], `VK_ERROR_EXTENSION_NOT_PRESENT`. The name therefore has to be stripped
+from the list forwarded to `vkCreateDevice`. Advertising without masking is a dead
+compositor, and masking without advertising is a compositor that never uses the pool.
+
+**The creates take the LINEAR shape directly.** With the modifier absent, an
+explicit-modifier create is not merely refused: a driver that ignores the node lays the
+image out linearly *inside* a compressed allocation, which is §9.12's silent corruption.
+Both `create_dmabuf_backed` and `try_create_image` therefore drop the explicit-modifier
+node and ask for `VK_IMAGE_TILING_LINEAR`, which cannot be misread.
+
+**What it costs, stated plainly.** This driver also refuses the dma-buf route itself —
+`-1000158000` is `VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT` on an *external
+LINEAR-tiling* image — so the session is carried by the `AHardwareBuffer` fallback, the
+same route an Adreno system driver takes. There is no compressed direct route on this
+device now, and the whole AFBC/usage matrix in §9.15 was measured on the **previous**
+blob, so none of it applies to this driver.
+
+**Verified.** Both devices, same container, payload `20261211.3` with `add72544…` pushed
+into `files/gamescope/lib/`:
+
+| | Poco X7 Pro / Mali-G720, A17 | RP Nova / Adreno 740, API 33 |
+|---|---|---|
+| probe | `no VK_EXT_image_drm_format_modifier; dma-buf import is LINEAR-only` → passed | `Turnip Adreno (TM) 740` → passed |
+| new branches taken | mask, LINEAR-tiling, AHB fallback, all logged | **none** (all five strings absent from the log) |
+| route | engaged, `direct=4540/4545`, `fallback=29` | engaged, `published 10800`, lead 35.0 % |
+| picture | Ori title screen, warm sunset | Hades II menu, correct |
+
+The second column is the regression arm and the more important one: on a driver that has
+the extension, the fix is inert — the full dma-buf path is taken exactly as before. An
+A/B on the Nova with the pre-fix ICD (`a1f23895…`) produced the same engaged route, the
+same lead (36.2–36.5 % vs 35.0 %) and the same pre-existing guest
+`release stall: … present=0 rel=` line, which is therefore not attributable to this change.
+`show avg` differed by 81 µs (461 vs 380 µs); that is one run each and not a measurement
+of the change.
+
+**The lesson worth carrying.** A prerequisite probe that is a hard gate converts a driver
+regression into a dead compositor. It should classify *how* a driver can be used.
+And: an OS update can remove a driver extension, so anything measured on a vendor blob is
+valid only for that blob's build.
+
+---
+
 ## 10. What this does not buy
 
 - **Not watts.** A 9-point CPU change on this stack produced *no* measurable watt

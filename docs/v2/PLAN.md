@@ -818,15 +818,33 @@ under the two-PR rule.
 `vendor=other advertised=[linear]` as designed. So the paragraph above is Adreno's behaviour,
 not RGBA's, and E7's portability half is now verified on two vendors rather than argued from one.
 
-That run also found two defects that belong to no vendor and are cheaper than E7's remainder:
-the switch handshake loses a 500 ms race against a shim whose note reader ran ~505 ms behind
-(the verdict arrived 4 ms after the abandon, and `spent` then blocks re-engagement for the
-session), and one composite commit disengages the route for good on a title that alternates
-between scanning out the guest's buffer and compositing its own. Both are in `DESIGN.md` §9.15.
+That run also found two defects that belong to no vendor. **Both are now named, one is
+fixed:** the switch handshake lost a 500 ms race against a shim whose note reader ran
+~505 ms behind (the verdict arrived 4 ms after the abandon, and `spent` then blocked
+re-engagement for the session) — **fixed in `5917349` + `3dcb5c5`**, because the deadline
+spent wall time while the only thing that can read a note is the frame path, so the budget
+now charges *drawn frames*; verified A/B on the Nova (`direct` 0/4697 → 16615/16619 on the
+same container) and shipped as payload `20261211.3`, with five regression arms passing
+(`4447c88`, `DESIGN.md` §9.15.3). What remains is the other one: one composite commit
+disengages the route for good on a title that alternates between scanning out the guest's
+buffer and compositing its own. Both are in `DESIGN.md` §9.15.
 
 **The same finding, stated as its own problem:** `layout.rs` forces `Rgba8888` on API 36+ with
-a GLES render engine, and `Rgba8888` with HDR off puts the pool on format 1. On Adreno that
-costs the direct route outright. That is worth a step of its own and is not E7's to fix.
+a GLES render engine (`layout.rs:98`), and `Rgba8888` with HDR off puts the pool on format 1. On
+Adreno that costs the direct route outright. That is worth a step of its own and is not E7's to
+fix — it is item 3 of `HANDOVER.md`, and it is a **live default on every Android 16+ Adreno**, not
+a hypothetical.
+
+**Parked (this round), deliberately and with the mechanism left in place.** The arm stays in the
+tree, opt-in and off; parking it changes nothing a default session executes. It is parked because
+all three of its blockers are outside E7: on Adreno compression and the route are mutually
+exclusive *by pool format* (format 1 compresses, format 1 does not route); on Mali the routing
+format compresses but `advertises_compressed` names Qualcomm UBWC only, so the plane cannot
+describe an Arm word and a constant with no producer would advertise a layout nothing allocates;
+and the instrument that would say why (libliftoff's debug scope) is dead in this fork. Reopen
+when one of those changes: the Adreno pool-format rule, a source for an AFBC/SBWC mode word at
+plane-build time, or `0052-A56`. The cost of parking is that the arm rots — six tests and three
+steps of code that no default session runs.
 
 **Risk, named before the run.**
 
@@ -893,6 +911,34 @@ keeps its record here rather than moving.
   not fire, and the direct route engaged anyway (`dr=direct`, 95 862 of 95 867
   presents, `fallback=0`). A screenshot showed a correct picture. `DESIGN.md`
   §9.13.1 has the log.
+
+### E8, closed at `1ac083a`
+
+`HANDOVER.md` is the artifact: what is live per device, what shipped in which payload,
+what is in the tree but in no payload, the four audits with their numbers, and the open
+items in the order worth taking them. It exists because the state that costs a successor
+the most is not in either long document — it is *which device is running which `.so`*.
+
+* **Audits, all four green** against the shipped payload `20261211.3`: `check-exports.sh`
+  (20 / 3 / 7 / 14 exports, all matching), `check-elf-deps.sh` (every artifact's undefined
+  set provided), `check-no-libandroid.sh` (87 ELFs, none NEEDs `libandroid.so`, one
+  documented exemption), `check-payload-closure.sh` (no UNRESOLVED or MISSING). No new
+  artifact was introduced, so no audit list changed.
+* **Gates green**: `cargo test --workspace` (144 + 2 + 13 · 158 + 42 + 8 + 1 · 5 + 4 + 9 +
+  16 + 2), `cargo clippy --workspace --all-targets -D warnings` clean,
+  `tools/build-android.sh` PASS. The one gate that cannot pass is cross-target clippy for
+  `gndrm-android` (14 pre-existing `needless_borrow` lints that appear only when the crate
+  is compiled for `aarch64-linux-android`); recorded, not fixed.
+* **Two-PR rule held**: no gamescope patch was added, the highest is still `0051-A55`, and
+  the next number is `0052-A56`.
+* **The one artifact-level gap, stated rather than smoothed over**: the Android 17 shim fix
+  (`1ac083a`, `DESIGN.md` §9.18) is committed but in **no payload** — it reached the Poco
+  and the Nova by
+  pushing `libadrenotools_gamescope.so` into an already-extracted payload, so a re-extract
+  reverts it. Cutting `20261211.4` is the first open item in `HANDOVER.md`, and the app
+  side of it is an APK rebuild that was out of scope for this round.
+* **E7 parked**, with the reason and the reopen condition written into its own section
+  above and into `HANDOVER.md` §5 rather than left as an unexplained inactive arm.
 
 ---
 
