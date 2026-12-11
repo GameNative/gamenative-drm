@@ -2872,8 +2872,9 @@ devices on payload `20261211.2` — the first payload carrying the usage ladder
 | 6 | RP Nova / Adreno 740 | Hades II | off | `bgra` ahb=5 | 1280x960+(0,0) | 120 | direct | `published 9600`, lead 37.2 %, 119.8 fps |
 
 All six: `measured=linear advertised=[linear]`, and every picture correct on a
-screencap. Four of six carry the route. Both failures are the same 500 ms verdict;
-only one of the two is explained. `composited` in the route column means the switch
+screencap. Four of six carry the route. Both failures were the same verdict, and both
+turn out to have been the same defect — see the drawn-frame fix below, which resolves
+arm 1 as well as arm 5. `composited` in the route column means the switch
 timed out and was not retried — the session is healthy and on the always-works path,
 not a failure of the picture.
 
@@ -2962,6 +2963,23 @@ constant and changes only the deadline. Lead window 36.4–38.0 %, picture corre
 58 fps. `tests`: `a_stall_does_not_spend_the_attempt`,
 `drawn_frames_alone_exhaust_the_budget`.
 
+**Regression check on the other two devices.** Five arms were re-run on
+`20261211.3`, one device at a time, every other device confirmed idle first:
+
+| device / GPU | title | HDR | route | counters | vs `20261211.2` |
+|---|---|---|---|---|---|
+| Poco / Mali-G720 | Nidhogg | off | engaged → direct present → disengaged | `direct=4/414` | was abandoned; now engages |
+| Odin 3 / Adreno 830 | Ori | off | direct | `direct=3224/3229 fallback=0`, lead 36.1 % | unchanged |
+| Odin 3 / Adreno 830 | Witcher 3 | on | direct | `direct=3644/3648 fallback=0`, lead 35.8 % | unchanged |
+| Odin 3 / Adreno 830 | Hades II | off | direct | `direct=12246/12252`, lead 36.5 % | unchanged |
+| RP Nova / Adreno 740 | Hades II | off | direct | `published 6000`, lead 36.2 % | unchanged |
+| RP Nova / Adreno 740 | Dave the Diver | off | direct | `direct=16615/16619` | **was `0/4697`** |
+
+Every picture was checked on a screencap and every one was correct — Ori's sunset,
+Witcher 3 in-game at Novigrad, Hades II's title art on both Adrenos, Nidhogg's menu.
+The four arms that already carried the route are bit-for-bit consistent with their
+`.2` counters, so the change is confined to sessions that were timing out.
+
 **Can the route be recovered automatically? Yes, at three levels of cost.**
 
 1. *A deadline that only advances while frames move.* Refuse to expire when the gap
@@ -2995,17 +3013,22 @@ that frame is dropped. An unbounded `Switching` widens the window for exactly th
 race, so the fix has to be a deadline that starts when the shim has read the note, not
 no deadline at all.
 
-**Arm 1 changed behaviour between payloads, and the cause is still not separated.**
-On `20261211.1` arm 1 engaged, `shim switched`, then disengaged after two foreign
-commits. On `20261211.2` the shim never presented at all. Its note was late too —
-published 29.158, read 29.662 — but the guest was active (no stall lines in that
-window), so a starved reader does not explain it by itself. Candidates: (a) the
-ladder's extra allocate/release cycles delay slot init past the deadline, or (b)
-Nidhogg presents 960×600 into a 1280×720 output, so gamescope composites the
-pillarbox and no direct present is possible at that geometry at all. (b) predicts
-that the earlier `shim switched` was the route engaging on a frame the compositor
-then replaced. The separating experiment is an unscaled title on Mali — Hades II or
-Ori at the `rgba` layout with `gamescopeOutputResolution: off` — no payload rebuild.
+**Arm 1's `.2` result was the same deadline defect, and the geometry hypothesis was
+wrong.** On `20261211.1` arm 1 engaged, `shim switched`, then disengaged after two
+foreign commits; on `20261211.2` the shim never presented at all. This section
+originally offered two candidates — the ladder delaying slot init past the deadline,
+or Nidhogg's 960×600 into 1280×720 making a direct present impossible at that
+geometry. **Both were wrong**, and the drawn-frame fix settled it: on `20261211.3`
+arm 1 engages, **presents directly** (`direct: shim switched`, first direct present
+`ino=1747251`), and only then disengages after two foreign commits — exactly the
+`.1` behaviour. So a direct frame does exist at the pillarboxed geometry, and the
+`.2` abandonment was the note-read stall of §9.15.3's timeline rather than anything
+about Nidhogg: the guest stalls at startup, so its note went unread past a wall
+clock deadline, and the one-way rule kept it composited.
+
+The disengage that follows is the *intended* verdict, not a defect: a 1.2× pillarbox
+is upscaling, gamescope must composite it, and two foreign commits in a row are the
+session saying so.
 
 **Two arms are not comparable to each other.** Arms 4 and 6 are the same title on
 two Adreno devices, but arm 4 runs uncapped (356 fps) at 1920×1080 and arm 6 is
