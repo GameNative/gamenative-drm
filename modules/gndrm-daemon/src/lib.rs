@@ -779,15 +779,39 @@ impl Route {
     }
 }
 
-/// How long a session may sit in [`Route::Switching`] before the daemon gives up
-/// and returns to the composited route.
+/// How much time a session may spend in [`Route::Switching`] **while it is
+/// actually drawing** before the daemon gives up and returns to the composited
+/// route.
 ///
 /// Sixty periods at a 120 Hz panel, the same order as the release watch's own
 /// bound. A failed switch costs those frames at today's behaviour and nothing
 /// worse; the deadline exists because a shim that never reads its notes would
 /// otherwise leave the session engaged forever with the compositor still
 /// painting, which looks like a route that does nothing.
+///
+/// **Drawn time, not wall time.** A commit tick charges this budget only for the
+/// gap since the previous tick, and a gap longer than
+/// [`ROUTE_TICK_MAX_NS`] charges nothing at all — see [`RouteState::timeout`] for
+/// why a wall-clock deadline is the wrong instrument here. Measured on the
+/// Retroid Pocket Nova: Dave the Diver engaged the route, stalled 2.8 s on its
+/// load screen, and the shim's first chance to read the note came one
+/// millisecond *after* a wall-clock deadline had already spent the session's one
+/// attempt (DESIGN §9.15.3).
 pub const ROUTE_SWITCH_MAX_NS: u64 = 500_000_000;
+
+/// The longest gap between two commit ticks that still counts as the guest
+/// drawing, in ns.
+///
+/// A longer gap is a stall — a load screen, a shader compile, a paused client,
+/// an alt-tab — and time spent in one is not charged against
+/// [`ROUTE_SWITCH_MAX_NS`]. The shim reads route notes on the frame path only
+/// (`poll_notes` is reached from the direct present, a starved acquire and the wl
+/// release callback), so a guest that is not producing frames cannot read a note
+/// and cannot be judged for not acting on it.
+///
+/// 100 ms is ten frames at 60 Hz and a 10 fps floor: a guest presenting slower
+/// than that is not "drawing slowly", it is loading.
+pub const ROUTE_TICK_MAX_NS: u64 = 100_000_000;
 
 /// How many commit refusals print before the ungated line goes quiet. The first
 /// few are the interesting ones (start-up ordering); after that the latch on the
@@ -807,9 +831,13 @@ pub struct RouteState {
     seq: AtomicU32,
     /// The inode the direct route last published, 0 for none.
     last_direct: AtomicU64,
-    /// When [`Route::Switching`] gives up, in `CLOCK_MONOTONIC` ns; 0 when not
-    /// switching.
-    switch_deadline_ns: AtomicU64,
+    /// How much *drawing* time [`Route::Switching`] has left, in
+    /// `CLOCK_MONOTONIC` ns; 0 when not switching.
+    switch_left_ns: AtomicU64,
+    /// The tick the budget was last charged at, in `CLOCK_MONOTONIC` ns. The gap
+    /// since this is what a commit charges, and a gap beyond
+    /// [`ROUTE_TICK_MAX_NS`] charges nothing and is treated as a stall.
+    switch_tick_ns: AtomicU64,
     /// Whether this session has already left the route, or spent its one attempt
     /// at it.
     ///
@@ -835,7 +863,8 @@ impl RouteState {
             route: AtomicU32::new(0),
             seq: AtomicU32::new(0),
             last_direct: AtomicU64::new(0),
-            switch_deadline_ns: AtomicU64::new(0),
+            switch_left_ns: AtomicU64::new(0),
+            switch_tick_ns: AtomicU64::new(0),
             spent: AtomicBool::new(false),
         }
     }
@@ -900,15 +929,15 @@ impl RouteState {
             )
             .is_ok();
         if moved {
-            self.switch_deadline_ns
-                .store(now_ns.saturating_add(ROUTE_SWITCH_MAX_NS), Ordering::Relaxed);
+            self.switch_left_ns.store(ROUTE_SWITCH_MAX_NS, Ordering::Relaxed);
+            self.switch_tick_ns.store(now_ns, Ordering::Relaxed);
             self.publish_note(Route::Switching);
         }
         moved
     }
 
-    /// Give up on a switch whose deadline has passed. Returns the route it left,
-    /// or `None` when nothing happened.
+    /// Charge one commit tick against a switch, and give up if the budget is out.
+    /// Returns the route it left, or `None` when nothing happened.
     ///
     /// `shim_waiting` is whether any subscriber declared `CAP_ROUTE_NOTE`, i.e.
     /// whether there is a shim that could have acted. The deadline measures how
@@ -919,22 +948,53 @@ impl RouteState {
     /// the subscriber that could answer it exists. Nothing waits in the
     /// meantime: `Switching` publishes every commit, so an unclaimed switch
     /// behaves exactly like the composited route and the panel never stalls.
+    ///
+    /// **The tick charges drawn time, not wall time.** The shim reads route notes
+    /// only on the frame path — `poll_notes` is reached from the direct present
+    /// (which cannot run before promotion), a starved acquire, and the wl release
+    /// callback — so a guest that is not producing frames cannot read the note no
+    /// matter how willing it is. A gap longer than [`ROUTE_TICK_MAX_NS`] is
+    /// therefore a stall, and a stall charges nothing: the budget is a measure of
+    /// how long the shim has had a frame on which to act, not of how long ago the
+    /// note was written. Measured on the Retroid Pocket Nova (DESIGN §9.15.3):
+    /// Dave the Diver engaged at 24.472, stalled 2.8 s on its load screen, and the
+    /// shim read the note at 27.265 — one millisecond after a wall-clock deadline
+    /// had spent the attempt. Both notes then arrived in one read and `seq`
+    /// ordering kept the composited one.
+    ///
+    /// A guest that alternates long stalls with drawing still expires: only drawn
+    /// frames are charged, so [`ROUTE_SWITCH_MAX_NS`] of real drawing always ends
+    /// the switch. A guest permanently below the [`ROUTE_TICK_MAX_NS`] rate never
+    /// expires, which is the intended trade — such a guest is loading, `Switching`
+    /// publishes every commit exactly as `Composited` does, and the panel is never
+    /// held open by it.
     pub fn timeout(&self, now_ns: u64, shim_waiting: bool) -> Option<Route> {
         if self.route() != Route::Switching {
             return None;
         }
         if !shim_waiting {
-            self.switch_deadline_ns
-                .store(now_ns.saturating_add(ROUTE_SWITCH_MAX_NS), Ordering::Relaxed);
+            self.switch_left_ns.store(ROUTE_SWITCH_MAX_NS, Ordering::Relaxed);
+            self.switch_tick_ns.store(now_ns, Ordering::Relaxed);
             return None;
         }
-        let deadline = self.switch_deadline_ns.load(Ordering::Relaxed);
-        if deadline == 0 || now_ns < deadline {
+        // The gap since the previous tick, and this tick becomes the next one's
+        // reference whatever the answer: a stall must not be charged twice.
+        let last = self.switch_tick_ns.swap(now_ns, Ordering::Relaxed);
+        let gap = now_ns.saturating_sub(last);
+        if last == 0 || gap > ROUTE_TICK_MAX_NS {
+            // Nothing was drawn since the previous tick, so the shim had nothing
+            // to read a note on. Charge nothing.
+            return None;
+        }
+        let left = self.switch_left_ns.load(Ordering::Relaxed);
+        if left > gap {
+            self.switch_left_ns.store(left - gap, Ordering::Relaxed);
             return None;
         }
         self.route
             .store(ROUTE_COMPOSITED_SLOT, Ordering::Release);
-        self.switch_deadline_ns.store(0, Ordering::Relaxed);
+        self.switch_left_ns.store(0, Ordering::Relaxed);
+        self.switch_tick_ns.store(0, Ordering::Relaxed);
         // Spend the attempt: a shim that never read one note will not read the
         // next, and re-engaging every deadline would flap for the session.
         self.spent.store(true, Ordering::Release);
@@ -954,8 +1014,8 @@ impl RouteState {
         if self.route() != Route::Switching {
             return;
         }
-        self.switch_deadline_ns
-            .store(now_ns.saturating_add(ROUTE_SWITCH_MAX_NS), Ordering::Relaxed);
+        self.switch_left_ns.store(ROUTE_SWITCH_MAX_NS, Ordering::Relaxed);
+        self.switch_tick_ns.store(now_ns, Ordering::Relaxed);
     }
 
     /// The shim served its first direct present: the switch is complete.
@@ -974,7 +1034,8 @@ impl RouteState {
             )
             .is_ok();
         if moved {
-            self.switch_deadline_ns.store(0, Ordering::Relaxed);
+            self.switch_left_ns.store(0, Ordering::Relaxed);
+            self.switch_tick_ns.store(0, Ordering::Relaxed);
             self.publish_note(Route::Direct);
         }
         moved
@@ -989,7 +1050,8 @@ impl RouteState {
             .swap(ROUTE_COMPOSITED_SLOT, Ordering::AcqRel)
             != ROUTE_COMPOSITED_SLOT;
         self.spent.store(true, Ordering::Release);
-        self.switch_deadline_ns.store(0, Ordering::Relaxed);
+        self.switch_left_ns.store(0, Ordering::Relaxed);
+        self.switch_tick_ns.store(0, Ordering::Relaxed);
         if moved {
             self.publish_note(Route::Composited);
         }
@@ -4166,6 +4228,26 @@ mod route_tests {
     /// engage, so "inside" and "past" are that apart.
     const T0: u64 = 1_000_000_000;
 
+    /// One period at 60 Hz, the tick step a guest that is drawing produces.
+    const TICK: u64 = 16_666_667;
+
+    /// Drive `frames` commit ticks from `from`, returning the time reached and
+    /// anything the switch gave up on the way.
+    ///
+    /// The budget is charged per drawn frame, so a test that wants it spent has
+    /// to present frames: a single jump of half a second is a stall, not 30
+    /// frames, and charging it as 30 was the defect.
+    fn ticks(r: &RouteState, from: u64, frames: u64, shim_waiting: bool) -> (u64, Option<Route>) {
+        let mut now = from;
+        for _ in 0..frames {
+            now += TICK;
+            if let Some(left) = r.timeout(now, shim_waiting) {
+                return (now, Some(left));
+            }
+        }
+        (now, None)
+    }
+
     /// Nothing is inferred before a commit arrives: a session opens on the
     /// composited route, which is the one that always works.
     #[test]
@@ -4343,7 +4425,9 @@ mod route_tests {
     fn a_switch_inside_its_deadline_is_left_alone() {
         let r = RouteState::new();
         assert!(r.engage(T0));
-        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS - 1, true), None);
+        // 29 frames at 60 Hz is 483 ms of drawing, short of the 500 ms budget.
+        let (_, gave_up) = ticks(&r, T0, 29, true);
+        assert_eq!(gave_up, None);
         assert_eq!(r.route(), Route::Switching);
     }
 
@@ -4352,16 +4436,61 @@ mod route_tests {
     fn a_switch_past_its_deadline_gives_up() {
         let r = RouteState::new();
         assert!(r.engage(T0));
-        assert_eq!(
-            r.timeout(T0 + ROUTE_SWITCH_MAX_NS, true),
-            Some(Route::Switching),
-            "the route it left"
-        );
+        // The 30th drawn frame is the one that spends the budget.
+        let (spent, gave) = ticks(&r, T0, 30, true);
+        assert_eq!(gave, Some(Route::Switching), "the route it left");
         assert_eq!(r.route(), Route::Composited);
+        let (_, again) = ticks(&r, spent, 5, true);
+        assert_eq!(again, None, "a timeout fires once, not every tick");
+    }
+
+    /// **A stall does not spend the attempt.** The shim reads route notes only on
+    /// the frame path — the direct present (which cannot run before promotion), a
+    /// starved acquire, and the wl release callback — so a guest that has stopped
+    /// drawing cannot read the note however willing it is. Measured on the
+    /// Retroid Pocket Nova: the note was published at 24.472, the guest stalled
+    /// 2.8 s on a load screen, the shim read it at 27.265, and a wall-clock
+    /// deadline had already given up one millisecond earlier.
+    #[test]
+    fn a_stall_does_not_spend_the_attempt() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let (drawn, gave) = ticks(&r, T0, 5, true);
+        assert_eq!(gave, None);
+        // The load screen: no frames for 2.8 s.
         assert_eq!(
-            r.timeout(T0 + ROUTE_SWITCH_MAX_NS + 1, true),
+            r.timeout(drawn + 2_800_000_000, true),
             None,
-            "a timeout fires once, not every tick"
+            "a stall charges nothing: the shim had no frame to read the note on"
+        );
+        assert_eq!(r.route(), Route::Switching, "the attempt is intact");
+        // Drawing resumes, and the shim can still complete the switch.
+        assert!(r.promote(7));
+        assert_eq!(r.route(), Route::Direct);
+    }
+
+    /// A guest that alternates stalls with drawing still expires: only drawn
+    /// frames are charged, so the budget is always spent eventually by real
+    /// frames rather than by wall time.
+    #[test]
+    fn drawn_frames_alone_exhaust_the_budget() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let mut now = T0;
+        let mut gave = None;
+        for _ in 0..40 {
+            now += TICK;
+            if let Some(left) = r.timeout(now, true) {
+                gave = Some(left);
+                break;
+            }
+            now += 1_000_000_000;
+            assert_eq!(r.timeout(now, true), None, "a stall between frames charges nothing");
+        }
+        assert_eq!(
+            gave,
+            Some(Route::Switching),
+            "40 drawn frames are 666 ms, past the 500 ms budget"
         );
     }
 
@@ -4384,11 +4513,14 @@ mod route_tests {
             );
         }
         assert_eq!(r.route(), Route::Switching, "still engaged, not spent");
-        // The attempt is intact: a shim that connects now can still complete it.
+        // The attempt is intact: a shim that connects now can still complete it,
+        // and from then on the budget is charged against drawn frames again.
+        let told = T0 + ROUTE_SWITCH_MAX_NS * 10;
+        let (_, gave) = ticks(&r, told, 30, true);
         assert_eq!(
-            r.timeout(T0 + ROUTE_SWITCH_MAX_NS * 11, true),
+            gave,
             Some(Route::Switching),
-            "with a subscriber, the deadline applies again"
+            "with a subscriber, the budget applies again"
         );
     }
 
@@ -4404,13 +4536,12 @@ mod route_tests {
         // It connects and is handed the route, so the window restarts here.
         let told = T0 + ROUTE_SWITCH_MAX_NS * 4;
         r.rearm_switch(told);
+        let (inside, gave) = ticks(&r, told, 29, true);
+        assert_eq!(gave, None, "inside the window the shim was given");
+        assert_eq!(r.route(), Route::Switching);
+        let (_, past) = ticks(&r, inside, 1, true);
         assert_eq!(
-            r.timeout(told + ROUTE_SWITCH_MAX_NS - 1, true),
-            None,
-            "inside the window the shim was given"
-        );
-        assert_eq!(
-            r.timeout(told + ROUTE_SWITCH_MAX_NS, true),
+            past,
             Some(Route::Switching),
             "past it, a silent shim is abandoned as before"
         );
@@ -4424,9 +4555,10 @@ mod route_tests {
     fn a_failed_switch_is_not_retried() {
         let r = RouteState::new();
         assert!(r.engage(T0));
-        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS, true), Some(Route::Switching));
+        let (spent, gave) = ticks(&r, T0, 30, true);
+        assert_eq!(gave, Some(Route::Switching));
         assert!(
-            !r.engage(T0 + ROUTE_SWITCH_MAX_NS + 1),
+            !r.engage(spent + 1),
             "the session already spent its attempt"
         );
         assert_eq!(r.route(), Route::Composited);

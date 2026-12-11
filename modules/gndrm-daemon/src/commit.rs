@@ -879,8 +879,8 @@ impl Device {
                     format!(
                         "{}",
                         format_args!(
-                            "direct: switch abandoned after {} ms (the shim never presented); \
-                             compositing for the rest of the session",
+                            "direct: switch abandoned after {} ms of drawn frames (the shim \
+                             never presented); compositing for the rest of the session",
                             crate::ROUTE_SWITCH_MAX_NS / 1_000_000
                         )
                     )

@@ -4119,8 +4119,8 @@ pub fn serve_scanout(
                     log_always!(
                         "{}",
                         format_args!(
-                            "direct: shim told the route is switching (seq={}); the {} ms deadline \
-                             now runs from this subscribe",
+                            "direct: shim told the route is switching (seq={}); the {} ms of drawn \
+                             frames now run from this subscribe",
                             note.seq,
                             gndrm_daemon::ROUTE_SWITCH_MAX_NS / 1_000_000
                         )
