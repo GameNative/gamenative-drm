@@ -2760,6 +2760,101 @@ a compressed pool with a correct picture — and not on a direct query.
 
 ---
 
+### 9.15.2 The four-arm session matrix, and why `bgra` has no compressed path
+
+Four sessions were run in one fixed order, one device at a time, each with the
+container as it stood (no edits): the point was to see what the *pool* measures and
+what the plane therefore advertises on the configurations that actually ship.
+
+| arm | device / GPU | title | HDR | pool | crtc rect | route | shim counters |
+|---|---|---|---|---|---|---|---|
+| 1 | Poco X7 Pro / Mali-G720 | Nidhogg | off | `rgba` ahb=1 | 1152x720+(63,0) | engaged, then disengaged | `acquires=3398 commits=3393 direct=4 dr=composited fallback=0` |
+| 2 | Odin 3 / Adreno 830 | Ori | off | `bgra` ahb=5 | 1920x1080+(0,0) | direct throughout | `acquires=4523 commits=2 direct=4518 dr=direct fallback=0`, lead 38.9–41.3 % |
+| 3 | Odin 3 / Adreno 830 | Witcher 3 | on | `bgra` ahb=43 | 1280x720+(0,0) | direct throughout | `acquires=4324 commits=3 direct=4320 dr=direct fallback=0`, lead 35.9–36.2 % |
+| 4 | RP Nova / Adreno 740 | Dave the Diver | off | `bgra` ahb=5 | 1280x960+(0,0) | promoted, then abandoned | `acquires=12605 commits=12603 direct=0 dr=composited fallback=0` |
+
+All four logged `measured=linear advertised=[linear]`, and all four pictures were
+correct on a screencap (Nidhogg's brown cave and stick figures, Ori's sunset,
+Witcher 3 in-game at Novigrad, Dave's reef menu) — so the advertisement matched the
+pool in every arm, which is what the plane-probe design was for.
+
+**Two route behaviours, one expected and one not.**
+
+* Arm 1 is the *safety* clause firing correctly. Nidhogg presents 960x600 into a
+  1280x720 output, so the plane rect is the pillarboxed 1152x720+(63,0) — a 1.2x
+  scale, which gamescope can only produce by compositing. Two consecutive
+  compositor commits follow, and the route leaves for the session. This is
+  DESIGN's rule ("the filter and the direct route are exclusive only when
+  upscaling actually happens") holding on hardware with a measured cause, not a
+  defect.
+* Arm 4 is the **500 ms switch race**, and this is its first hardware sighting with
+  a matching screenshot: `direct: switch abandoned after 500 ms (the shim never
+  presented); compositing for the rest of the session`. The daemon promoted on a
+  guest-presented commit and withdrew the note 2.9 s later, before any direct
+  present existed (`direct=0` for 12 605 commits). Dave had just re-created its
+  swapchain and paused presenting through a load, so the window closed on a
+  *cadence gap*, not on a refusal. A timer keyed to wall time cannot tell "the shim
+  is not ready" from "the guest is loading", and the loss is one-way for the
+  session — which is exactly what the earlier unit-test-only note predicted.
+
+**The measurement that matters more than the route: format 5 never compresses on
+Adreno, and format 43 does not either.** The per-arm probe line is the pool's own
+verdict at the pool's own geometry:
+
+```
+arm 2  scan-out probe: fmt=5  1920x1080 len=8294400 tight=8294400 verdict=Linear
+arm 3  scan-out probe: fmt=5  1280x720  len=3686400 tight=3686400 verdict=Linear
+```
+
+A standalone sweep on both Adreno devices at 1920x1080 says the same thing at every
+usage, including the set that compresses for format 1:
+
+```text
+        usage      Adreno 830   Adreno 740   Mali-G720
+fmt 1   0xb03      COMPRESSED   COMPRESSED   LINEAR
+fmt 1   0xb02      COMPRESSED   COMPRESSED   LINEAR
+fmt 1   0xb00      COMPRESSED   COMPRESSED   COMPRESSED
+fmt 5   0xb03      LINEAR       LINEAR       LINEAR
+fmt 5   0xb02      LINEAR       LINEAR       LINEAR
+fmt 5   0xb00      LINEAR       LINEAR       COMPRESSED
+fmt 43  0xb03      LINEAR       LINEAR       LINEAR
+fmt 43  0xb00      LINEAR       LINEAR       COMPRESSED
+```
+
+* **On Adreno the compressible format is format 1 and only format 1.** `B8G8R8A8`
+  (format 5) and the 10-bit format (43) come back tight at every usage the pool can
+  ask for, on both an 830 and a 740. So the shipping `bgra` layout has **no
+  compressed path on Adreno at all** — and neither does the HDR layout.
+* **On Mali the reverse**: gralloc compresses format 5 at `0xb00` (+2.3 %), and the
+  Mali driver refuses AFBC for `B8G8R8A8` (M2). So an AFBC word advertised for the
+  `bgra` layout on Mali would describe a buffer the guest's own driver says it
+  cannot import — the silent-corruption shape, not a refusal.
+* The one cell where a compressed pool is both produced and importable is
+  **Mali + format 1** at `0xb00`, which is `rgba` — the layout Adreno cannot scan
+  out.
+
+**Consequence for E7, stated as a ceiling.** "Advertise the measured modifier" has
+no input on the shipping configuration: for `bgra` there is no compressed
+allocation to measure on Adreno, and no importable one on Mali. The plane's
+`[linear]` is not conservative, it is *correct for the buffer gralloc makes*. The
+E7 gate cannot be met by changing the advertisement; it would need a different pool
+format, and the only format both vendors can compress is the one Adreno cannot put
+on the plane. So E7's mechanism stays unexercised on purpose, and the honest
+statement is that **compression is unreachable for the layout that routes**, not
+that the gate is waiting on a better modifier oracle.
+
+**Payload confound, recorded because it limits the table.** Arms 1–4 all ran a
+payload built before `51ae739` (the pool stopped taking the CPU-read field), so the
+sessions allocated `0xb02`, not `0xb00`: arm 1's `measured=linear` is that build's
+answer for `rgba` on Mali, and the MTK device is on `20261210.6` while the two
+Adrenos are on `20261211.1`. The standalone sweep above covers `0xb00` explicitly,
+which is why the format conclusions hold at the new usage, but **no session has yet
+run with the ladder in place**. Arm 1 is the one worth repeating after a payload
+carrying `51ae739`: it is the only arm where gralloc will produce a compressed
+`rgba` pool.
+
+---
+
 ### 9.16 A black screen is a dropped copy, not a broken render
 
 Ori on the MediaTek MT6899 / Mali-G720 with `hdrEnabled: false` renders — the guest's own counters
