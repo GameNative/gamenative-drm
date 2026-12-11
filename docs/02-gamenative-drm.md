@@ -277,7 +277,9 @@ documented in 06-presenter-latency.md; the shape is:
   RGBA (`XB24`/`AB24`) is chosen at `nativeStart` on SDK 36+ when
   SurfaceFlinger's render engine is Skia GLES (`debug.renderengine.backend`,
   else the `vulkan_renderengine`/`graphite_renderengine` aconfig flags):
-  that engine aborts on a `BGRA_8888` layer it has to draw. `GNDRM_SCANOUT_LAYOUT`
+  that engine aborts on a `BGRA_8888` layer it has to draw. nubia (RedMagic)
+  devices get RGBA on every release and render engine: their display stack
+  shows a `BGRA_8888` layer with red and blue exchanged. `GNDRM_SCANOUT_LAYOUT`
   (`bgra`/`rgba`) overrides the rule; the app passes the result
   (`nativeScanoutLayout()`) to the guest in the same variable, and the shim's
   request format must match it.

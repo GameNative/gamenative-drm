@@ -216,6 +216,8 @@ pub const SCANOUT_MAGIC: u32 = 0x474E_5331;
 /// `SurfaceFlinger` composes with the Skia GLES render engine, which tags a
 /// `BGRA_8888` buffer in a way GLES cannot pair with the RGBA8 texture it wraps
 /// the buffer in, and aborts the whole UI as soon as it has to draw the layer.
+/// It also selects it on nubia (RedMagic) devices, whose display stack shows a
+/// `BGRA_8888` layer with red and blue exchanged.
 /// [`SCANOUT_LAYOUT_ENV`] overrides the choice; every process of a session must
 /// see the same value, because the client's request format must match the pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -5,6 +5,8 @@
 //! external texture it wraps the buffer in, so `SurfaceFlinger` aborts as soon
 //! as it has to draw the layer on the GPU. Those devices get `RGBA_8888`; the
 //! Vulkan and Graphite render engines, and earlier releases, keep `BGRA_8888`.
+//! nubia (RedMagic) devices get `RGBA_8888` on every release and render engine:
+//! their display stack shows a `BGRA_8888` layer with red and blue exchanged.
 //! `GNDRM_SCANOUT_LAYOUT` overrides the rule.
 //!
 //! The rule and the aconfig decoder are Android-free and have their unit tests
@@ -58,11 +60,26 @@ pub(crate) fn render_engine(backend: &str, vulkan_flag: bool, graphite_flag: boo
     }
 }
 
+/// Manufacturer and brand names (`ro.product.manufacturer`, `ro.product.brand`)
+/// whose display stack shows a `BGRA_8888` layer with red and blue exchanged.
+const RGBA_VENDORS: [&str; 2] = ["nubia", "redmagic"];
+
+/// Whether `manufacturer` or `brand` is one of [`RGBA_VENDORS`].
+pub(crate) fn rgba_vendor(manufacturer: &str, brand: &str) -> bool {
+    [manufacturer, brand]
+        .iter()
+        .any(|name| RGBA_VENDORS.iter().any(|v| name.eq_ignore_ascii_case(v)))
+}
+
 /// Where a session's layout came from, for the log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Source {
     Env,
-    Rule { sdk: u32, re: RenderEngine },
+    Rule {
+        sdk: u32,
+        re: RenderEngine,
+        rgba_vendor: bool,
+    },
 }
 
 /// A session's layout and its source.
@@ -77,32 +94,48 @@ impl core::fmt::Display for Decision {
         let layout = self.layout.as_env_value();
         match self.source {
             Source::Env => write!(f, "{}", format_args!("{layout} (env)")),
-            Source::Rule { sdk, re } => write!(
+            Source::Rule {
+                sdk,
+                re,
+                rgba_vendor,
+            } => write!(
                 f,
                 "{}",
-                format_args!("{layout} (rule: sdk={sdk} re={})", re.name())
+                format_args!(
+                    "{layout} (rule: sdk={sdk} re={} rgba_vendor={rgba_vendor})",
+                    re.name()
+                )
             ),
         }
     }
 }
 
-/// The layout for `env` (the parsed `GNDRM_SCANOUT_LAYOUT`), the SDK level and
-/// the render engine.
-pub(crate) fn decide(env: Option<ScanoutLayout>, sdk: u32, re: RenderEngine) -> Decision {
+/// The layout for `env` (the parsed `GNDRM_SCANOUT_LAYOUT`), the SDK level, the
+/// render engine and whether the device is from one of [`RGBA_VENDORS`].
+pub(crate) fn decide(
+    env: Option<ScanoutLayout>,
+    sdk: u32,
+    re: RenderEngine,
+    rgba_vendor: bool,
+) -> Decision {
     if let Some(layout) = env {
         return Decision {
             layout,
             source: Source::Env,
         };
     }
-    let layout = if sdk >= SDK_GLES_BGRA_ABORT && re == RenderEngine::Gles {
+    let layout = if rgba_vendor || (sdk >= SDK_GLES_BGRA_ABORT && re == RenderEngine::Gles) {
         ScanoutLayout::Rgba8888
     } else {
         ScanoutLayout::Bgra8888
     };
     Decision {
         layout,
-        source: Source::Rule { sdk, re },
+        source: Source::Rule {
+            sdk,
+            re,
+            rgba_vendor,
+        },
     }
 }
 
@@ -217,9 +250,10 @@ mod device {
                 .any(|buf| aconfig_flag_enabled(buf, SF_FLAGS_PACKAGE, name))
     }
 
-    /// The SDK level and render engine, read once per process.
-    fn device_state() -> (u32, RenderEngine) {
-        static STATE: OnceLock<(u32, RenderEngine)> = OnceLock::new();
+    /// The SDK level, the render engine and whether the device is from one of
+    /// [`RGBA_VENDORS`], read once per process.
+    fn device_state() -> (u32, RenderEngine, bool) {
+        static STATE: OnceLock<(u32, RenderEngine, bool)> = OnceLock::new();
         *STATE.get_or_init(|| {
             let sdk = property("ro.build.version.sdk").parse().unwrap_or(0);
             let backend = property("debug.renderengine.backend");
@@ -236,7 +270,11 @@ mod device {
             } else {
                 render_engine(&backend, false, false)
             };
-            (sdk, re)
+            let vendor = rgba_vendor(
+                &property("ro.product.manufacturer"),
+                &property("ro.product.brand"),
+            );
+            (sdk, re, vendor)
         })
     }
 
@@ -248,8 +286,8 @@ mod device {
         if let Some(d) = *slot {
             return d.layout;
         }
-        let (sdk, re) = device_state();
-        let d = decide(gndrm_daemon::scanout_layout_from_env(), sdk, re);
+        let (sdk, re, vendor) = device_state();
+        let d = decide(gndrm_daemon::scanout_layout_from_env(), sdk, re, vendor);
         crate::log_always!("{}", format_args!("gndrm-daemon: scan-out layout {d}"));
         *slot = Some(d);
         d.layout
@@ -377,36 +415,56 @@ mod tests {
     fn rule_table() {
         use RenderEngine::*;
         let cases = [
-            (None, 36, Gles, RGBA),
-            (None, 37, Gles, RGBA),
-            (None, 35, Gles, BGRA),
-            (None, 34, Gles, BGRA),
-            (None, 36, Vulkan, BGRA),
-            (None, 36, Graphite, BGRA),
-            (None, 36, Unknown, BGRA),
-            (None, 0, Gles, BGRA),
-            (Some(RGBA), 34, Vulkan, RGBA),
-            (Some(BGRA), 36, Gles, BGRA),
+            (None, 36, Gles, false, RGBA),
+            (None, 37, Gles, false, RGBA),
+            (None, 35, Gles, false, BGRA),
+            (None, 34, Gles, false, BGRA),
+            (None, 36, Vulkan, false, BGRA),
+            (None, 36, Graphite, false, BGRA),
+            (None, 36, Unknown, false, BGRA),
+            (None, 0, Gles, false, BGRA),
+            (None, 35, Gles, true, RGBA),
+            (None, 36, Vulkan, true, RGBA),
+            (None, 37, Graphite, true, RGBA),
+            (None, 0, Unknown, true, RGBA),
+            (Some(RGBA), 34, Vulkan, false, RGBA),
+            (Some(BGRA), 36, Gles, false, BGRA),
+            (Some(BGRA), 36, Vulkan, true, BGRA),
         ];
-        for (env, sdk, re, want) in cases {
-            let d = decide(env, sdk, re);
-            assert_eq!(d.layout, want, "{env:?} {sdk} {re:?}");
+        for (env, sdk, re, vendor, want) in cases {
+            let d = decide(env, sdk, re, vendor);
+            assert_eq!(d.layout, want, "{env:?} {sdk} {re:?} {vendor}");
             assert_eq!(d.source == Source::Env, env.is_some());
         }
     }
 
     #[test]
+    fn rgba_vendor_names() {
+        assert!(rgba_vendor("nubia", "nubia"));
+        assert!(rgba_vendor("Nubia", ""));
+        assert!(rgba_vendor("", "REDMAGIC"));
+        assert!(rgba_vendor("ZTE", "RedMagic"));
+        assert!(!rgba_vendor("", ""));
+        assert!(!rgba_vendor("AYN", "AYN"));
+        assert!(!rgba_vendor("samsung", "samsung"));
+    }
+
+    #[test]
     fn decision_log_text() {
         assert_eq!(
-            decide(None, 36, RenderEngine::Gles).to_string(),
-            "rgba (rule: sdk=36 re=gles)"
+            decide(None, 36, RenderEngine::Gles, false).to_string(),
+            "rgba (rule: sdk=36 re=gles rgba_vendor=false)"
         );
         assert_eq!(
-            decide(None, 35, RenderEngine::Vulkan).to_string(),
-            "bgra (rule: sdk=35 re=vulkan)"
+            decide(None, 35, RenderEngine::Vulkan, false).to_string(),
+            "bgra (rule: sdk=35 re=vulkan rgba_vendor=false)"
         );
         assert_eq!(
-            decide(Some(BGRA), 36, RenderEngine::Gles).to_string(),
+            decide(None, 35, RenderEngine::Vulkan, true).to_string(),
+            "rgba (rule: sdk=35 re=vulkan rgba_vendor=true)"
+        );
+        assert_eq!(
+            decide(Some(BGRA), 36, RenderEngine::Gles, false).to_string(),
             "bgra (env)"
         );
     }
