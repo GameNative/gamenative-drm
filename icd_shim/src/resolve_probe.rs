@@ -27,7 +27,7 @@
 //!
 //! When everything resolves nothing changes. The probe is skipped (no device)
 //! when it cannot clamp anything (instance or driver 1.0) and with
-//! `GN_VKSHIM_NO_RESOLVE_PROBE=1`. See `docs/22-unresolvable-extensions.md`.
+//! `GN_VKSHIM_NO_RESOLVE_PROBE=1`. See `docs/v1/22-unresolvable-extensions.md`.
 
 use crate::proxy;
 use crate::vk::*;

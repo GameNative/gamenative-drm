@@ -21,7 +21,7 @@
 //!   shim has no handler of its own.
 //!
 //! The completeness test fails when the registry gains a WSI-scoped extension
-//! this table does not classify; see `docs/21-wsi-extension-policy.md`.
+//! this table does not classify; see `docs/v1/21-wsi-extension-policy.md`.
 
 use crate::vk_dispatch_gen::{ExtKind, WsiExt, VK_WSI_EXTENSIONS};
 use core::ffi::{c_void, CStr};

@@ -30,6 +30,12 @@ winlator X11 path (which remains the default for normal launches).
 
 ## Documents
 
+These are the v1 design record: what shipped, measured, and withdrawn. They were
+written while this directory *was* `docs/`, so a bare `docs/NN-…` or
+`docs/performance/NN` reference inside one of them means the file now beside it
+(`docs/v1/NN-…`, `docs/v1/performance/NN`), and a bare `docs/NN:line` citation
+names a line in that file. Links in this index are already relative to `v1/`.
+
 1. [01-architecture.md](01-architecture.md) — end-to-end architecture, IPC model, sync/input/display data flow, gamescope source facts.
 2. [02-gamenative-drm.md](02-gamenative-drm.md) — the Rust userspace DRM daemon: DRM UAPI surface, wire protocol, LD_PRELOAD shim, scan-out allocation, presentation, threading.
 3. [03-gamescope-build.md](03-gamescope-build.md) — meson configuration, dependency strategy for the bionic/termux prefix, wlroots config, patch list, packaging.
@@ -58,9 +64,9 @@ winlator X11 path (which remains the default for normal launches).
 
 ### Performance
 
-`docs/performance/` — the gamescope-vs-X11 CPU investigation: measurement, the
+`v1/performance/` — the gamescope-vs-X11 CPU investigation: measurement, the
 instrumented run, and one design document per plan item, in the order the plan
-was worked. Evidence captures are under `docs/performance/evidence/`.
+was worked. Evidence captures are under `v1/performance/evidence/`.
 
 1. [01-gamescope-vs-x11-cpu.md](performance/01-gamescope-vs-x11-cpu.md) — measured CPU/power delta between the gamescope and in-app X11 paths, as an adjacent pair on the same APK and payload: +0.3 pts of 8 cores and −0.04 W, with the work redistributed (sys +1.0, user −0.9, the guest +5 pp). Stage map, the log gates a container can actually turn on, the causes re-ranked with four withdrawn, the step-1 run that closed three more plan items, and the input route that works.
 2. [02-instrumentation.md](performance/02-instrumentation.md) — the zero-rebuild instrumented run, designed and then executed: the byte-anchored container edit that survives `sessionMetadata`, the gates that are and are not reachable from the container, exact grep strings, a parser, the decision table, and both arms' readings in §10 (no `VkPresentIdKHR`, zero present waits, zero slot waits, depth already 4, never FIFO).

@@ -68,10 +68,11 @@ use gndrm_daemon::scanout::{
     serves_len, Geometry, Removed, Reservation as CacheReservation, ReusePool,
 };
 use gndrm_daemon::{CursorUpdate, FrameCap, Framebuffer, PlaneState, Presenter};
+use gndrm_daemon::pace::DirectFrame;
 use gndrm_uapi::wire::{
-    scanout_ahb_format, BufferReleased, FrameAcquired, FrameCapSubscribe, LsfgConfig, PresentDone,
-    PresentMark, ScanoutAllocReq, ScanoutAllocResp, CAP_FRAME_CAP, CAP_PRESENT_ID,
-    CAP_RELEASE_NOTE, CAP_VSYNC_NOTE,
+    scanout_ahb_format, BufferReleased, FrameAcquired, FrameCapSubscribe, LsfgConfig, PresentMark,
+    PresentRequest, ScanoutAllocReq, ScanoutAllocResp, CAP_FRAME_CAP, CAP_PRESENT_ID,
+    CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE, SCANOUT_POOL_COMPRESSED, SCANOUT_POOL_LINEAR,
 };
 
 use crate::ffi;
@@ -190,6 +191,35 @@ static HOLD_BUCKETS: [AtomicU64; 5] = [
     AtomicU64::new(0),
 ];
 static HOLD_LAST_REPORT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Completions the presenter received, and what each one yielded.
+///
+/// A publish transaction's completion is the only source of the previous-release
+/// fence, so this is the whole of the direct route's release path: `done` is how
+/// often SurfaceFlinger told us a transaction landed, and the rest are the four
+/// ways a completion can arrive with no fence to give the producer. A session
+/// whose `watch` is near zero and whose `noctl` is near `done` is one where the
+/// stats name no surface control — measured on the Odin 3 direct route, where the
+/// shim fell back to its park bound on 98 % of acquires as a result.
+static COMPLETE_N: AtomicU64 = AtomicU64::new(0);
+/// Transactions that carried `ASurfaceTransaction_setOnComplete`.
+///
+/// `(armed, done)` is the whole question about the completion path: whether the
+/// platform calls back at all. Measured on device `armed=6 done=5` two seconds
+/// into a direct session, so it does — which retires the hypothesis that a
+/// missing looper was swallowing the callbacks (the NDK header agrees: "the
+/// transaction completed callback can be invoked on any thread").
+static ARMED: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NOCTL: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NOFENCE: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_NOPREV: AtomicU64 = AtomicU64::new(0);
+static COMPLETE_DUPFAIL: AtomicU64 = AtomicU64::new(0);
+/// Completions that reached [`watch_release`]: the release path actually working.
+static COMPLETE_WATCH: AtomicU64 = AtomicU64::new(0);
+/// Calls to [`report_completion_yield`], and the cadence of its line.
+static COMPLETE_CALLS: AtomicU64 = AtomicU64::new(0);
+const COMPLETE_LOG_EVERY: u64 = 200;
+static COMPLETE_LAST_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// One measured hold: `latch_ns` is when SurfaceFlinger showed the frame the
 /// buffer carried, `released_ns` when its release fence signalled.
@@ -407,7 +437,6 @@ struct ReleaseCtx {
     /// The guest's present id for the frame currently in this registration, 0
     /// when the app did not chain one. Written by the publish path, consumed by
     /// the completion callback, which reports it with the latch time.
-    present_id: AtomicU64,
     /// The shim's ticket for the frame currently in this registration: the key
     /// its release note is filed under, and 0 before the first publish. This is
     /// what makes a release note exact — the ticket is minted by the process
@@ -464,10 +493,6 @@ unsafe impl Sync for ReleaseCtx {}
 /// committed must not accumulate.
 static PRESENT_PENDING: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
 
-/// Completions not yet written to the shim: the callback runs on SurfaceFlinger's
-/// thread, the channel on the scan-out thread, and only the latter may send.
-static PRESENT_DONE: Mutex<Vec<PresentDone>> = Mutex::new(Vec::new());
-
 /// Frames acquired as last reported by the shim: the app's frame ring is fed the
 /// difference, so it follows the rate the limiter controls rather than the rate
 /// the compositor shows.
@@ -502,12 +527,12 @@ fn producer_reports_live() -> bool {
     last != 0 && monotonic_ms().saturating_sub(last) <= PRODUCER_REPORT_GRACE_MS
 }
 
-/// Eventfd the completion callback writes to wake the scan-out thread. -1 until
-/// the channel is served, which is before any marked frame can exist.
-static PRESENT_FD: AtomicI32 = AtomicI32::new(-1);
-
-/// Whether the connection reading this channel asked for present-done notes.
-static PRESENT_AWARE: AtomicBool = AtomicBool::new(false);
+/// A direct-route request has been refused because the route left `Direct`.
+///
+/// One-shot: a session that disengages keeps sending requests until the shim
+/// reads `RouteNote(0)`, and a line per frame would drown the log it needs to
+/// appear in.
+static DIRECT_REFUSED_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// How many marks and completions are held, oldest dropped first. A guest that
 /// marks frames and never waits cannot grow either list without bound.
@@ -554,6 +579,11 @@ fn note_present_mark(mark: PresentMark) {
     if (mark.id == 0 && mark.ticket == 0) || mark.ino == 0 {
         return;
     }
+    // Durable guest provenance, before the pending queue is touched: this inode
+    // belongs to the guest's own swapchain, which is the only thing that can
+    // tell its buffer from one gamescope allocated for itself (see
+    // `note_guest_ino`). Recorded for every mark, so it survives the queue.
+    note_guest_ino(mark.ino);
     let mut pending = PRESENT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|&(ino, _, _)| ino != mark.ino);
     if pending.len() >= PRESENT_QUEUE_CAP {
@@ -561,6 +591,83 @@ fn note_present_mark(mark: PresentMark) {
     }
     pending.push((mark.ino, mark.id, mark.ticket));
 }
+
+// ------------------------------------------------------- guest provenance
+//
+// Which buffers belong to the *guest's* swapchain, as opposed to gamescope's own
+// allocations. The direct route needs this, and it cannot get it from the pool:
+// `libgndrm_shim.so` is preloaded into gamescope and redirects its
+// `DMA_HEAP_IOCTL_ALLOC` calls into the same scan-out pool the guest allocates
+// from (`gndrm_shim.c`, `scanout_hand_out`), so a gamescope composite output is
+// as much a pool buffer as a guest swapchain image is.
+//
+// The one process that knows the difference is the guest's own ICD: it sends a
+// `PresentMark` for every frame it hands to the compositor, naming that frame's
+// inode. An inode the guest never marked is not guest memory, whatever the pool
+// says about it.
+
+/// Inodes the guest has presented, oldest first, bounded.
+///
+/// A set rather than a queue: the question is membership ("is this buffer the
+/// guest's?"), not order, and it must survive `take_present_mark` consuming the
+/// pending entry for the frame it belonged to. Bounded because a long session
+/// rotates swapchain images; the cap is generous relative to a 3-deep pool and
+/// evicts oldest-first, which drops only inodes the guest stopped presenting.
+static GUEST_INOS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// How many guest-presented inodes are remembered. A swapchain has a handful of
+/// images; several swapchains over a session's life still fit comfortably.
+const GUEST_INOS_CAP: usize = 128;
+
+fn note_guest_ino(ino: u64) {
+    if ino == 0 {
+        return;
+    }
+    let mut set = GUEST_INOS.lock().unwrap_or_else(|e| e.into_inner());
+    if set.contains(&ino) {
+        return;
+    }
+    if set.len() >= GUEST_INOS_CAP {
+        set.remove(0);
+    }
+    set.push(ino);
+}
+
+/// Whether `ino` is a buffer the guest presented, i.e. one of its swapchain
+/// images rather than something gamescope allocated for itself.
+///
+/// A commit whose primary framebuffer is one of these is gamescope putting the
+/// guest's own pixels on the plane — the one configuration the direct route
+/// reproduces. Any other inode came from gamescope's own allocator, so it
+/// composited and the route must not engage.
+#[must_use]
+pub(crate) fn guest_presented(ino: Option<u64>) -> bool {
+    let Some(ino) = ino else {
+        return false;
+    };
+    GUEST_INOS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&ino)
+}
+
+/// A few known guest inodes, for the diagnostic that has to distinguish "the
+/// guest never marked anything" from "it marked something and no commit named it".
+///
+/// Those two failures have the same symptom — the route never engages — and
+/// opposite fixes, so the count alone is not enough: it says a set is empty, not
+/// which of the two happened.
+#[must_use]
+fn guest_inos_sample(n: usize) -> String {
+    let set = GUEST_INOS.lock().unwrap_or_else(|e| e.into_inner());
+    let shown: Vec<String> = set.iter().take(n).map(u64::to_string).collect();
+    if set.len() > shown.len() {
+        format!("{}+[{}...]", set.len(), shown.join(","))
+    } else {
+        format!("{}[{}]", set.len(), shown.join(","))
+    }
+}
+
 
 /// Take the `(id, ticket)` marked for `ino`: the commit naming that buffer is the
 /// frame they belong to.
@@ -640,26 +747,6 @@ fn reset_present_marks() {
     MARK_LAST_TICKET.store(0, Ordering::Relaxed);
 }
 
-/// Report a completed present to the shim: queued here, written by the channel.
-fn note_present_done(id: u64, latch_ns: u64) {
-    if id == 0 {
-        return;
-    }
-    {
-        let mut done = PRESENT_DONE.lock().unwrap_or_else(|e| e.into_inner());
-        if done.len() >= PRESENT_QUEUE_CAP {
-            done.remove(0);
-        }
-        done.push(PresentDone { id, latch_ns });
-    }
-    let fd = PRESENT_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        // SAFETY: `fd` is the eventfd this channel created; writing a count is
-        // the whole protocol.
-        unsafe { libc::write(fd, (&1u64 as *const u64).cast(), 8) };
-    }
-}
-
 /// `ASurfaceTransaction_setOnComplete`: capture the fence that says
 /// SurfaceFlinger has finished with the buffer published in the previous
 /// transaction. First writer wins; a second fence arriving before the present
@@ -672,6 +759,11 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     // release signal for this frame, so a snapshot must be able to say whether
     // a callback was running when a request stalled.
     diag::diag().set_role(Role::PresenterCallback, State::PresenterCallback);
+    // The completion is the only place the previous-release fence can come from,
+    // and a direct route whose fence never arrives runs on the shim's park bound
+    // instead — measurably, on every slot. So the yield is counted here rather
+    // than inferred later from a missing note.
+    COMPLETE_N.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `context` is the leaked ReleaseCtx this presenter handed to
     // setOnComplete; it outlives every callback by construction.
     let ctx = unsafe { &*context.cast::<ReleaseCtx>() };
@@ -700,6 +792,7 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
         // The stats name no control (an empty update): there is no previous
         // release fence to take this time. A normal outcome — the publish
         // completes without a fence instead of the query asserting.
+        COMPLETE_NOCTL.fetch_add(1, Ordering::Relaxed);
         -1
     };
     if !controls.is_null() {
@@ -713,10 +806,26 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
     // one whose next publish waits on it, and whose scan-out inode names it to
     // the producer — and a copy goes to the watcher that reports the release.
     let prev = ctx.replaced_ctx.load(Ordering::Acquire);
+    if fd < 0 {
+        COMPLETE_NOFENCE.fetch_add(1, Ordering::Relaxed);
+        // No fence means nothing outside holds the buffer this transaction
+        // replaced, so it is free *now* and the producer is told so rather than
+        // left to infer it from silence. The shim's park has no other way to
+        // learn it: on the direct route there is no wl_buffer release.
+        if !prev.is_null() {
+            emit_release(
+                (*prev).ino,
+                (*prev).release_ticket.load(Ordering::Acquire),
+                (*prev).latch_ns.load(Ordering::Relaxed),
+                gndrm_uapi::wire::RELEASE_UNWATCHED,
+            );
+        }
+    }
     if fd >= 0 {
         if prev.is_null() {
             // Nothing was on the layer before this transaction: there is no
             // buffer whose release the fence could describe.
+            COMPLETE_NOPREV.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `fd` is a valid descriptor owned by this call.
             unsafe { libc::close(fd) };
         } else {
@@ -726,7 +835,11 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
             // SAFETY: `prev` is a leaked mailbox, live for the session.
             unsafe {
                 let watch = libc::dup(fd);
+                if watch < 0 {
+                    COMPLETE_DUPFAIL.fetch_add(1, Ordering::Relaxed);
+                }
                 if watch >= 0 {
+                    COMPLETE_WATCH.fetch_add(1, Ordering::Relaxed);
                     watch_release(
                         (*prev).ino,
                         (*prev).release_ticket.load(Ordering::Acquire),
@@ -747,14 +860,13 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
         }
     }
     // The latch time is a sample of the panel's latch grid, which the presenter
-    // places generated frames on — and the answer a guest waiting on this
-    // frame's present id is given.
-    let mut latch_ns = 0u64;
+    // places generated frames on. It is stored on the buffer's mailbox, where the
+    // release path reads it for the hold probe.
     if let Some(latch_time) = ctx.latch_time {
         // SAFETY: `stats` belongs to this completion.
         let latch = unsafe { latch_time(stats) };
         if latch > 0 {
-            latch_ns = latch as u64;
+            let latch_ns = latch as u64;
             crate::vsync::sample(latch_ns, ctx.applied_ns.load(Ordering::Relaxed));
             // The flip cadence, for the release-hold probe: the gap between
             // consecutive latches is one display period, which is what a hold
@@ -780,12 +892,195 @@ unsafe extern "C" fn on_complete(context: *mut c_void, stats: *mut ffi::ASurface
             ctx.latch_ns.store(latch_ns, Ordering::Relaxed);
         }
     }
-    note_present_done(ctx.present_id.swap(0, Ordering::AcqRel), latch_ns);
     // The transaction completed: SurfaceFlinger has reported this publish's
     // completion. This is the frame's release signal — the return path the reuse
     // cache and the next publish's release-fence wait key on.
     ctx.latched.store(true, Ordering::Release);
     diag::diag().set_role(Role::PresenterCallback, State::Idle);
+}
+
+/// One ungated line per 10 s: how many completions arrived since the last one and
+/// how many of them carried a release fence to the producer.
+///
+/// Ungated for the same reason as `sf hold` — the daemon runs inside
+/// `app.gamenative`, where a container's `GNDRM_LOG_*` never arrives — and at the
+/// same cadence, so the two lines read together. `watch` is the only number that
+/// matters to the producer: every completion that does not reach it is a slot the
+/// shim has to free on its own park bound instead.
+impl AscState {
+    /// The coalescer's counters, for [`report_completion_yield`].
+    fn pace_counts(&self) -> PaceCounts {
+        PaceCounts {
+            published: self.direct.published(),
+            superseded: self.direct.superseded(),
+            pending: u64::from(u8::from(self.direct.pending().is_some())),
+        }
+    }
+}
+
+fn report_completion_yield(pace: PaceCounts) {
+    // Counted, not timed. The 10 s time gate this replaced printed exactly once
+    // per session on device — the same single line `sf hold` produces — which
+    // read as "one completion ever" and cost a device cycle chasing a looper
+    // bug that did not exist. Something about that gate does not re-open; a
+    // counter cannot get stuck.
+    let calls = COMPLETE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !calls.is_multiple_of(COMPLETE_LOG_EVERY) {
+        return;
+    }
+    let done = COMPLETE_N.load(Ordering::Relaxed);
+    let in_window = done.saturating_sub(COMPLETE_LAST_DONE.swap(done, Ordering::Relaxed));
+    log_always!(
+        "{}",
+        format_args!(
+            "sf fence: armed={} done={done} +{in_window}/window watch={} noctl={} nofence={} noprev={} dupfail={} | rel watch={} refused={} report={} push=[sent:{} eagain:{} nosink:{} dead:{}] | pace published={} superseded={} pending={}",
+            ARMED.load(Ordering::Relaxed),
+            COMPLETE_WATCH.load(Ordering::Relaxed),
+            COMPLETE_NOCTL.load(Ordering::Relaxed),
+            COMPLETE_NOFENCE.load(Ordering::Relaxed),
+            COMPLETE_NOPREV.load(Ordering::Relaxed),
+            COMPLETE_DUPFAIL.load(Ordering::Relaxed),
+            REL_WATCH_N.load(Ordering::Relaxed),
+            REL_WATCH_REFUSED.load(Ordering::Relaxed),
+            REL_REPORT_N.load(Ordering::Relaxed),
+            gndrm_daemon::pushes::push_counts()[0],
+            gndrm_daemon::pushes::push_counts()[1],
+            gndrm_daemon::pushes::push_counts()[2],
+            gndrm_daemon::pushes::push_counts()[3],
+            pace.published,
+            pace.superseded,
+            pace.pending
+        )
+    );
+}
+
+/// The coalescer's own counters, read at the report's cadence.
+///
+/// They answer a question the shim's census cannot: whether the daemon is still
+/// *publishing*. The shim's `direct=` counts present requests it sent, and
+/// `notes`/`rnotes` count releases, so a route that publishes every frame and a
+/// route that publishes none look identical from there once the supersede log
+/// goes quiet — which is exactly the confusion one device cycle was spent on.
+#[derive(Clone, Copy, Default)]
+struct PaceCounts {
+    published: u64,
+    superseded: u64,
+    pending: u64,
+}
+
+// ------------------------------------------------------ direct publish phase
+//
+// The coalescer decides *whether* a frame goes out this period; this decides
+// *when* inside it, which is a separate question and was the judder. Publishing
+// one period after the previous publish anchors on that publish's own phase, so a
+// frame that lands late drags every later frame with it and the panel misses a
+// latch each time the offset crosses a vsync. Anchoring on the panel's latch grid
+// instead makes the phase absolute.
+
+/// Publishes, and how many of them landed inside the lead window before a latch.
+static GATE_N: AtomicU64 = AtomicU64::new(0);
+static GATE_IN_WINDOW: AtomicU64 = AtomicU64::new(0);
+/// Where each publish landed in its period, by distance to the next latch:
+/// `[<1 ms, 1-2, 2-4, 4-6, >=6 ms, no grid]`.
+static PHASE_BUCKETS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// How long `show_direct` took: the gate is set from the instant the request was
+/// admitted, so a publish path that is not fast is a gate that is already stale.
+static SHOW_SUM_NS: AtomicU64 = AtomicU64::new(0);
+static SHOW_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static GATE_ONESHOT: AtomicBool = AtomicBool::new(false);
+
+/// The instant the next direct publish may go out, and the grid it came from.
+fn next_direct_gate(now_ns: u64, period_ns: u64) -> (u64, Option<(u64, u64)>) {
+    let grid = gndrm_daemon::vblank::display_grid(now_ns).map(|g| (g.anchor_ns, g.period_ns));
+    let lead = direct_lead_ns(period_ns);
+    (
+        gndrm_daemon::pace::gate_with_lead(now_ns, period_ns, lead, grid),
+        grid,
+    )
+}
+
+/// The lead the gate places a publish before its latch.
+///
+/// `debug.gndrm.lead_us` overrides it, in microseconds, read per publish so a
+/// sweep costs a `setprop` instead of a build and an install. That is how the
+/// dead band in `gndrm_daemon::pace::lead_ns` was found: the grid's anchor is a
+/// Choreographer deadline rather than the panel's latch, so the right offset
+/// cannot be derived, only measured.
+fn direct_lead_ns(period_ns: u64) -> u64 {
+    if let Ok(us) = property(c"debug.gndrm.lead_us").parse::<u64>() {
+        // Never so long that the gate would sit past the latch it aims at.
+        return (us * 1_000).min(period_ns.saturating_sub(500_000));
+    }
+    gndrm_daemon::pace::lead_ns(period_ns)
+}
+
+/// UNGATED: whether the publish actually landed in its latch's lead window.
+///
+/// The outcome (latches per second, from `dumpsys SurfaceFlinger --latency`) says
+/// the panel missed a quarter of them; this says *why*, and it is the only probe
+/// that separates "the grid is wrong" from "the gate is right and the publish is
+/// late anyway". One line per 1200 publishes, and one one-shot naming the grid.
+fn note_publish_phase(now_ns: u64, period_ns: u64, grid: Option<(u64, u64)>, show_ns: u64) {
+    let lead = direct_lead_ns(period_ns);
+    // Where the publish landed in its period: the buckets separate "late" (the
+    // frame misses the latch it aimed at) from "early" (it waits), which one
+    // in-window percentage cannot.
+    let bucket = match grid {
+        Some((anchor_ns, grid_period_ns)) if grid_period_ns != 0 => {
+            let off = now_ns.wrapping_sub(anchor_ns) % grid_period_ns;
+            // 0 at the latch, rising to one period just before the next one.
+            let to_latch = (grid_period_ns - off) % grid_period_ns;
+            let ms = to_latch / 1_000_000;
+            match ms {
+                0 => 0,          // on the latch or within a millisecond after it
+                1 => 1,
+                2..=3 => 2,      // inside a 4 ms lead: the window this aims at
+                4..=5 => 3,
+                _ => 4,          // early: waiting more than half a period
+            }
+        }
+        _ => 5,
+    };
+    PHASE_BUCKETS[bucket].fetch_add(1, Ordering::Relaxed);
+    SHOW_MAX_NS.fetch_max(show_ns, Ordering::Relaxed);
+    SHOW_SUM_NS.fetch_add(show_ns, Ordering::Relaxed);
+    let in_window = bucket == 1 || bucket == 2;
+    let n = GATE_N.fetch_add(1, Ordering::Relaxed) + 1;
+    if in_window {
+        GATE_IN_WINDOW.fetch_add(1, Ordering::Relaxed);
+    }
+    if !GATE_ONESHOT.swap(true, Ordering::Relaxed) {
+        let source = gndrm_daemon::vblank::display_grid(now_ns)
+            .map_or("none", |g| g.source.name());
+        log_always!(
+            "{}",
+            format_args!(
+                "direct: publish grid={source} period={}us lead={}us",
+                period_ns / 1_000,
+                lead / 1_000
+            )
+        );
+    }
+    if n.is_multiple_of(1200) {
+        let hits = GATE_IN_WINDOW.load(Ordering::Relaxed);
+        let b = |i: usize| PHASE_BUCKETS[i].load(Ordering::Relaxed);
+        log_always!(
+            "{}",
+            format_args!(
+                "direct: published {n}, {hits} in the lead window ({:.1}%); to-latch \
+                 [<1ms:{} 1-2:{} 2-4:{} 4-6:{} >6:{} nogrid:{}] show avg={}us max={}us",
+                (hits as f64) * 100.0 / (n as f64),
+                b(0),
+                b(1),
+                b(2),
+                b(3),
+                b(4),
+                b(5),
+                (SHOW_SUM_NS.load(Ordering::Relaxed) / n) / 1_000,
+                SHOW_MAX_NS.load(Ordering::Relaxed) / 1_000
+            )
+        );
+    }
 }
 
 // ------------------------------------------------------- scan-out releases
@@ -823,6 +1118,15 @@ static RELEASE_THREAD: AtomicBool = AtomicBool::new(false);
 /// reported released and the case is counted.
 const RELEASE_WATCH_MAX: Duration = Duration::from_millis(500);
 
+/// The release path, split where it can fail: fences handed to the watcher, of
+/// which `watch` was given and `refused` was dropped because no sink wanted the
+/// note (or the buffer had no inode), then `report`, which is a note actually
+/// handed to `pushes`. `rnotes` in the shim counts what arrived; these say which
+/// step lost the rest.
+static REL_WATCH_N: AtomicU64 = AtomicU64::new(0);
+static REL_WATCH_REFUSED: AtomicU64 = AtomicU64::new(0);
+static REL_REPORT_N: AtomicU64 = AtomicU64::new(0);
+
 /// Fences the watcher may hold at once. A session has one per buffer in the
 /// pool; a producer that stopped presenting leaves its last ones behind, and
 /// they must not accumulate.
@@ -836,10 +1140,12 @@ fn watch_release(ino: u64, ticket: u64, fd: RawFd, latch_ns: u64) {
     // session, because the subscriber that matters may connect after the first
     // buffers are already in flight.
     if ino == 0 || !gndrm_daemon::pushes::wants(CAP_RELEASE_NOTE) {
+        REL_WATCH_REFUSED.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the descriptor was duplicated for this call.
         unsafe { libc::close(fd) };
         return;
     }
+    REL_WATCH_N.fetch_add(1, Ordering::Relaxed);
     if !RELEASE_THREAD.swap(true, Ordering::Relaxed) {
         let _ = thread::Builder::new()
             .name("gn-release".to_string())
@@ -866,6 +1172,24 @@ fn watch_release(ino: u64, ticket: u64, fd: RawFd, latch_ns: u64) {
 fn report_release(ino: u64, ticket: u64, fd: RawFd, latch_ns: u64, source: u64) {
     // SAFETY: the descriptor was created for the watcher and is closed once.
     unsafe { libc::close(fd) };
+    emit_release(ino, ticket, latch_ns, source);
+}
+
+/// The note itself, for a release that has no fence to wait on.
+///
+/// `SurfaceFlinger` reports a release fence only while the buffer it replaced is
+/// still in use; when it reports none, nothing outside holds that buffer and the
+/// producer may write it again *now*. That case used to produce no note at all —
+/// counted as `nofence` and otherwise ignored — so the shim's park waited out its
+/// two-period deadline for a buffer that was already free. Measured at 1:1 on
+/// device: 1 499 of 9 599 completions had no fence, and `park_timeouts` was 54 %
+/// of acquires even after every `EAGAIN` was removed.
+fn emit_release(ino: u64, ticket: u64, latch_ns: u64, source: u64) {
+    if !gndrm_daemon::pushes::wants(CAP_RELEASE_NOTE) {
+        REL_WATCH_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    REL_REPORT_N.fetch_add(1, Ordering::Relaxed);
     // The hold: from the panel taking this buffer to SurfaceFlinger letting it
     // go. Sampled here rather than at the buffer's next publish, which may be
     // seconds later and would measure the pool's rotation instead.
@@ -984,6 +1308,11 @@ struct PoolBuf {
     ahb: *mut ffi::AHardwareBuffer,
     ctx: *mut ReleaseCtx,
     stride: u32,
+    /// This buffer's layout, one of the `SCANOUT_POOL_*` constants, carried so
+    /// the reply can state it. Measured on the buffer itself rather than taken
+    /// from the session's probe: the probe is a prediction about the next
+    /// allocation, and this is the allocation.
+    pool: u8,
 }
 
 /// A buffer taken out of the pool to be released: its `AHardwareBuffer`
@@ -1245,6 +1574,7 @@ impl ScanoutPool {
                 ahb,
                 ctx,
                 stride: buffer.stride,
+                pool: pool_kind(width, height, buffer.size),
             },
             latched,
             cold,
@@ -1375,7 +1705,6 @@ fn new_release_ctx(api: &ffi::ScApi, ino: u64) -> (*mut ReleaseCtx, Arc<AtomicBo
         ticket: AtomicU64::new(0),
         release_ticket: AtomicU64::new(0),
         applied_ns: AtomicU64::new(0),
-        present_id: AtomicU64::new(0),
         latched: Arc::clone(&latched),
         ino,
         replaced_ctx: AtomicPtr::new(ptr::null_mut()),
@@ -1398,6 +1727,7 @@ impl ForeignSlot {
             ahb: c.ahb,
             ctx: self.ctx,
             stride: c.stride,
+            pool: SCANOUT_POOL_LINEAR,
         })
     }
 }
@@ -1490,6 +1820,18 @@ type RectLogKey = (
     c_int,
 );
 
+/// How many superseded frames are logged per session before the line rate-limits,
+/// and then how often it prints. A coalescer that is working prints steadily; one
+/// that is not prints nothing at all, which is the case worth seeing.
+const SUPERSEDED_LOG_FIRST: u64 = 8;
+const SUPERSEDED_LOG_EVERY: u64 = 120;
+
+/// How many composited commits are asked why the route did not engage before the
+/// line rate-limits, and then how often it prints. ~2 s at the measured 350
+/// commits/s, so a change in the answer shows up on its own.
+const DIRECT_PROBE_FIRST: u64 = 4;
+const DIRECT_PROBE_EVERY: u64 = 600;
+
 /// The last buffer actually put on the layer, with the geometry it went out
 /// with. A commit for an inode that is not registered re-publishes this rather
 /// than leaving the layer empty: SurfaceFlinger compositing nothing drops the
@@ -1530,6 +1872,9 @@ pub struct AscState {
     /// must be able to name the thread holding it.
     pool: Arc<TrackedMutex<ScanoutPool>>,
     last_publish: Option<LastPublish>,
+    /// Consecutive commits that named a buffer the guest did not present, while
+    /// the route is `Direct`. See `gndrm_daemon::FOREIGN_COMMITS_TO_DISENGAGE`.
+    foreign_streak: gndrm_daemon::ForeignStreak,
     /// The mailbox of the buffer currently on the layer, or null before the
     /// first show. Written for the next publish to record what it replaced, so
     /// a completion's release fence can be filed against the right buffer.
@@ -1543,6 +1888,29 @@ pub struct AscState {
     /// Last `(src, dst, panel)` tuple the layer-rect probe printed, so the probe
     /// prints on a geometry change rather than every frame.
     last_rect_log: Option<RectLogKey>,
+    /// The session's present route, shared with the device. The verdict is
+    /// inferred here because this is where every committed buffer is already
+    /// resolved against the pool (see `engage_if_direct`).
+    route: Arc<gndrm_daemon::RouteState>,
+    /// The plane rect of the commit that engaged the route, in mode pixels: the
+    /// first argument `scanout::layer_rect` needs, and the one thing a rect
+    /// computed from the mode and the window alone gets wrong when the guest
+    /// renders a smaller buffer into a larger mode.
+    direct_crtc: (i32, i32, i32, i32),
+    /// The direct route's coalescing state, and the fence that belongs to the one
+    /// frame it is holding.
+    ///
+    /// The pace is a pure state machine in `gndrm_daemon::pace`, tested on the
+    /// host — this crate is `#![cfg(target_os = "android")]`, so nothing here
+    /// compiles on a build machine and no test in it would exist. What stays in
+    /// this struct is what the pace deliberately does not hold: the descriptor.
+    direct: gndrm_daemon::pace::DirectPace,
+    pending_fence: Option<RawFd>,
+    /// Composited commits examined by the engagement rule, and the last reason it
+    /// declined — the latch that keeps the refusal probe readable (see
+    /// [`AscState::note_direct_refusal`]).
+    direct_checks: u64,
+    direct_reason: Option<&'static str>,
     /// Last `(fourcc, buffer_is_ten_bit, connector_hdr)` triple the HDR probe
     /// printed, so it prints when the decision or either of its inputs changes
     /// rather than every frame — and every [`PUBLISH_LOG_EVERY`]-th frame
@@ -1588,6 +1956,7 @@ impl AscState {
         mode_h: i32,
         win_w: i32,
         win_h: i32,
+        route: Arc<gndrm_daemon::RouteState>,
     ) -> Self {
         let loaded = ffi::ScApi::load();
         // SAFETY: `window` is a live ANativeWindow owned by the caller for the
@@ -1638,12 +2007,19 @@ impl AscState {
                 ScanoutPool::new(api),
             )),
             last_publish: None,
+            foreign_streak: gndrm_daemon::ForeignStreak::new(),
             last_shown_ctx: ptr::null_mut(),
             frames: 0,
             warned_fence_timeout: false,
             logged_unregistered: Vec::new(),
             logged_stale: Vec::new(),
             last_rect_log: None,
+            route,
+            direct_crtc: (0, 0, 0, 0),
+            direct: gndrm_daemon::pace::DirectPace::new(),
+            pending_fence: None,
+            direct_checks: 0,
+            direct_reason: None,
             last_hdr_log: None,
             hidden: false,
             dump_n: 0,
@@ -1685,6 +2061,410 @@ impl AscState {
     #[must_use]
     pub fn frames_presented(&self) -> u64 {
         self.frames
+    }
+
+    /// The session's present route, for the serve thread: it answers a
+    /// subscriber with the route in force (`current_note`) so a shim that
+    /// connects after the verdict was reached does not have to wait for the
+    /// next change.
+    #[must_use]
+    pub fn route(&self) -> &gndrm_daemon::RouteState {
+        &self.route
+    }
+
+    /// Engage the direct route if this commit is gamescope putting the guest's own
+    /// buffer on the plane.
+    ///
+    /// The qualification is **guest provenance**, not pool membership: the buffer
+    /// the commit names must be one the guest itself presented (`PresentMark`), no
+    /// cursor is on the layer, and frame generation is not pacing the session.
+    ///
+    /// Pool membership would be wrong, and this is the one thing that had to be
+    /// measured on device to find: `libgndrm_shim.so` is preloaded into gamescope
+    /// and redirects its `DMA_HEAP_IOCTL_ALLOC` into the same pool the guest
+    /// allocates from, so *every* committed framebuffer resolves — the guest's own
+    /// and gamescope's composite output alike. `pool.resolve` therefore answers
+    /// "is this a frame buffer", never "whose frame buffer".
+    ///
+    /// A composite, a look, a filter, HDR, rotation or a second window all make
+    /// gamescope draw into an allocation of its own, which the guest never marked,
+    /// so the route never engages and there is no list of gamescope features to
+    /// keep in step.
+    ///
+    /// `Some(reason)` when it declined, naming the term that blocked it, so the
+    /// caller can say why a session stayed composited instead of leaving a run
+    /// that never engages completely silent.
+    fn engage_if_direct(&mut self, guest_buffer: bool, plane: &PlaneState) -> Option<&'static str> {
+        if !guest_buffer {
+            return Some("no guest-presented buffer on the plane");
+        }
+        if self.cursor.visible {
+            return Some("a cursor layer is up");
+        }
+        if crate::lsfg_pacing() {
+            return Some("frame generation is pacing the session");
+        }
+        if self.route.engage(crate::vsync::now_ns()) {
+            self.direct_crtc = (plane.crtc_x, plane.crtc_y, plane.crtc_w, plane.crtc_h);
+            self.direct.reset();
+            close_fence(self.pending_fence.take());
+            log_always!(
+                "{}",
+                format_args!(
+                    "direct: engaged (commit scanned out a buffer the guest presented, at crtc \
+                     {}x{}+({},{})); waiting for the shim",
+                    plane.crtc_w, plane.crtc_h, plane.crtc_x, plane.crtc_y
+                )
+            );
+        }
+        None
+    }
+
+    /// Say why the route is still composited, at a rate that can be read.
+    ///
+    /// Latched on the *reason* and on a stride, never on a one-shot: the first
+    /// commit of a session happens before the guest has presented anything, so a
+    /// one-shot reports `guest_inos=0` for a session that goes on to mark
+    /// thousands — which is exactly the ambiguity this exists to remove. The
+    /// sample of known guest inodes is what separates "the guest never marked" (
+    /// an empty set) from "it marked and no commit named them" (a non-empty set
+    /// that never matches), two failures with opposite fixes.
+    fn note_direct_refusal(&mut self, reason: &'static str, fb_id: u32, ino: u64) {
+        self.direct_checks = self.direct_checks.wrapping_add(1);
+        let n = self.direct_checks;
+        let changed = self.direct_reason != Some(reason);
+        self.direct_reason = Some(reason);
+        if changed || n <= DIRECT_PROBE_FIRST || n.is_multiple_of(DIRECT_PROBE_EVERY) {
+            log_always!(
+                "{}",
+                format_args!(
+                    "direct: not engaging — {reason} (commit #{n} fb={fb_id} ino={ino} \
+                     guest_inos={} pool_nonempty={} cursor={} lsfg={})",
+                    guest_inos_sample(4),
+                    self.pool.lock(Role::Commit).pool_owned() > 0,
+                    self.cursor.visible,
+                    crate::lsfg_pacing()
+                )
+            );
+        }
+    }
+
+    /// Publish a buffer the guest presented directly, coalescing to the panel.
+    ///
+    /// `Queued` is not a failure: the frame is held for the next latch point and
+    /// the one it replaced has already been answered with a release note, so the
+    /// shim keeps its slot instead of falling back to the compositor.
+    ///
+    /// The decision belongs to [`gndrm_daemon::pace::DirectPace`] — a pure state
+    /// machine, and the only part of this path that can be tested at all, because
+    /// this crate compiles to nothing on a host. What stays here is the IO the
+    /// pace deliberately does not touch: which descriptor belongs to the frame
+    /// being held, the release note that answers a dropped frame, and the publish.
+    pub fn publish_direct(
+        &mut self,
+        ino: u64,
+        ticket: u64,
+        id: u64,
+        fence: Option<RawFd>,
+    ) -> gndrm_daemon::DirectPresent {
+        use gndrm_daemon::pace::{Admit, DirectFrame};
+        use gndrm_daemon::DirectPresent;
+
+        // A route that is not (or no longer) direct owns nothing here: the shim
+        // must commit this frame to the compositor instead.
+        if !self.route.is_direct() && self.route.route() != gndrm_daemon::Route::Switching {
+            // The shim parked this slot when it sent the request, and on this
+            // route there is no `wl_buffer` whose release could free it. Answer
+            // the refusal here rather than leaving it to the shim's park
+            // timeout: the daemon made the decision, so the daemon says so.
+            self.release_frame(
+                DirectFrame::new(ino, ticket, id),
+                fence,
+                gndrm_uapi::wire::RELEASE_REFUSED,
+            );
+            return DirectPresent::Refused;
+        }
+
+        // The first direct present completes the switch: from here the shim is
+        // the only writer and gamescope's re-commits present nothing.
+        if self.route.promote(ino) {
+            log_always!(
+                "{}",
+                format_args!("direct: shim switched (first direct present ino={ino})")
+            );
+        }
+
+        let now = crate::vsync::now_ns();
+        let period = crate::vsync::period_now_ns();
+        let frame = DirectFrame::new(ino, ticket, id);
+        match self.direct.admit(frame, now, period) {
+            Admit::Hold { stale } => {
+                // The descriptor this state was holding belongs to the frame the
+                // pace just replaced, not to the one arriving now.
+                let held = self.pending_fence.take();
+                match stale {
+                    Some(stale) => self.release_frame(
+                        stale,
+                        held,
+                        gndrm_uapi::wire::RELEASE_SUPERSEDED,
+                    ),
+                    None => close_fence(held),
+                }
+                self.pending_fence = fence;
+                DirectPresent::Queued
+            }
+            Admit::Publish {
+                frame,
+                stale,
+            } => {
+                // A frame that waited out its period is now too old to show; the
+                // newest request goes out instead of it.
+                let held = self.pending_fence.take();
+                match stale {
+                    Some(stale) => self.release_frame(
+                        stale,
+                        held,
+                        gndrm_uapi::wire::RELEASE_SUPERSEDED,
+                    ),
+                    None => close_fence(held),
+                }
+                // `show_direct` owns `fence` from here: `build_show` hands it to
+                // SurfaceFlinger on success (`setBuffer` consumes it) and every
+                // failure path inside closes it. Closing it here as well would
+                // close a descriptor SF now owns — and, once SF has closed it,
+                // whatever fd reused the number.
+                if self.show_direct(&frame, fence) {
+                    // The instant the transaction reached SurfaceFlinger, not the
+                    // instant the request was admitted: `show_direct` resolves a
+                    // pool buffer and applies a transaction, and a gate that
+                    // assumed it was free would be measuring the wrong thing.
+                    let done = crate::vsync::now_ns();
+                    let (gate, grid) = next_direct_gate(done, period);
+                    self.direct.on_published(done, gate.saturating_sub(done));
+                    note_publish_phase(done, period, grid, done.saturating_sub(now));
+                    DirectPresent::Published
+                } else {
+                    self.direct.on_failed();
+                    self.release_frame(
+                        frame,
+                        None,
+                        gndrm_uapi::wire::RELEASE_REFUSED,
+                    );
+                    DirectPresent::Refused
+                }
+            }
+        }
+    }
+
+    /// Answer a frame the shim parked on and this process did not show, so its
+    /// slot comes back now rather than at the release watchdog.
+    ///
+    /// `fence` is whatever descriptor the frame still owns. A failed publish
+    /// passes `None`, because `show_direct` has already taken or closed it.
+    fn release_frame(&mut self, frame: DirectFrame, fence: Option<RawFd>, source: u64) {
+        close_fence(fence);
+        gndrm_daemon::pushes::push(
+            gndrm_uapi::wire::CAP_RELEASE_NOTE,
+            &gndrm_uapi::wire::BufferReleased {
+                ticket: frame.ticket,
+                ino: frame.ino,
+                latch_ns: 0,
+                source,
+            }
+            .encode(),
+        );
+        // Rate-limited like every other per-frame probe: the first few, then one
+        // every [`SUPERSEDED_LOG_EVERY`]-th, so a capture sees the pattern
+        // without the line becoming the cost of the route. A refusal is a
+        // transition, not a rate, and is logged by its caller.
+        if source == gndrm_uapi::wire::RELEASE_SUPERSEDED {
+            let n = self.direct.superseded();
+            if n <= SUPERSEDED_LOG_FIRST || n.is_multiple_of(SUPERSEDED_LOG_EVERY) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "direct: superseded ticket={} ino={} (published={} superseded={n})",
+                        frame.ticket,
+                        frame.ino,
+                        self.direct.published()
+                    )
+                );
+            }
+        }
+    }
+
+    /// Put one frame on the layer at the engaged rect.
+    ///
+    /// `false` when the pool does not own the inode, the publish surface is gone,
+    /// or the transaction could not be built; the caller then refuses the frame
+    /// and the shim commits it to the compositor instead. The acquire fence's
+    /// ownership follows [`build_show`]'s contract: consumed on success, closed
+    /// here on failure.
+    ///
+    /// It arms no release watch of its own. The release note comes from the
+    /// *next* publish's completion, which reports the fence of the buffer that
+    /// transaction replaced — so what this function owes is the mailbox the
+    /// callback will be asked about, named before the apply.
+    fn show_direct(&mut self, frame: &DirectFrame, fence: Option<RawFd>) -> bool {
+        let Some(api) = self.api else {
+            close_fence(fence);
+            return false;
+        };
+        if self.sc.is_null() {
+            close_fence(fence);
+            return false;
+        }
+        // The pool lock covers the resolve only: the gralloc work and the
+        // SurfaceFlinger round trip below must never queue a scan-out reply
+        // behind them (see [`ScanoutPool`]).
+        let Some(buf) = self.pool.lock(Role::Commit).resolve(frame.ino) else {
+            // Once per inode: on the direct route this path is reachable at the
+            // panel rate, so an unlatched line would be the cost of the route
+            // rather than a diagnosis of it.
+            if !self.logged_unregistered.contains(&frame.ino) {
+                self.logged_unregistered.push(frame.ino);
+                log_always!(
+                    "{}",
+                    format_args!("direct: ino={} is not pooled; refusing", frame.ino)
+                );
+            }
+            close_fence(fence);
+            return false;
+        };
+        let rect = self.direct_rects(buf.ahb);
+        if !self.direct_extent_matches(rect.src.right as u32, rect.src.bottom as u32) {
+            // The guest changed its swapchain extent. The frozen destination box
+            // would stretch it, so the route leaves rather than distort the
+            // panel — see `direct_extent_matches`.
+            log_always!(
+                "{}",
+                format_args!(
+                    "direct: disengaged (buffer {}x{} no longer matches the {}x{} plane rect); \
+                     one-way for the session",
+                    rect.src.right, rect.src.bottom, self.direct_crtc.2, self.direct_crtc.3
+                )
+            );
+            self.route.disengage();
+            close_fence(fence);
+            return false;
+        }
+        // SAFETY: `buf.ctx` is the leaked completion mailbox of a pool buffer.
+        // It is live for the session, and this is the same handshake `publish`
+        // performs: name what this transaction replaces, and stamp the frame the
+        // next completion will report a release for.
+        unsafe {
+            let prev = self.last_shown_ctx;
+            (*buf.ctx).replaced_ctx.store(prev, Ordering::Relaxed);
+            (*buf.ctx).ticket.store(frame.ticket, Ordering::Release);
+            // `ino` is not written: the mailbox belongs to the buffer, so it
+            // already names it.
+            if !prev.is_null() {
+                let t = (*prev).ticket.load(Ordering::Acquire);
+                (*prev).release_ticket.store(t, Ordering::Release);
+            }
+        }
+        let Some(tx) = build_show(&api, self.sc, buf.ahb, buf.ctx, rect, fence) else {
+            // Nothing went out, so the acquire fence was not consumed.
+            close_fence(fence);
+            return false;
+        };
+        apply_transaction(&api, tx);
+        report_completion_yield(self.pace_counts());
+        self.last_shown_ctx = buf.ctx;
+        // SAFETY: as above.
+        unsafe {
+            (*buf.ctx)
+                .applied_ns
+                .store(crate::vsync::now_ns(), Ordering::Relaxed);
+        }
+        self.last_publish = Some(LastPublish {
+            ino: frame.ino,
+            src: rect.src,
+            dst: rect.dst,
+            dataspace: rect.dataspace,
+        });
+        self.frames = self.frames.wrapping_add(1);
+        true
+    }
+
+    /// The rects and dataspace one direct publish uses.
+    ///
+    /// The source is the whole pool buffer: the guest wrote all of it, and the
+    /// route only engages when gamescope had nothing to crop. The destination is
+    /// the CRTC rect the engaging commit carried — not the mode — fitted into the
+    /// window by the same `layer_rect` the composited publish uses, so a guest
+    /// rendering 720p into an 800p mode lands in the box gamescope had put it in.
+    fn direct_rects(&self, ahb: *mut ffi::AHardwareBuffer) -> ShowRect {
+        let mut desc = ffi::AHardwareBufferDesc::default();
+        // SAFETY: `ahb` is the pool's live reference on this buffer.
+        unsafe { ffi::AHardwareBuffer_describe(ahb, &mut desc) };
+        let src = ffi::ARect {
+            left: 0,
+            top: 0,
+            right: desc.width as c_int,
+            bottom: desc.height as c_int,
+        };
+        let (left, top, right, bottom) = gndrm_daemon::scanout::layer_rect(
+            self.direct_crtc,
+            (self.mode_w as u32, self.mode_h as u32),
+            (self.win_w as u32, self.win_h as u32),
+        );
+        ShowRect {
+            src,
+            dst: ffi::ARect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            dataspace: self.dataspace_for(),
+        }
+    }
+
+    /// Whether a buffer of `buffer` pixels still matches the plane rect the route
+    /// engaged at.
+    ///
+    /// The engaging commit's rect is frozen: once the shim stops committing,
+    /// gamescope never sends another one, so the destination box cannot follow a
+    /// mid-session extent change. `setGeometry` is an arbitrary affine map and
+    /// would *stretch* the new buffer into the old box — [`layer_rect`] only
+    /// letterboxes a mode that differs from the window, which is a different
+    /// comparison. A guest that changes its swapchain extent mid-session (an
+    /// options screen switching fullscreen mode) therefore leaves the route
+    /// instead of getting a distorted panel.
+    ///
+    /// Compared in whole pixels of the rect that would be published, so rounding
+    /// in `layer_rect` cannot fail this on its own.
+    fn direct_extent_matches(&self, buffer_w: u32, buffer_h: u32) -> bool {
+        let (w, h) = (i64::from(self.direct_crtc.2), i64::from(self.direct_crtc.3));
+        if w <= 0 || h <= 0 || buffer_w == 0 || buffer_h == 0 {
+            return false;
+        }
+        // Cross-multiplied, so the comparison is exact and needs no float.
+        let lhs = i64::from(buffer_w) * h;
+        let rhs = i64::from(buffer_h) * w;
+        // One pixel of slack on the longer side, in the same cross-multiplied
+        // units: an anamorphic or rounded extent is not a different aspect.
+        let slack = lhs.max(rhs) / 256;
+        (lhs - rhs).abs() <= slack
+    }
+
+    /// The dataspace a direct publish carries.
+    ///
+    /// The same two inputs the composited publish decides it from — the pool's
+    /// own buffer format and gamescope's connector state — because the pixels are
+    /// the guest's either way. A route that engages cannot be an HDR session (HDR
+    /// makes gamescope composite), so this reads `UNKNOWN` in practice; it is
+    /// computed rather than assumed because the pool's format is a session
+    /// setting, not a consequence of the route.
+    fn dataspace_for(&self) -> c_int {
+        let ten_bit = served_ahb_format(session_format())
+            == ffi::AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
+        if ten_bit && gndrm_daemon::hdr_output_active() {
+            ffi::ADATASPACE_BT2020_PQ
+        } else {
+            ffi::ADATASPACE_UNKNOWN
+        }
     }
 
     /// Publish the committed primary-plane framebuffer to the layer. The
@@ -1838,6 +2618,52 @@ impl AscState {
             (pooled, stale, removed, pool.pool_misses())
         };
 
+        // The route decision, taken on the evidence this commit already produced.
+        // A primary framebuffer that is one of the *guest's* own presented buffers
+        // is gamescope putting the guest's pixels on the plane unmodified — the one
+        // configuration the direct route reproduces. Any other inode came from
+        // gamescope's allocator, so it composited.
+        //
+        // `pool.resolve` cannot answer this: the preload shim redirects gamescope's
+        // own dma-heap allocations into the same pool, so both a scan-out and a
+        // composite resolve (see `guest_presented`).
+        let guest_buffer = guest_presented(Some(ino));
+        match self.route.route() {
+            gndrm_daemon::Route::Composited => {
+                if let Some(reason) = self.engage_if_direct(guest_buffer, plane) {
+                    self.note_direct_refusal(reason, fb.id, ino);
+                }
+            }
+            // Direct: a commit whose primary framebuffer is *not* the guest's is
+            // the compositor having something of its own to show — a look, a
+            // filter, HDR, an overlay — and that stays true, so the route leaves
+            // for good.
+            //
+            // It is deliberately *not* a comparison against `last_direct`: the
+            // pool rotates, and the commits gamescope still has in flight when
+            // the shim switches name the buffer from before it. Those are the
+            // guest's own buffers, so they say nothing about the route, and
+            // treating them as a verdict would spend the session's one switch a
+            // frame after it engaged.
+            gndrm_daemon::Route::Direct => {
+                if self.foreign_streak.observe(guest_buffer) && self.route.disengage() {
+                    log_always!(
+                        "{}",
+                        format_args!(
+                            "direct: disengaged after {} consecutive foreign commits \
+                             (latest ino={ino}) — the compositor has its own pixels); \
+                             one-way for the session",
+                            self.foreign_streak.consecutive()
+                        )
+                    );
+                }
+            }
+            // Switching: every commit is presented, whatever its inode, because
+            // the shim may never arrive and the panel must not stop. Only the
+            // deadline leaves (see `Device::apply_commit`).
+            gndrm_daemon::Route::Switching => {}
+        }
+
         // Retain the retired buffers whose flip event has been reported for
         // reuse, and release the rest: a gralloc call with no latency bound,
         // explicitly outside the pool lock.
@@ -1880,7 +2706,12 @@ impl AscState {
                     self.logged_unregistered.push(ino);
                     asc_log!(
                         "{}",
-                        format_args!("gndrm-daemon: asc DROPPED frame: no AHardwareBuffer for dma-buf ino {ino} (misses={misses})")
+                        format_args!(
+                            "gndrm-daemon: asc DROPPED frame: no AHardwareBuffer for dma-buf \
+                             ino={ino} and last published ino={} has no buffer left \
+                             (misses={misses})",
+                            self.last_publish.map_or(0, |lp| lp.ino)
+                        )
                     );
                     asc_log!(
                         "{}",
@@ -1896,12 +2727,14 @@ impl AscState {
                 let PoolBuf {
                     ahb, ctx, stride, ..
                 } = buf;
-                // The frame this registration is about to carry: its present id
-                // was marked against the buffer before the commit that named it.
+                // The frame this registration is about to carry: its ticket was
+                // marked against the buffer before the commit that named it. The
+                // mark's present id is not consumed — it named the frame for the
+                // done note, which is retired (E6 6c) — but it stays on the wire
+                // so an older shim's mark still parses.
                 // SAFETY: `ctx` is the leaked mailbox of this registered buffer.
-                let (present_id, ticket) = take_present_mark(published_ino);
+                let (_, ticket) = take_present_mark(published_ino);
                 unsafe {
-                    (*ctx).present_id.store(present_id, Ordering::Release);
                     (*ctx).ticket.store(ticket, Ordering::Release);
                 }
                 // Attach a looper to *this* thread the first time we publish.
@@ -2111,6 +2944,7 @@ impl AscState {
                     match build_show(&api, self.sc, ahb, ctx, rect, fence) {
                         Some(tx) => {
                             apply_transaction(&api, tx);
+                            report_completion_yield(self.pace_counts());
                             self.last_shown_ctx = ctx;
                             // SAFETY: `ctx` is the leaked mailbox of this slot.
                             unsafe {
@@ -2515,6 +3349,21 @@ impl AscState {
         if !old_cursor_sc.is_null() {
             // SAFETY: created by this API, no longer referenced, released once.
             unsafe { (api.sc_release)(old_cursor_sc) };
+        }
+        // The route leaves with the layer it was engaged against. `direct_crtc`
+        // was captured from a commit fitted to the old window, the pool was
+        // sized for it, and the shim's next request would publish into a rect
+        // measured on a surface that no longer exists. One-way, like every other
+        // disengage: a display power cycle is a new window, not a new session,
+        // and the composited route is the one that always works.
+        if self.route.disengage() {
+            log_always!(
+                "{}",
+                format_args!(
+                    "direct: disengaged (the publish layer was retargeted to a new window); \
+                     one-way for the session"
+                )
+            );
         }
         log_info!(
             "{}",
@@ -2969,6 +3818,16 @@ impl Presenter for AscPresenter {
     fn publish_cursor(&mut self, cursor: &CursorUpdate, src_fd: Option<RawFd>) {
         self.lock().publish_cursor(cursor, src_fd);
     }
+
+    fn publish_direct(
+        &mut self,
+        ino: u64,
+        ticket: u64,
+        id: u64,
+        fence: Option<RawFd>,
+    ) -> gndrm_daemon::DirectPresent {
+        self.lock().publish_direct(ino, ticket, id, fence)
+    }
 }
 
 /// Why [`serve_scanout`] handed the connection back to the acceptor.
@@ -3038,6 +3897,7 @@ pub fn serve_scanout(
     cap_fd: RawFd,
     pool: &Arc<TrackedMutex<ScanoutPool>>,
     doorbell: &Arc<WarmDoorbell>,
+    asc: &Arc<Mutex<AscState>>,
 ) -> ScanoutChannel {
     let d = diag::diag();
     // This connection is the allocator until it ends; a failed push to it is
@@ -3056,12 +3916,6 @@ pub fn serve_scanout(
     // this connection is done, whichever way it returns.
 
     let vsync_fd = crate::vsync::changed_fd();
-    // Wake this loop when a completion lands: the callback runs on
-    // SurfaceFlinger's thread and may not write the channel itself.
-    let present_fd = eventfd_new();
-    PRESENT_FD.store(present_fd, Ordering::Relaxed);
-    PRESENT_AWARE.store(false, Ordering::Relaxed);
-    let _present_channel = PresentChannel(present_fd);
     // Reused across turns: `poll` is rebuilt every turn (the descriptor set
     // moves), but the two vectors holding it are allocated once per channel.
     let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(8);
@@ -3082,11 +3936,11 @@ pub fn serve_scanout(
         // where the daemon spends its time: their descriptors are polled beside
         // the served one, and their frames read in the drain below.
         gndrm_daemon::pushes::fds_except_into(&mut retired, fd);
-        // Slots 0..6 keep their meaning whatever the descriptors are: a `-1`
+        // Slots 0..5 keep their meaning whatever the descriptors are: a `-1`
         // eventfd stays in its row (poll ignores it) rather than shifting the
-        // indices the branches below read.
+        // indices the branches below read. Retired connections start at 5.
         pfds.clear();
-        for fd in [fd, listener, stop, cap_fd, vsync_fd, present_fd] {
+        for fd in [fd, listener, stop, cap_fd, vsync_fd] {
             pfds.push(libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -3119,10 +3973,10 @@ pub fn serve_scanout(
         // gone away. Their allocator requests are not answered — the pool
         // belongs to this connection.
         for (i, fd) in retired.iter().enumerate() {
-            if pfds[6 + i].revents == 0 {
+            if pfds[5 + i].revents == 0 {
                 continue;
             }
-            if !drain_retired(*fd) {
+            if !drain_retired(*fd, asc) {
                 let _ = gndrm_daemon::pushes::forget(*fd);
                 // SAFETY: the peer closed; this registry held the only claim.
                 unsafe { libc::close(*fd) };
@@ -3141,22 +3995,6 @@ pub fn serve_scanout(
             // The panel's latch grid moved: its phase, or the lead the shim
             // should commit by. Drained first, like the cap's.
             flush_vsync(vsync_fd);
-        }
-        if pfds[5].revents != 0 {
-            // A publish completed. Its id and latch time were queued by the
-            // callback; written here, on the thread that owns the channel.
-            drain_eventfd(present_fd);
-            if PRESENT_AWARE.load(Ordering::Relaxed) {
-                let done: Vec<PresentDone> = {
-                    let mut q = PRESENT_DONE.lock().unwrap_or_else(|e| e.into_inner());
-                    core::mem::take(&mut *q)
-                };
-                for note in done {
-                    if send_resp(fd, &note.encode(), None).is_err() {
-                        return ScanoutChannel::Closed;
-                    }
-                }
-            }
         }
         if pfds[1].revents != 0 {
             // A newer connection is already queued: this fd has been superseded
@@ -3183,11 +4021,11 @@ pub fn serve_scanout(
                 return ScanoutChannel::Closed;
             }
         };
-        // Requests carry no descriptor; a stray one would leak in this process.
-        if let Some(stray) = fd_in.filter(|f| *f >= 0) {
-            // SAFETY: the descriptor was received into this process.
-            unsafe { libc::close(stray) };
-        }
+        // A frame's acquire fence rides on the direct route's `PresentRequest`
+        // and on nothing else. A descriptor on any other message would leak in
+        // this process, so it is closed below once the request has had its turn
+        // — see the `PresentRequest` branch, which consumes it.
+        let mut fd_in = fd_in.filter(|f| *f >= 0);
         if n == 0 {
             log_info!(
                 "{}",
@@ -3238,9 +4076,10 @@ pub fn serve_scanout(
             }
             if sub.caps & CAP_PRESENT_ID != 0 {
                 // A new mark sender, whose tickets may start a new sequence.
+                // Its `PresentDone` half is retired (E6 6c): the shim answers a
+                // present wait at the commit or the queue, so a latch report
+                // could only ever name an id already answered.
                 reset_present_marks();
-                PRESENT_AWARE.store(true, Ordering::Relaxed);
-                PRESENT_FD.store(present_fd, Ordering::Relaxed);
             }
             if sub.caps & CAP_VSYNC_NOTE != 0 {
                 // The panel's latch grid, when it has been measured: a presenter
@@ -3249,6 +4088,46 @@ pub fn serve_scanout(
                     if send_resp(fd, &note.encode(), None).is_err() {
                         return ScanoutChannel::Closed;
                     }
+                }
+            }
+            if sub.caps & CAP_ROUTE_NOTE != 0 {
+                // Which present route this session is on, for the same reason:
+                // the verdict is inferred from gamescope's first scan-out
+                // commits, which happen before the guest connects this channel,
+                // so without this reply a shim would wait for a change that has
+                // already happened and never switch.
+                //
+                // The deadline restarts here because it belongs to the shim: it
+                // did not exist when the route engaged (measured on device: the
+                // engage precedes the subscribe by 3.8 s at startup), and a
+                // deadline inherited from the engage would be spent before the
+                // shim could read the note it is being handed right now.
+                //
+                // `seq` 0 means the route has never moved, and `RouteNote`
+                // refuses to decode it — the shim's own default is the
+                // composited route, so there is nothing to send.
+                let (note, switching) = {
+                    let state = asc.lock().unwrap_or_else(PoisonError::into_inner);
+                    let route = state.route();
+                    route.rearm_switch(crate::vsync::now_ns());
+                    (
+                        route.current_note(),
+                        route.route() == gndrm_daemon::Route::Switching,
+                    )
+                };
+                if switching {
+                    log_always!(
+                        "{}",
+                        format_args!(
+                            "direct: shim told the route is switching (seq={}); the {} ms of drawn \
+                             frames now run from this subscribe",
+                            note.seq,
+                            gndrm_daemon::ROUTE_SWITCH_MAX_NS / 1_000_000
+                        )
+                    );
+                }
+                if note.seq != 0 && send_resp(fd, &note.encode(), None).is_err() {
+                    return ScanoutChannel::Closed;
                 }
             }
             log_info!(
@@ -3266,6 +4145,42 @@ pub fn serve_scanout(
             // The frame the shim is about to commit carries this present id.
             note_present_mark(mark);
             continue;
+        }
+        if let Some(req) = PresentRequest::decode(&buf[..n]) {
+            // The direct route's whole present: the shim names the buffer and
+            // the ticket, and this process publishes it. `publish_direct`
+            // coalesces to the panel period and answers a superseded frame with
+            // a release note, so a `Queued` outcome is the route working, not a
+            // lost frame.
+            //
+            // A `Refused` outcome is not a lost slot: the frame is not shown,
+            // and `publish_direct` answers the parking with a `RELEASE_REFUSED`
+            // note so the shim's pool keeps rotating. It cannot be handed back
+            // to the compositor — the shim stopped committing before it sent,
+            // and a frame shown by both would tear against gamescope's own
+            // composite — so the frame is dropped, once, on a transition that
+            // is one-way. Logged once, because a refusal every frame would
+            // otherwise flood a session that simply left the route.
+            let out = asc
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .publish_direct(req.ino, req.ticket, req.id, fd_in.take());
+            if out == gndrm_daemon::DirectPresent::Refused && !DIRECT_REFUSED_SEEN.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "direct: request refused (route is no longer direct) ino={} ticket={}",
+                        req.ino, req.ticket
+                    )
+                );
+            }
+            continue;
+        }
+        // Neither a note nor a direct request: any descriptor that came with it
+        // has no consumer, and this process must not hold it.
+        if let Some(stray) = fd_in.take() {
+            // SAFETY: the descriptor was received into this process.
+            unsafe { libc::close(stray) };
         }
         let Some(raw_req) = ScanoutAllocReq::decode(&buf[..n]) else {
             // A frame that is not an allocator request is logged and skipped,
@@ -3419,11 +4334,11 @@ pub fn serve_scanout(
                             }
                             handed_ahb = payload.ahb;
                             break (
-                                ScanoutAllocResp {
-                                    ret: 0,
-                                    ino: buffer.ino,
-                                    stride: buffer.stride,
-                                },
+                                ScanoutAllocResp::served(
+                                    buffer.ino,
+                                    buffer.stride,
+                                    pool_kind(width, height, buffer.size),
+                                ),
                                 Some(buffer.fd),
                                 true,
                                 false,
@@ -3467,11 +4382,11 @@ pub fn serve_scanout(
                     }
                     handed_ahb = warm.ahb;
                     break (
-                        ScanoutAllocResp {
-                            ret: 0,
-                            ino: warm.buffer.ino,
-                            stride: warm.buffer.stride,
-                        },
+                        ScanoutAllocResp::served(
+                            warm.buffer.ino,
+                            warm.buffer.stride,
+                            pool_kind(width, height, warm.buffer.size),
+                        ),
                         Some(warm.buffer.fd),
                         true,
                         true,
@@ -3526,11 +4441,11 @@ pub fn serve_scanout(
                             }
                             handed_ahb = ahb;
                             break (
-                                ScanoutAllocResp {
-                                    ret: 0,
-                                    ino: buffer.ino,
-                                    stride: buffer.stride,
-                                },
+                                ScanoutAllocResp::served(
+                                    buffer.ino,
+                                    buffer.stride,
+                                    pool_kind(width, height, buffer.size),
+                                ),
                                 Some(buffer.fd),
                                 true,
                                 true,
@@ -3651,19 +4566,11 @@ fn serve_lookup(fd: RawFd, req: ScanoutAllocReq, pool: &Arc<TrackedMutex<Scanout
     let dup = found.and_then(|b| api.and_then(|api| dup_scanout_fd(&api, b.ahb)));
     let (resp, fd_out) = match (found, dup) {
         (Some(b), Some((dfd, dino, _))) => (
-            ScanoutAllocResp {
-                ret: 0,
-                ino: dino,
-                stride: b.stride,
-            },
+            ScanoutAllocResp::served(dino, b.stride, b.pool),
             Some(dfd),
         ),
         _ => (
-            ScanoutAllocResp {
-                ret: -libc::ENOENT,
-                ino,
-                stride: 0,
-            },
+            ScanoutAllocResp::refused(-libc::ENOENT),
             None,
         ),
     };
@@ -3948,6 +4855,44 @@ fn served_ahb_format(wire_format: u32) -> u32 {
     }
 }
 
+/// One-shot latch for the line about how the pool's allocation had to be
+/// arranged (see [`allocate_ahb`]). One per process: the interesting fact is that
+/// it happened at all, and the line must never appear per frame.
+static POOL_LAYOUT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// One line the first time a compressed allocation is kept rather than forced
+/// linear. Ungated: whether the pool holds a compressed buffer decides which
+/// import route the shim takes, so a session where the answer is not what the
+/// plane promised has to say so without anyone having set a log variable.
+static POOL_COMPRESSED_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `len` bytes is a linear allocation of `width`x`height`.
+fn is_linear(width: u32, height: u32, len: u64) -> bool {
+    gndrm_daemon::scanout::is_linear_len(width, height, len)
+}
+
+/// `len` as one of the `SCANOUT_POOL_*` constants, for the reply.
+fn pool_kind(width: u32, height: u32, len: u64) -> u8 {
+    if is_linear(width, height, len) {
+        SCANOUT_POOL_LINEAR
+    } else {
+        SCANOUT_POOL_COMPRESSED
+    }
+}
+
+/// Drop the reference and the descriptor of a buffer this call owns and never
+/// published.
+pub(crate) fn release_scanout(buffer: &ScanoutBuffer, ahb: *mut ffi::AHardwareBuffer) {
+    // SAFETY: the caller owns both, and the buffer was never published or shared,
+    // so nothing else holds a reference to it or to the descriptor.
+    unsafe {
+        if buffer.fd >= 0 {
+            libc::close(buffer.fd);
+        }
+        ffi::AHardwareBuffer_release(ahb);
+    }
+}
+
 /// Allocate one scan-out `AHardwareBuffer` and resolve its client descriptor,
 /// with no pool lock held.
 ///
@@ -3961,12 +4906,126 @@ fn allocate_buffer(
     height: u32,
     format: u32,
 ) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
+    allocate_ahb(api, width, height, served_ahb_format(format))
+}
+
+/// Whether this session still needs the pool's pixels on the CPU.
+///
+/// Both reasons are opt-in diagnostics — the panel dump (`GNDRM_DUMP_DIR`) and
+/// the per-frame content sample in the `GNDRM_LOG_DAEMON` line — so a shipped
+/// session allocates without the CPU-read field, and on Mali that is the
+/// difference between a linear pool and a compressed one (DESIGN §9.15.1).
+/// Nothing the session needs depends on the pixels being CPU-visible: gamescope
+/// maps the raw dma-buf to render, which does not go through the lock.
+pub(crate) fn pool_cpu_readable() -> bool {
+    gndrm_daemon::usage::pool_cpu_readable(dump_dir().is_some(), gndrm_daemon::verbose_logging())
+}
+
+/// Allocate one scan-out `AHardwareBuffer` in `ahb_format` itself, with no
+/// wire-format translation, and in a layout this stack can describe.
+///
+/// **The layout is described, not assumed.** The plane advertises what
+/// [`gndrm_daemon::scanout_pool_verdict`] measured, and the emulated DRM path
+/// tells gamescope the same thing — a `PRIME_FD_TO_HANDLE` here carries no
+/// modifier — so a compressed allocation is only kept when the plane names a
+/// compressed modifier for this format ([`gndrm_daemon::advertises_compressed`]).
+/// `AHardwareBuffer_Desc` has no modifier field to ask for a layout with, so the
+/// only lever is usage: see [`gndrm_daemon::usage::pool_usage`] for the sets
+/// measured on Adreno and Mali.
+///
+/// **Two vendors, two linear-forcing levers, one ladder.** When the plane cannot
+/// name a compressed modifier the pool must not keep a compressed buffer, and
+/// which usage change forces a tight allocation differs by family: dropping
+/// `COMPOSER_OVERLAY` on Adreno, adding the CPU-read field on Mali (DESIGN
+/// §9.15.1). [`gndrm_daemon::usage::pool_usage_ladder`] is both rungs in order,
+/// so this function does not need to know which SoC it is on — it walks the
+/// ladder and stops at the first tight allocation. The last rung is the one that
+/// keeps the invariant on Mali, where the no-overlay set still compresses.
+///
+/// If no rung produces a tight buffer the allocation is returned anyway, loudly:
+/// a pool it cannot describe is a colour bug, while no pool at all is a dead
+/// session. [`gndrm_daemon::scanout_pool_verdict`] records what was measured, so
+/// the mismatch is visible rather than silent.
+///
+/// Split from [`allocate_buffer`] for the caller that already knows the
+/// `AHardwareBuffer` format: the start-up probe measures each candidate format,
+/// and it must not read the HDR flag to do it — the flag is not set until the
+/// launcher builds the gamescope command, and `hdr_output_enabled` caches its
+/// first answer for the session.
+pub(crate) fn allocate_ahb(
+    api: ffi::ScApi,
+    width: u32,
+    height: u32,
+    ahb_format: u32,
+) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
+    let keep = gndrm_daemon::advertises_compressed(ahb_format);
+    let ladder = gndrm_daemon::usage::pool_usage_ladder(pool_cpu_readable());
+    for (i, usage) in ladder.iter().enumerate() {
+        let (buffer, ahb) = allocate_ahb_with(api, width, height, ahb_format, *usage)?;
+        let tight = is_linear(width, height, buffer.size);
+        if tight || keep {
+            // A tight buffer always satisfies the plane; a compressed one only
+            // when the plane has named a compressed modifier for this format.
+            if !tight && !POOL_COMPRESSED_LOGGED.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "asc: pool format {ahb_format} {width}x{height} kept compressed at usage {usage:#x} (len={}); the plane advertises a compressed modifier for it",
+                        buffer.size
+                    )
+                );
+            }
+            if tight && i > 0 && !POOL_LAYOUT_LOGGED.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "asc: pool format {ahb_format} {width}x{height} needed usage {usage:#x} (not {:#x}); the plane names no compressed modifier for it",
+                        ladder[0]
+                    )
+                );
+            }
+            return Ok((buffer, ahb));
+        }
+        // Still compressed under a plane that cannot describe it. Move on only
+        // if the next rung is a different set — the ladder repeats its last rung
+        // when the session is already CPU-readable, and re-trying an identical
+        // usage can only fail the same way.
+        let has_next = ladder
+            .get(i + 1)
+            .is_some_and(|next| *next != *usage);
+        if has_next {
+            release_scanout(&buffer, ahb);
+            continue;
+        }
+        if !POOL_LAYOUT_LOGGED.swap(true, Ordering::Relaxed) {
+            log_always!(
+                "{}",
+                format_args!(
+                    "asc: pool format {ahb_format} {width}x{height} is compressed at every usage tried ({:x?}) and the plane names no compressed modifier for it; keeping it anyway (len={})",
+                    &ladder[..=i],
+                    buffer.size
+                )
+            );
+        }
+        return Ok((buffer, ahb));
+    }
+    Err(-libc::EINVAL)
+}
+
+/// One allocation attempt in `usage`. See [`allocate_ahb`].
+fn allocate_ahb_with(
+    api: ffi::ScApi,
+    width: u32,
+    height: u32,
+    ahb_format: u32,
+    usage: u64,
+) -> Result<(ScanoutBuffer, *mut ffi::AHardwareBuffer), i32> {
     let desc = ffi::AHardwareBufferDesc {
         width,
         height,
         layers: 1,
-        format: served_ahb_format(format),
-        usage: ffi::SCANOUT_POOL_USAGE,
+        format: ahb_format,
+        usage,
         ..Default::default()
     };
     let mut ahb: *mut ffi::AHardwareBuffer = ptr::null_mut();
@@ -4162,6 +5221,7 @@ fn build_show(
         }
         // The completion reports the previous release fence, which is what
         // gates re-publishing this buffer.
+        ARMED.fetch_add(1, Ordering::Relaxed);
         (api.st_set_on_complete)(tx, ctx.cast(), on_complete);
         Some(tx)
     }
@@ -4496,7 +5556,7 @@ pub(crate) fn note_produced(acq: FrameAcquired) {
 /// Allocation is not served here: the pool belongs to whichever connection holds
 /// it, so an alloc request on a retired connection is left to the shim's own
 /// timeout, exactly as it was before any of this.
-pub(crate) fn drain_retired(fd: RawFd) -> bool {
+pub(crate) fn drain_retired(fd: RawFd, asc: &Arc<Mutex<AscState>>) -> bool {
     // Every inbound type, not just the alloc request: a short buffer on a
     // SEQPACKET connection truncates the frame instead of failing it.
     let mut buf = [0u8; gndrm_uapi::wire::INBOUND_MAX];
@@ -4516,6 +5576,51 @@ pub(crate) fn drain_retired(fd: RawFd) -> bool {
         note_produced(acq);
     } else if let Some(mark) = PresentMark::decode(&buf[..n]) {
         note_present_mark(mark);
+    } else if let Some(req) = PresentRequest::decode(&buf[..n]) {
+        // A present request on a retired connection — and this function used to
+        // have no branch for it at all, so the frame was read and discarded.
+        //
+        // That is the bug that froze the panel. The allocator role goes to the
+        // newest connection, the guest's *presenting* channel loses that race
+        // during start-up, and every frame after it was dropped here: no publish,
+        // no release note, `park_timeouts` == `acquires`, the guest paced at
+        // 170/s by `release_note_limit_ns()`, and the layer holding its last
+        // frame.
+        //
+        // It is served rather than refused. Closing the connection (which is the
+        // right answer for an alloc request, whose pool belongs to the served
+        // connection) is *not* right here: the shim does not reconnect on a send
+        // failure, it falls back to the wl commit for every frame — measured, and
+        // it costs the whole route. The presenter is shared session state, not
+        // per-connection, so publishing from a retired connection is the same
+        // call `serve_scanout` makes on its own path.
+        static PRESENT_ON_RETIRED: AtomicU32 = AtomicU32::new(0);
+        let n = PRESENT_ON_RETIRED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_multiple_of(600) {
+            log_always!(
+                "{}",
+                format_args!(
+                    "asc: publishing a present request read on a retired connection (fd={fd}, ino={}, {n} this session)",
+                    req.ino
+                )
+            );
+        }
+        let out = asc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_direct(req.ino, req.ticket, req.id, None);
+        if out == gndrm_daemon::DirectPresent::Refused {
+            static REFUSED_SEEN: AtomicBool = AtomicBool::new(false);
+            if !REFUSED_SEEN.swap(true, Ordering::Relaxed) {
+                log_always!(
+                    "{}",
+                    format_args!(
+                        "direct: request on a retired connection refused (route is no longer direct) ino={}",
+                        req.ino
+                    )
+                );
+            }
+        }
     } else if ScanoutAllocReq::decode(&buf[..n]).is_some() {
         // An allocation on a retired connection. The pool belongs to the
         // connection in service, so this one cannot be answered here — and
@@ -4529,7 +5634,6 @@ pub(crate) fn drain_retired(fd: RawFd) -> bool {
     }
     true
 }
-
 /// Push the current frame cap, and the frame-generation settings that ride with
 /// it, to every subscriber. Both go out because one wake cannot say which of
 /// them moved.
@@ -4571,18 +5675,6 @@ fn eventfd_new() -> RawFd {
     unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) }
 }
 
-/// Owns the present eventfd for one served connection: closing it also clears
-/// the connection-scoped state, so a later connection starts unaware.
-struct PresentChannel(RawFd);
-
-impl Drop for PresentChannel {
-    fn drop(&mut self) {
-        PRESENT_FD.store(-1, Ordering::Relaxed);
-        PRESENT_AWARE.store(false, Ordering::Relaxed);
-        // SAFETY: the descriptor is this struct's and is closed once.
-        unsafe { libc::close(self.0) };
-    }
-}
 
 fn drain_eventfd(fd: RawFd) {
     let mut buf = [0u8; 8];

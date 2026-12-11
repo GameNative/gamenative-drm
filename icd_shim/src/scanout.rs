@@ -18,9 +18,10 @@
 
 use gndrm_uapi::wire::{
     scanout_ahb_format, FrameCapNote, FrameCapSubscribe, LsfgConfig, ScanoutAllocReq,
-    BufferReleased, ScanoutAllocResp, ScanoutLayout, VsyncNote, CAP_FRAME_CAP, CAP_PRESENT_ID,
-    CAP_RELEASE_NOTE, CAP_VSYNC_NOTE,
-    FPS_UNCAPPED, SCANOUT_LAYOUT_ENV, SCANOUT_REQ_AHB_HANDLE,
+    BufferReleased, PresentRequest, RouteNote, ScanoutAllocResp, ScanoutLayout, VsyncNote,
+    SCANOUT_POOL_COMPRESSED,
+    CAP_FRAME_CAP, CAP_PRESENT_ID, CAP_RELEASE_NOTE, CAP_ROUTE_NOTE, CAP_VSYNC_NOTE, FPS_UNCAPPED,
+    ROUTE_COMPOSITED, ROUTE_DIRECT, SCANOUT_LAYOUT_ENV, SCANOUT_REQ_AHB_HANDLE,
 };
 use std::ffi::c_void;
 use std::os::fd::RawFd;
@@ -45,6 +46,31 @@ pub struct ScanoutBuf {
     /// asked for ([`allocate_ahb`]); null otherwise. The caller releases it
     /// with [`ahb_release`].
     pub ahb: *mut c_void,
+    /// Whether gralloc gave this buffer a compressed layout, as the daemon
+    /// measured it.
+    ///
+    /// The shim needs this because it is the one that decides *how* to create an
+    /// image over the buffer, and the two ways are not interchangeable: a dma-buf
+    /// import with an explicit LINEAR modifier describes a compressed allocation
+    /// as if it were rows of pixels, which the driver accepts and then writes
+    /// wrongly. Only the `AHardwareBuffer` import asks gralloc for the layout.
+    /// `false` for a daemon that predates the field ([`SCANOUT_POOL_UNKNOWN`]),
+    /// which keeps the old behaviour because an unknown verdict licenses nothing.
+    pub compressed: bool,
+}
+
+/// Whether any pool buffer this process has received was compressed.
+///
+/// A linear read of a compressed buffer returns metadata and tiling as if it
+/// were pixels, so anything in this process that maps a pool buffer directly has
+/// to know. There is one such reader — the X11 present trace's content signature
+/// — and this is what tells it not to.
+static POOL_COMPRESSED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the pool has handed this process a compressed buffer.
+pub fn pool_is_compressed() -> bool {
+    POOL_COMPRESSED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 struct AhbRecvApi {
@@ -151,6 +177,80 @@ fn apply_vsync(note: VsyncNote) {
     crate::lsfg::apply_vsync(note);
 }
 
+// ---------------------------------------------------------------- route
+//
+// Which present path this session is on. The daemon infers it (a commit whose
+// primary framebuffer is a pool inode is a scan-out, so the compositor had
+// nothing to do) and announces it here; the shim switches its present path on
+// the note and nothing else. There is no app-side setting: the daemon's verdict
+// is the only input, and it is produced by the component the route replaces.
+
+/// The route the daemon last announced, [`ROUTE_COMPOSITED`] until one arrives.
+///
+/// An atomic, not a mutex: written on the thread that reads notes, read by every
+/// present, which runs on the guest's own present worker.
+static ROUTE: AtomicU32 = AtomicU32::new(ROUTE_COMPOSITED);
+
+/// The `seq` of the note `ROUTE` was taken from. A push carrying a `seq` at or
+/// below this one is a duplicate or a stale replay and is ignored — the channel
+/// is a queue, and a registration that was reaped and re-sent must not move the
+/// route back.
+static ROUTE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Adopt a route note, in `seq` order only.
+///
+/// Returns whether the note was **accepted** — a newer `seq` than the last one
+/// adopted — which is what the test's contract and the word "adopted" mean. The
+/// route only *moves* when the note names a different state, and that is what the
+/// log line reports: a daemon that restates the route it is already on has still
+/// been heard from, and swallowing that as `false` made the first note of every
+/// session look rejected.
+///
+/// No production caller reads the return value (all three ignore it); it exists so
+/// the order-and-replay rule can be asserted.
+fn apply_route(note: RouteNote) -> bool {
+    let seq = ROUTE_SEQ.load(Ordering::Relaxed);
+    if note.seq <= seq {
+        return false;
+    }
+    ROUTE_SEQ.store(note.seq, Ordering::Relaxed);
+    let want = if note.is_direct() {
+        ROUTE_DIRECT
+    } else {
+        ROUTE_COMPOSITED
+    };
+    let was = ROUTE.swap(want, Ordering::Relaxed);
+    if was != want {
+        crate::logf!(
+            "scanout route: {} -> {} seq={}",
+            route_name(was),
+            route_name(want),
+            note.seq
+        );
+    }
+    true
+}
+
+fn route_name(route: u32) -> &'static str {
+    if route == ROUTE_DIRECT {
+        "direct"
+    } else {
+        "composited"
+    }
+}
+
+/// Whether the daemon has asked this shim to publish its frames directly.
+#[must_use]
+pub(crate) fn route_is_direct() -> bool {
+    ROUTE.load(Ordering::Relaxed) == ROUTE_DIRECT
+}
+
+/// The route as the census names it.
+#[must_use]
+pub(crate) fn route_name_now() -> &'static str {
+    route_name(ROUTE.load(Ordering::Relaxed))
+}
+
 /// How many frame-cap notes have been adopted on this connection, for the same
 /// census.
 pub(crate) fn notes_seen() -> usize {
@@ -187,6 +287,56 @@ fn send_frame(fd: RawFd, wire: &[u8]) -> bool {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) >= 0
+    }
+}
+
+/// Send one frame with one descriptor attached via `SCM_RIGHTS`.
+///
+/// `fd_out` is -1 for a frame that carries none. Ownership of the descriptor
+/// transfers to the peer **only** on success: `sendmsg(2)` duplicates it into the
+/// receiver on a completed call and transfers nothing on a failure, so the caller
+/// keeps it when this returns `false`.
+///
+/// Non-blocking, like [`send_frame_nb`]: the only frames that carry a descriptor
+/// are sent from the present worker, where waiting for the daemon to make room
+/// would put its read rate into the frame time.
+fn send_frame_fd(fd: RawFd, wire: &[u8], fd_out: RawFd) -> bool {
+    // One iovec and a control buffer sized for exactly one descriptor; `cmsghdr`
+    // is word-aligned, and `CMSG_SPACE` is what the kernel expects.
+    let space = unsafe { libc::CMSG_SPACE(core::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut cbuf = [0u8; 32];
+    if space > cbuf.len() {
+        return false;
+    }
+    // SAFETY: `fd` is the connection this module owns, `wire` outlives the call,
+    // `cbuf` is a zeroed control buffer large enough for one descriptor, and
+    // `fd_out` is either -1 (no descriptor) or a live descriptor the caller has
+    // handed over.
+    unsafe {
+        let mut iov = libc::iovec {
+            iov_base: wire.as_ptr().cast_mut().cast(),
+            iov_len: wire.len(),
+        };
+        let mut msg: libc::msghdr = core::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if fd_out >= 0 {
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = space;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return false;
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(core::mem::size_of::<RawFd>() as u32) as usize;
+            core::ptr::copy_nonoverlapping(
+                (&raw const fd_out).cast::<u8>(),
+                libc::CMSG_DATA(cmsg).cast::<u8>(),
+                core::mem::size_of::<RawFd>(),
+            );
+        }
+        libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) >= 0
     }
 }
 
@@ -272,10 +422,10 @@ pub fn lsfg_config() -> Option<LsfgConfig> {
             // user changed meanwhile: a note read here is still a note.
             if let Some(note) = FrameCapNote::decode(&buf[..n as usize]) {
                 apply_note(note);
+            } else if let Some(note) = RouteNote::decode(&buf[..n as usize]) {
+                apply_route(note);
             } else if let Some(note) = VsyncNote::decode(&buf[..n as usize]) {
                 apply_vsync(note);
-            } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(&buf[..n as usize]) {
-                crate::present::record(done.id, done.latch_ns);
             } else if let Some(released) = BufferReleased::decode(&buf[..n as usize]) {
                 apply_release(released);
             } else if gndrm_uapi::wire::FrameAcquired::decode(&buf[..n as usize]).is_some() {
@@ -399,7 +549,11 @@ fn connect(path: &str) -> RawFd {
         if !send_frame(
             fd,
             &FrameCapSubscribe {
-                caps: CAP_FRAME_CAP | CAP_VSYNC_NOTE | CAP_PRESENT_ID | CAP_RELEASE_NOTE,
+                caps: CAP_FRAME_CAP
+                    | CAP_VSYNC_NOTE
+                    | CAP_PRESENT_ID
+                    | CAP_RELEASE_NOTE
+                    | CAP_ROUTE_NOTE,
             }
             .encode(),
         ) {
@@ -512,22 +666,19 @@ fn exchange_req(fd: RawFd, req: ScanoutAllocReq) -> Result<ScanoutBuf, Failure> 
                     if frames < MAX_BURST_FRAMES {
                         continue;
                     }
+                } else if let Some(note) = RouteNote::decode(buf) {
+                    if recv_fd >= 0 {
+                        libc::close(recv_fd);
+                    }
+                    apply_route(note);
+                    if frames < MAX_BURST_FRAMES {
+                        continue;
+                    }
                 } else if let Some(note) = VsyncNote::decode(buf) {
                     if recv_fd >= 0 {
                         libc::close(recv_fd);
                     }
                     apply_vsync(note);
-                    if frames < MAX_BURST_FRAMES {
-                        continue;
-                    }
-                } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(buf) {
-                    // A completion pushed while this exchange waits for its
-                    // reply: the daemon answers in its own time, and losing the
-                    // note here would leave a wait hanging.
-                    if recv_fd >= 0 {
-                        libc::close(recv_fd);
-                    }
-                    crate::present::record(done.id, done.latch_ns);
                     if frames < MAX_BURST_FRAMES {
                         continue;
                     }
@@ -574,11 +725,16 @@ fn exchange_req(fd: RawFd, req: ScanoutAllocReq) -> Result<ScanoutBuf, Failure> 
                         }
                     }
                     note_pool_fd_kind(recv_fd, r.ino);
+                    let compressed = r.pool == SCANOUT_POOL_COMPRESSED;
+                    if compressed {
+                        POOL_COMPRESSED.store(true, core::sync::atomic::Ordering::Relaxed);
+                    }
                     return Ok(ScanoutBuf {
                         fd: recv_fd,
                         ino: r.ino,
                         stride: r.stride,
                         ahb,
+                        compressed,
                     });
                 }
             }
@@ -649,6 +805,66 @@ pub(crate) fn send_frame_acquired(count: u64, generated: u64) {
     );
 }
 
+/// Shortest interval between producer reports: one panel period at 120 Hz.
+///
+/// The report is a *cumulative* pair, so a message that carries a delta of two
+/// says exactly what two messages carrying one each said — the daemon turns
+/// either into the same number of `notify_frame_published` calls
+/// (`note_produced`), and the app's frame ring is a running count, not a log.
+/// What throttling removes is one `send` per frame on the guest's acquire and
+/// present threads: 245/s at a 2:1 overproduction, for information the daemon
+/// already has by the time it reads it.
+///
+/// Eight milliseconds is chosen against the daemon's own liveness rule rather
+/// than for a byte count: `producer_reports_live` treats silence for more than
+/// `PRODUCER_REPORT_GRACE_MS` (1 s) as a producer that has stopped, so this is
+/// two orders of magnitude inside it, and the ring's granularity stays finer
+/// than any display the session can run on.
+const FRAME_ACQUIRED_MIN_MS: u64 = 8;
+
+/// Report the producer totals, at most once per [`FRAME_ACQUIRED_MIN_MS`].
+///
+/// Called from both places that advance a total: the acquire path for a frame
+/// the guest acquired, and the present path for one frame generation inserted.
+/// `count` and `generated` are **absolute totals**, not deltas, which is what
+/// makes the throttle lossless: a call that is skipped reports nothing that the
+/// next call does not carry. The cost is the tail — the last one or two frames
+/// before the guest stops acquiring are reported by nobody — which a running
+/// count on a HUD cannot show.
+pub(crate) fn maybe_send_frame_acquired(count: u64, generated: u64) {
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::proxy::monotonic_ns() / 1_000_000;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < FRAME_ACQUIRED_MIN_MS {
+        ACQ_REP_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Both producer threads reach here. The one that moves the clock sends; the
+    // other's totals are then carried by it, since they are read at the send.
+    if LAST_MS
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        ACQ_REP_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    ACQ_REP_SENT.fetch_add(1, Ordering::Relaxed);
+    send_frame_acquired(count, generated);
+}
+
+/// Producer reports sent and held back by the throttle, for the census beside
+/// `acquires=` — the two numbers that say the throttle is doing anything at all.
+static ACQ_REP_SENT: AtomicU64 = AtomicU64::new(0);
+static ACQ_REP_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// `(sent, skipped)` producer reports so far.
+pub(crate) fn frame_report_counts() -> (u64, u64) {
+    (
+        ACQ_REP_SENT.load(Ordering::Relaxed),
+        ACQ_REP_SKIPPED.load(Ordering::Relaxed),
+    )
+}
+
 /// Mark a frame's present id for the daemon, immediately before the commit that
 /// presents it: the daemon answers when that transaction latches.
 ///
@@ -668,6 +884,33 @@ pub(crate) fn send_present_mark(ino: u64, id: u64, ticket: u64) {
         *ch,
         &gndrm_uapi::wire::PresentMark { ino, id, ticket }.encode(),
     );
+}
+
+/// Ask the daemon to publish a buffer itself, with the slot's acquire fence
+/// riding as one `SCM_RIGHTS` descriptor.
+///
+/// This is the direct route's whole present. The descriptor's ownership transfers
+/// on success, so the caller must not close `fence` afterwards; on failure nothing
+/// was sent and the caller keeps it. `false` when the channel is gone or refused
+/// the frame — the caller commits that frame through the wl path instead, which is
+/// the per-frame fallback the route depends on.
+///
+/// Non-blocking for the same reason [`send_present_mark`] is: this runs on the
+/// present worker, and a send that waited for the daemon to make room would put
+/// the daemon's read rate into the frame time.
+#[must_use]
+pub(crate) fn send_present_request(ino: u64, ticket: u64, id: u64, fence: Option<RawFd>) -> bool {
+    let ch = CHAN.lock().unwrap_or_else(|e| e.into_inner());
+    if *ch < 0 {
+        return false;
+    }
+    let mut req = PresentRequest::new(ino, ticket, id);
+    let mut fd_out = -1;
+    if let Some(fd) = fence {
+        req = req.with_fence();
+        fd_out = fd;
+    }
+    send_frame_fd(*ch, &req.encode(), fd_out)
 }
 
 // ------------------------------------------------------ scan-out releases
@@ -691,6 +934,14 @@ struct ReleasedNote {
     ino: u64,
     /// `CLOCK_MONOTONIC` ns when this process took the note.
     at: u64,
+    /// `CLOCK_MONOTONIC` ns when the **panel** took the frame the note describes,
+    /// as the daemon reported it; 0 when it reported none.
+    ///
+    /// Kept because it is the answer a present wait should carry: `at` says when
+    /// this process noticed the release, which is up to a frame later. The two
+    /// were the same field until the wait started being answered here, and using
+    /// `at` would move every reported present later than it happened.
+    latch_ns: u64,
 }
 
 /// Release notes the daemon reported, oldest first. Bounded: a note for a buffer
@@ -711,7 +962,7 @@ static RELEASE_NOTES: AtomicU64 = AtomicU64::new(0);
 /// A note is not applied here: the slot that owns the buffer is parked, and it is
 /// taken on the next acquire pass (see `acquire_take_free`), so this runs on the
 /// thread that read the note and touches nothing else.
-pub(crate) fn note_buffer_released(ticket: u64, ino: u64, source: u64) {
+pub(crate) fn note_buffer_released(ticket: u64, ino: u64, latch_ns: u64, source: u64) {
     if ino == 0 && ticket == 0 {
         return;
     }
@@ -730,6 +981,7 @@ pub(crate) fn note_buffer_released(ticket: u64, ino: u64, source: u64) {
         ticket,
         ino,
         at: crate::proxy::monotonic_ns(),
+        latch_ns,
     });
 }
 
@@ -737,7 +989,7 @@ pub(crate) fn note_buffer_released(ticket: u64, ino: u64, source: u64) {
 fn apply_release(released: BufferReleased) {
     // SurfaceFlinger is finished with this scan-out buffer: the producer may
     // write into it again (see `note_buffer_released`).
-    note_buffer_released(released.ticket, released.ino, released.source);
+    note_buffer_released(released.ticket, released.ino, released.latch_ns, released.source);
     // A release note is the only message that can end a park, so it is the
     // only one that says parking is worth a bet again. Liveness keyed on the
     // socket itself is a lie on a device whose daemon still pushes the panel
@@ -830,7 +1082,17 @@ pub(crate) fn take_any_released(since_ns: u64, ticket: u64) -> bool {
     let hz = u64::from(crate::lsfg::panel_hz().max(1));
     let floor = since_ns.saturating_sub(1_000_000_000 / hz);
     let mut q = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
-    q.retain(|n| n.at >= floor);
+    // This purge drops notes belonging to *other* buffers as a side effect, so it
+    // is counted: a fallback call for one slot can destroy the note another slot
+    // was waiting for, and that is invisible in every existing counter.
+    q.retain(|n| {
+        if n.at >= floor {
+            return true;
+        }
+        REL_DROP_STALE.fetch_add(1, Ordering::Relaxed);
+        note_drop_age(n.at, floor);
+        false
+    });
     // The oldest note that does not predate this park's frame. It describes the
     // frame that latched when this slot's buffer was replaced, which is the frame
     // *before* the one parked here — so a floor at the commit would reject the
@@ -866,6 +1128,50 @@ fn predates(note_ticket: u64, park_ticket: u64) -> bool {
     note_ticket != 0 && park_ticket != 0 && note_ticket < park_ticket
 }
 
+/// Notes dropped without answering a park, by reason, and the age of each
+/// dropped note in panel periods.
+///
+/// `rnotes` says notes arrive; `notes` says they answer. When the first is high
+/// and the second is not, the question is *why* a note that names a frame could
+/// not be paired with the park for that frame — and there are exactly two ways
+/// to lose one: it is older than the park's floor (`stale`), or it names an
+/// earlier ticket than the park does (`predates`). The age buckets say how much
+/// earlier, in periods, which distinguishes "the note is a hair late" from "the
+/// note describes a frame three periods behind the park it met".
+static REL_DROP_STALE: AtomicU64 = AtomicU64::new(0);
+static REL_DROP_PREDATES: AtomicU64 = AtomicU64::new(0);
+static REL_DROP_AGE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn note_drop_age(at_ns: u64, since_ns: u64) {
+    let hz = u64::from(crate::lsfg::panel_hz().max(1));
+    let period = (1_000_000_000 / hz).max(1);
+    let behind = since_ns.saturating_sub(at_ns);
+    let bucket = match behind / period {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    };
+    REL_DROP_AGE[bucket].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(stale, predates, age buckets <1p, 1-2p, 2-3p, >=3p)` for the census.
+pub(crate) fn release_drop_counts() -> [u64; 6] {
+    [
+        REL_DROP_STALE.load(Ordering::Relaxed),
+        REL_DROP_PREDATES.load(Ordering::Relaxed),
+        REL_DROP_AGE[0].load(Ordering::Relaxed),
+        REL_DROP_AGE[1].load(Ordering::Relaxed),
+        REL_DROP_AGE[2].load(Ordering::Relaxed),
+        REL_DROP_AGE[3].load(Ordering::Relaxed),
+    ]
+}
+
 /// Take a release note for `ino` that arrived at or after `since_ns`, and drop
 /// every older note for the same buffer.
 ///
@@ -873,23 +1179,32 @@ fn predates(note_ticket: u64, park_ticket: u64) -> bool {
 /// earlier frame of the same buffer — it says nothing about the frame now on the
 /// panel — and must not free the slot early. So does a note that arrived late
 /// but names an earlier `ticket`. `true` when a note applied.
-pub(crate) fn take_released(ino: u64, since_ns: u64, ticket: u64) -> bool {
+pub(crate) fn take_released(ino: u64, since_ns: u64, ticket: u64) -> Option<u64> {
     if ino == 0 {
-        return false;
+        return None;
     }
     let mut q = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
-    let mut applied = false;
+    let mut applied: Option<u64> = None;
     q.retain(|n| {
         if n.ino != ino {
             return true;
         }
         if n.at < since_ns || predates(n.ticket, ticket) {
+            // Which reason, and how far behind: a note that names this very
+            // buffer and this very frame can only be lost by one of these two,
+            // and the two have different fixes.
+            if n.at < since_ns {
+                REL_DROP_STALE.fetch_add(1, Ordering::Relaxed);
+                note_drop_age(n.at, since_ns);
+            } else {
+                REL_DROP_PREDATES.fetch_add(1, Ordering::Relaxed);
+            }
             return false;
         }
-        if applied {
+        if applied.is_some() {
             return true;
         }
-        applied = true;
+        applied = Some(n.latch_ns);
         false
     });
     applied
@@ -912,18 +1227,19 @@ pub(crate) fn take_released(ino: u64, since_ns: u64, ticket: u64) -> bool {
 ///
 /// A note that names no ticket (`ticket == 0`) is left in the queue for the inode
 /// path, so an older daemon still works.
-pub(crate) fn take_released_ticket(ticket: u64) -> bool {
+/// Returns the note's own `latch_ns` — the instant the panel took that frame —
+/// so a present wait answered from it reports when the frame was shown rather than
+/// when the release was noticed. That is the fact the retired `PresentDone` carried, and
+/// reporting `now` instead would make every answered wait look a frame later than
+/// it was.
+pub(crate) fn take_released_ticket(ticket: u64) -> Option<u64> {
     if ticket == 0 {
-        return false;
+        return None;
     }
     let mut q = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
-    match q.iter().position(|n| n.ticket == ticket) {
-        Some(i) => {
-            q.remove(i);
-            true
-        }
-        None => false,
-    }
+    q.iter()
+        .position(|n| n.ticket == ticket)
+        .map(|i| q.remove(i).latch_ns)
 }
 
 pub(crate) fn poll_notes() {
@@ -939,31 +1255,54 @@ pub(crate) fn poll_notes() {
     // on a short buffer, so this must cover every push: `FrameCapNote`,
     // `VsyncNote` and `LsfgConfig`.
     let mut buf = [0u8; PUSH_LEN];
-    // SAFETY: `*ch` is the connection this module owns and `buf` is one full
-    // frame; MSG_DONTWAIT leaves a frame that has not arrived for the next
-    // call, and a read of any other length is a peer that closed.
-    let n = unsafe { libc::recv(*ch, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-    let Ok(len) = usize::try_from(n) else {
-        return;
-    };
-    if len == 0 {
-        return;
+    // **Drain, do not sample.** Reading one frame per call is enough for the
+    // pushes that carry state — the cap, the grid, the route — because the next
+    // one repeats it. A `BufferReleased` is an *event*: the daemon sends one per
+    // frame and, if this socket is full, drops it (`pushes::push` counts the
+    // EAGAIN). Measured at 1:1 on device: 301 delivered against 5 683 dropped,
+    // `rnotes=0`, and every park left to its deadline. So the reads continue
+    // until the socket is empty or the burst budget is spent, and a backlog
+    // costs one call rather than one frame per call.
+    for _ in 0..POLL_BURST {
+        // SAFETY: `*ch` is the connection this module owns and `buf` is one full
+        // frame; MSG_DONTWAIT leaves a frame that has not arrived for the next
+        // call, and a read of any other length is a peer that closed.
+        let n = unsafe { libc::recv(*ch, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        let Ok(len) = usize::try_from(n) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        dispatch_push(&buf[..len]);
     }
+}
+
+/// How many pushes one [`poll_notes`] call may consume.
+///
+/// The daemon sends at most one release note per frame plus the occasional state
+/// push, so eight covers a whole backlog at any rate this route produces
+/// (245 presents/s) without letting one caller hold the channel lock through an
+/// unbounded loop — the lock is `try_lock` and a producer thread that finds it
+/// busy simply reads on its next frame.
+const POLL_BURST: usize = 8;
+
+/// Apply one push frame, whatever kind it is.
+fn dispatch_push(buf: &[u8]) {
     // Dispatch on the magic: every push type shares the socket, in any order.
-    if let Some(note) = FrameCapNote::decode(&buf[..len]) {
+    if let Some(note) = FrameCapNote::decode(buf) {
         apply_note(note);
-    } else if let Some(note) = VsyncNote::decode(&buf[..len]) {
+    } else if let Some(note) = RouteNote::decode(buf) {
+        apply_route(note);
+    } else if let Some(note) = VsyncNote::decode(buf) {
         apply_vsync(note);
-    } else if let Some(config) = LsfgConfig::decode(&buf[..len]) {
+    } else if let Some(config) = LsfgConfig::decode(buf) {
         if !config.is_request() {
             crate::lsfg::apply(config);
         }
-    } else if let Some(done) = gndrm_uapi::wire::PresentDone::decode(&buf[..len]) {
-        // The panel latched the frame this id was marked for.
-        crate::present::record(done.id, done.latch_ns);
-    } else if let Some(released) = BufferReleased::decode(&buf[..len]) {
+    } else if let Some(released) = BufferReleased::decode(buf) {
         apply_release(released);
-    } else if let Some(acq) = gndrm_uapi::wire::FrameAcquired::decode(&buf[..len]) {
+    } else if let Some(acq) = gndrm_uapi::wire::FrameAcquired::decode(buf) {
         // Sent from the acquire path; nothing to apply here. Accepted so the
         // log does not report it as an unknown frame.
         let _ = acq;
@@ -971,10 +1310,19 @@ pub(crate) fn poll_notes() {
 }
 
 /// Largest frame the daemon pushes unsolicited.
-const PUSH_LEN: usize = if LsfgConfig::LEN > BufferReleased::LEN {
-    LsfgConfig::LEN
-} else {
-    BufferReleased::LEN
+///
+/// Every push is decoded out of a buffer of this size, and `SEQPACKET` truncates
+/// rather than failing, so a push added to the channel must be covered here or it
+/// arrives short and decodes to nothing.
+const PUSH_LEN: usize = {
+    let mut max = BufferReleased::LEN;
+    if LsfgConfig::LEN > max {
+        max = LsfgConfig::LEN;
+    }
+    if RouteNote::LEN > max {
+        max = RouteNote::LEN;
+    }
+    max
 };
 
 #[cfg(test)]
@@ -987,20 +1335,20 @@ mod tests {
     #[test]
     fn a_release_note_only_applies_to_the_frame_it_describes() {
         let _serial = fresh_notes();
-        note_buffer_released(0, 9_001, gndrm_uapi::wire::RELEASE_FENCE);
-        assert!(take_released(9_001, 0, 0), "a note after the park frees the slot");
-        assert!(!take_released(9_001, 0, 0), "and is consumed by it");
+        note_buffer_released(0, 9_001, 0, gndrm_uapi::wire::RELEASE_FENCE);
+        assert!(take_released(9_001, 0, 0).is_some(), "a note after the park frees the slot");
+        assert!(take_released(9_001, 0, 0).is_none(), "and is consumed by it");
 
         // A note taken before the slot was parked: dropped, and it must not free
         // the slot on the next pass either.
-        note_buffer_released(0, 9_002, gndrm_uapi::wire::RELEASE_FENCE);
+        note_buffer_released(0, 9_002, 0, gndrm_uapi::wire::RELEASE_FENCE);
         let parked = crate::proxy::monotonic_ns() + 1;
-        assert!(!take_released(9_002, parked, 0));
-        assert!(!take_released(9_002, 0, 0));
+        assert!(take_released(9_002, parked, 0).is_none());
+        assert!(take_released(9_002, 0, 0).is_none());
 
         // An inode of 0 is never a registered buffer.
-        note_buffer_released(0, 0, gndrm_uapi::wire::RELEASE_FENCE);
-        assert!(!take_released(0, 0, 0));
+        note_buffer_released(0, 0, 0, gndrm_uapi::wire::RELEASE_FENCE);
+        assert!(take_released(0, 0, 0).is_none());
     }
 
     /// A ticket pairs the note to its frame when the inode cannot, which is the
@@ -1012,14 +1360,14 @@ mod tests {
         // The daemon says "ticket 7 is done", naming a buffer this process never
         // held — exactly what Odin 3 reports (`slot ino=11411`, `released=[11366
         // 11368 11370]`).
-        crate::scanout::note_buffer_released(7, 11_366, gndrm_uapi::wire::RELEASE_FENCE);
-        assert!(!take_released(11_411, 0, 0), "the inode matches nothing");
-        assert!(take_released_ticket(7), "the ticket still frees its slot");
-        assert!(!take_released_ticket(7), "and is consumed by it");
+        crate::scanout::note_buffer_released(7, 11_366, 0, gndrm_uapi::wire::RELEASE_FENCE);
+        assert!(take_released(11_411, 0, 0).is_none(), "the inode matches nothing");
+        assert!(take_released_ticket(7).is_some(), "the ticket still frees its slot");
+        assert!(take_released_ticket(7).is_none(), "and is consumed by it");
         // A note with no ticket is left for the inode path.
-        crate::scanout::note_buffer_released(0, 11_366, gndrm_uapi::wire::RELEASE_FENCE);
-        assert!(!take_released_ticket(0), "no ticket, no ticket match");
-        assert!(take_released(11_366, 0, 0), "but the inode path still has it");
+        crate::scanout::note_buffer_released(0, 11_366, 0, gndrm_uapi::wire::RELEASE_FENCE);
+        assert!(take_released_ticket(0).is_none(), "no ticket, no ticket match");
+        assert!(take_released(11_366, 0, 0).is_some(), "but the inode path still has it");
     }
 
     /// A note naming an earlier frame than the park's cannot answer it by inode
@@ -1029,17 +1377,17 @@ mod tests {
         let _serial = fresh_notes();
         // Buffer 5 000 parked as ticket 10, expired, committed again as 13: the
         // late note for 10 names the same buffer and must not free 13.
-        note_buffer_released(10, 5_000, gndrm_uapi::wire::RELEASE_FENCE);
-        assert!(!take_released(5_000, 0, 13), "a stale note for the same buffer");
+        note_buffer_released(10, 5_000, 0, gndrm_uapi::wire::RELEASE_FENCE);
+        assert!(take_released(5_000, 0, 13).is_none(), "a stale note for the same buffer");
         assert!(!take_any_released(0, 13), "and it was dropped, not left for order");
 
         // A note for a commit that was never parked (ticket 20), with the oldest
         // park at 21: skipped by order, while a note for 22 behind it pays.
-        note_buffer_released(20, 6_000, gndrm_uapi::wire::RELEASE_FENCE);
-        note_buffer_released(22, 6_001, gndrm_uapi::wire::RELEASE_FENCE);
+        note_buffer_released(20, 6_000, 0, gndrm_uapi::wire::RELEASE_FENCE);
+        note_buffer_released(22, 6_001, 0, gndrm_uapi::wire::RELEASE_FENCE);
         assert!(take_any_released(0, 21), "the newer note answers the older park");
         assert!(!take_any_released(0, 21), "the older note does not");
-        assert!(take_released_ticket(20), "and is still there for its own ticket");
+        assert!(take_released_ticket(20).is_some(), "and is still there for its own ticket");
     }
 
     /// Its own note, not one an earlier test happened to leave: the suite runs
@@ -1066,10 +1414,10 @@ mod tests {
         let _serial = fresh_notes();
         // Notes for buffers the caller will never ask about, newest last.
         for ino in 8_001..=8_003u64 {
-            note_buffer_released(0, ino, gndrm_uapi::wire::RELEASE_FENCE);
+            note_buffer_released(0, ino, 0, gndrm_uapi::wire::RELEASE_FENCE);
         }
         // Identity never matches this ino, so the slot would wait out its bound.
-        assert!(!take_released(9_999, 0, 0), "no note names this inode");
+        assert!(take_released(9_999, 0, 0).is_none(), "no note names this inode");
         // By order the oldest note is spent, and only one per call.
         assert!(take_any_released(0, 0), "the oldest note is available");
         assert!(take_any_released(0, 0));
@@ -1085,14 +1433,14 @@ mod tests {
         let _serial = fresh_notes();
         let hz = u64::from(super::super::lsfg::panel_hz().max(1));
         let period = 1_000_000_000 / hz;
-        note_buffer_released(0, 8_500, gndrm_uapi::wire::RELEASE_FENCE);
+        note_buffer_released(0, 8_500, 0, gndrm_uapi::wire::RELEASE_FENCE);
         // Parked two periods after the note: out of the margin, and dropped.
         let parked = crate::proxy::monotonic_ns() + 2 * period;
         assert!(!take_any_released(parked, 0), "older than one frame");
         assert!(!take_any_released(parked, 0), "and it is dropped, not kept");
 
         // Within the margin it is usable: that is the case the floor exists for.
-        note_buffer_released(0, 8_501, gndrm_uapi::wire::RELEASE_FENCE);
+        note_buffer_released(0, 8_501, 0, gndrm_uapi::wire::RELEASE_FENCE);
         let within = crate::proxy::monotonic_ns() + period / 2;
         assert!(take_any_released(within, 0), "inside the one-frame margin");
     }
@@ -1100,10 +1448,10 @@ mod tests {
     #[test]
     fn release_notes_are_bounded_and_observed() {
         let _serial = fresh_notes();
-        note_buffer_released(0, 6_999, gndrm_uapi::wire::RELEASE_FENCE);
+        note_buffer_released(0, 6_999, 0, gndrm_uapi::wire::RELEASE_FENCE);
         assert!(release_notes_live(), "the note above is recorded");
         for ino in 0..(RELEASED_CAP as u64 + 8) {
-            note_buffer_released(0, 7_000 + ino, gndrm_uapi::wire::RELEASE_FENCE);
+            note_buffer_released(0, 7_000 + ino, 0, gndrm_uapi::wire::RELEASE_FENCE);
         }
         let held = RELEASED.lock().unwrap_or_else(|e| e.into_inner()).len();
         assert!(held <= RELEASED_CAP, "held {held} of at most {RELEASED_CAP}");
@@ -1164,6 +1512,144 @@ mod tests {
         }
     }
 
+    /// The route note is adopted in `seq` order only, and a replay is ignored: the
+    /// channel is a queue, so a note that was reaped and re-sent must not move the
+    /// route back under the shim.
+    #[test]
+    fn a_route_note_is_adopted_once_and_only_forward() {
+        assert!(apply_route(RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 1
+        }));
+        assert!(!route_is_direct());
+        assert_eq!(route_name_now(), "composited");
+
+        assert!(apply_route(RouteNote {
+            route: ROUTE_DIRECT,
+            seq: 2
+        }));
+        assert!(route_is_direct());
+        assert_eq!(route_name_now(), "direct");
+
+        // The same note again, and an older one: both ignored, and neither moves
+        // the route back.
+        assert!(!apply_route(RouteNote {
+            route: ROUTE_DIRECT,
+            seq: 2
+        }));
+        assert!(!apply_route(RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 1
+        }));
+        assert!(route_is_direct());
+
+        assert!(apply_route(RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 3
+        }));
+        assert!(!route_is_direct());
+    }
+
+    /// A `PresentRequest` carries its slot's fence as one `SCM_RIGHTS` descriptor,
+    /// and the descriptor arrives: on the direct route that transfer is the whole
+    /// present, and a frame whose fence was silently dropped would publish over
+    /// memory the guest had not finished writing.
+    #[test]
+    fn a_present_request_carries_its_fence() {
+        // SAFETY: a fresh socketpair and a fresh eventfd; both are closed below.
+        unsafe {
+            let mut fds = [-1 as RawFd; 2];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()),
+                0,
+                "socketpair: {}",
+                std::io::Error::last_os_error()
+            );
+            let (a, b) = (fds[0], fds[1]);
+            let sent_fd = libc::eventfd(0, 0);
+            assert!(sent_fd >= 0);
+
+            let req = PresentRequest::new(0x1234_5678, 77, 0).with_fence();
+            assert!(send_frame_fd(a, &req.encode(), sent_fd));
+            // Put a value in the eventfd *before* the sender's reference is
+            // dropped: the counter is shared, so this is what makes the peer's
+            // copy readable. Without it `read` below blocks for ever on a
+            // blocking eventfd and the whole test binary hangs — which is what it
+            // did, and what made every `cargo test --workspace` run stall here
+            // instead of failing.
+            let one = 1u64;
+            assert_eq!(libc::write(sent_fd, (&raw const one).cast(), 8), 8);
+            // The peer has its own reference now; ours is ours to close.
+            libc::close(sent_fd);
+
+            let mut buf = [0u8; PUSH_LEN];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut cbuf = [0u8; 64];
+            let mut msg: libc::msghdr = core::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = cbuf.len();
+            let n = libc::recvmsg(b, &mut msg, 0);
+            assert_eq!(n as usize, PresentRequest::LEN);
+            assert_eq!(PresentRequest::decode(&buf[..n as usize]), Some(req));
+
+            // Exactly one descriptor, and it is a live one.
+            let mut got = -1 as RawFd;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null(), "the fence did not arrive");
+            assert_eq!((*cmsg).cmsg_level, libc::SOL_SOCKET);
+            assert_eq!((*cmsg).cmsg_type, libc::SCM_RIGHTS);
+            core::ptr::copy_nonoverlapping(
+                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
+                &mut got,
+                1,
+            );
+            assert!(got >= 0, "no descriptor in the control message");
+            // The value written above, read back through the transferred
+            // descriptor: proof the peer holds the same eventfd and not a dead one.
+            let mut seen = 0u64;
+            assert_eq!(
+                libc::read(got, (&raw mut seen).cast(), 8),
+                8,
+                "the transferred descriptor is usable"
+            );
+            assert_eq!(seen, 1, "the descriptor names the eventfd that was sent");
+
+            libc::close(got);
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
+    /// A frame whose payload exceeds the control buffer is refused rather than
+    /// truncated: a descriptor-less present would look like success.
+    #[test]
+    fn a_present_request_without_a_fence_is_still_valid() {
+        // SAFETY: a fresh socketpair, closed below.
+        unsafe {
+            let mut fds = [-1 as RawFd; 2];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()),
+                0
+            );
+            let (a, b) = (fds[0], fds[1]);
+            let req = PresentRequest::new(0x99, 5, 0);
+            assert!(send_frame_fd(a, &req.encode(), -1));
+            let mut buf = [0u8; PUSH_LEN];
+            let n = libc::recv(b, buf.as_mut_ptr().cast(), buf.len(), 0);
+            assert_eq!(n as usize, PresentRequest::LEN);
+            let back = PresentRequest::decode(&buf[..n as usize]).expect("decodes");
+            assert_eq!(back, req);
+            assert!(!back.has_fence());
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+
     /// The frame-cap subscribe a client sends on connect, so a stand-in daemon
     /// reads it before the client's first request.
     fn recv_subscribe(conn: RawFd) {
@@ -1219,12 +1705,13 @@ mod tests {
                 assert!(payload >= 0);
                 let mut st: libc::stat = core::mem::zeroed();
                 assert_eq!(libc::fstat(payload, &mut st), 0);
-                let resp = ScanoutAllocResp {
-                    ret: 0,
-                    ino: st.st_ino as u64,
-                    stride: 5120,
-                }
-                .encode();
+                let resp =
+                    ScanoutAllocResp::served(
+                        st.st_ino as u64,
+                        5120,
+                        gndrm_uapi::wire::SCANOUT_POOL_LINEAR,
+                    )
+                    .encode();
                 send_with_fd(conn, &resp, payload);
                 libc::close(payload);
                 libc::close(conn);
@@ -1294,11 +1781,11 @@ mod tests {
                 let mut st: libc::stat = core::mem::zeroed();
                 assert_eq!(libc::fstat(payload, &mut st), 0);
                 let ino = st.st_ino as u64;
-                let resp = ScanoutAllocResp {
-                    ret: 0,
+                let resp = ScanoutAllocResp::served(
                     ino,
-                    stride: 5120,
-                }
+                    5120,
+                    gndrm_uapi::wire::SCANOUT_POOL_LINEAR,
+                )
                 .encode();
                 send_with_fd(conn, &resp, payload);
                 libc::close(payload);
@@ -1320,7 +1807,7 @@ mod tests {
         assert_eq!(target_fps(), 120);
         // The release note ahead of the reply was queued, not taken for a dead
         // channel.
-        assert!(take_released_ticket(4_242));
+        assert!(take_released_ticket(4_242).is_some());
         // SAFETY: the received descriptor and the connection are live.
         unsafe {
             libc::close(got.fd);

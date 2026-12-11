@@ -92,7 +92,6 @@ static WAIT_N: AtomicUsize = AtomicUsize::new(0);
 static ANS_QUEUE: AtomicUsize = AtomicUsize::new(0);
 static ANS_COMMIT: AtomicUsize = AtomicUsize::new(0);
 static ANS_FB: AtomicUsize = AtomicUsize::new(0);
-static ANS_DAEMON: AtomicUsize = AtomicUsize::new(0);
 static ANS_GRACE: AtomicUsize = AtomicUsize::new(0);
 static ANS_RELEASE: AtomicUsize = AtomicUsize::new(0);
 static ANS_DISCARD: AtomicUsize = AtomicUsize::new(0);
@@ -103,15 +102,19 @@ static NO_COMMIT: AtomicUsize = AtomicUsize::new(0);
 /// no other answer can reach, and the one that used to park a per-frame waiter.
 static ANS_UNCOMMITTED: AtomicUsize = AtomicUsize::new(0);
 
-/// `(waits, at queue, at commit, feedback, daemon latch, grace, release,
-/// discarded, unarmed, timeout, no commit registered, uncommitted)`.
-pub(crate) fn wait_census() -> [usize; 12] {
+/// `(waits, at queue, at commit, feedback, grace, release, discarded, unarmed,
+/// timeout, no commit registered, uncommitted)`.
+///
+/// There was a twelfth field, `daemon`, for waits answered by the daemon's latch
+/// report. It is retired (E6 6c) and the field is gone rather than left at 0: a
+/// counter whose producer no longer exists reads as "the message never arrives",
+/// which is a fault, when the truth is that nothing sends it any more.
+pub(crate) fn wait_census() -> [usize; 11] {
     [
         WAIT_N.load(Ordering::Relaxed),
         ANS_QUEUE.load(Ordering::Relaxed),
         ANS_COMMIT.load(Ordering::Relaxed),
         ANS_FB.load(Ordering::Relaxed),
-        ANS_DAEMON.load(Ordering::Relaxed),
         ANS_GRACE.load(Ordering::Relaxed),
         ANS_RELEASE.load(Ordering::Relaxed),
         ANS_DISCARD.load(Ordering::Relaxed),
@@ -288,33 +291,8 @@ pub(crate) fn arm(id: u64, sc: usize) {
     w.armed.push((id, sc));
 }
 
-/// A completed present: presentation feedback, the daemon's latch report, a
-/// commit under mailbox, or a fallback. An id no longer armed was answered
-/// already and is left alone, so a second answer never queues a stale one.
-///
-/// The daemon's latch report names an id only; it answers the oldest armed
-/// frame with that id, which is the live swapchain's (an old swapchain's ids
-/// are dropped when it is destroyed).
-pub(crate) fn record(id: u64, latch_ns: u64) {
-    if id == 0 {
-        return;
-    }
-    let sc = {
-        let w = WAITS.lock().unwrap_or_else(|e| e.into_inner());
-        w.armed
-            .iter()
-            .find(|&&(armed, _)| armed == id)
-            .map(|&(_, sc)| sc)
-    };
-    if let Some(sc) = sc {
-        if record_for(id, sc, latch_ns) {
-            ANS_DAEMON.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// [`record`] for the frame `id` of swapchain `sc`. `true` when this answered a
-/// wait, so each path that answers can be counted where it answers.
+/// A completed present for the frame `id` of swapchain `sc`. `true` when this
+/// answered a wait, so each path that answers can be counted where it answers.
 pub(crate) fn record_for(id: u64, sc: usize, latch_ns: u64) -> bool {
     if id == 0 {
         return false;
@@ -688,11 +666,14 @@ mod tests {
     }
 
     #[test]
-    fn an_armed_id_completes_only_on_the_daemons_report() {
+    fn an_armed_id_completes_only_on_a_reported_answer() {
         arm(7, 3);
         // Nothing reported yet, so a zero timeout expires.
         assert!(!wait(7, 3, 0));
-        record(7, 1234);
+        // `record_for` is the primitive every live answering path goes through:
+        // the commit, the presentation feedback, and the release note. The
+        // daemon's own latch report used to call it too and is retired (E6 6c).
+        assert!(record_for(7, 3, 1234));
         assert!(wait(7, 3, 0));
         // Consumed once: the second wait finds no armed id and returns.
         assert!(wait(7, 3, 0));
@@ -714,7 +695,7 @@ mod tests {
             false,
         );
         assert!(wait(102, 5, 0));
-        record(101, 0);
+        record_for(101, 5, 0);
         assert!(wait(101, 5, 0));
     }
 
@@ -734,7 +715,7 @@ mod tests {
         // infinite wait, it does not overrule a finite one.
         arm(302, 11);
         assert!(!wait(302, 11, 0));
-        record(302, 0);
+        record_for(302, 11, 0);
         assert!(wait(302, 11, 0));
     }
 
@@ -765,7 +746,7 @@ mod tests {
         feedback_presented(token, 777);
         assert!(wait(401, 8, 0));
         // A late duplicate from another path leaves nothing behind.
-        record(401, 1);
+        record_for(401, 8, 1);
         assert!(!WAITS
             .lock()
             .unwrap()

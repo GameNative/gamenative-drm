@@ -77,29 +77,31 @@ pub struct AHardwareBufferDesc {
 
 /// `AHARDWAREBUFFER_USAGE_*` bits the scan-out pool uses.
 ///
-/// `CPU_READ_NEVER`/`CPU_WRITE_NEVER` are both `0`, i.e. absent from `usage`
-/// when unset. The pool declares `CPU_READ_OFTEN` because the daemon locks the
-/// buffer to dump the published frame (see `asc::dump_published`); gamescope
-/// still maps the raw dma-buf to render, it does not go through the lock.
-pub const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 1 << 1;
-/// `AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN`: only the foreign-buffer copy
-/// targets carry it (see `foreign`).
-pub const AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN: u64 = 3 << 4;
-pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
-pub const AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT: u64 = 1 << 9;
-pub const AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY: u64 = 1 << 11;
+/// The values and the sets they compose live in [`gndrm_daemon::usage`], which is
+/// host-testable: the choice of bits decides whether gralloc hands back a
+/// compressed allocation or a tight one, and that behaviour differs per vendor
+/// (DESIGN §9.15.1), so it is not something to bury in an Android-only crate.
+pub use gndrm_daemon::usage::{
+    AHB_USAGE_COMPOSER_OVERLAY as AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
+    AHB_USAGE_CPU_READ_OFTEN as AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+    AHB_USAGE_CPU_WRITE_OFTEN as AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
+    AHB_USAGE_GPU_COLOR_OUTPUT as AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
+    AHB_USAGE_GPU_SAMPLED_IMAGE as AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
+};
 
-/// The scan-out pool's usage: CPU-readable for the panel dump, sampled by the
-/// composer, written by the GPU as a colour attachment, and usable as an
-/// overlay plane. `GPU_SAMPLED_IMAGE`/`GPU_COLOR_OUTPUT`/`COMPOSER_OVERLAY`
-/// are the flags the shim allocated with before the daemon owned the pool;
-/// `CPU_READ_OFTEN` was added afterwards for the panel dump, so the
-/// linear-and-directly-composable result does not attest this set — gralloc
-/// may pick a different layout once a CPU-visible usage is present.
-pub const SCANOUT_POOL_USAGE: u64 = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
-    | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
-    | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
-    | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+/// The scan-out pool's usage **including** the CPU-read field — the set the
+/// foreign-buffer copy targets allocate with.
+///
+/// Those targets are written by the daemon on the CPU, so they must stay
+/// CPU-visible (and therefore linear); [`AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN`]
+/// is added on top. The pool itself allocates [`pool_usage`], which omits the
+/// CPU-read field unless a diagnostic is enabled this session — that omission is
+/// what lets Mali compress the pool (DESIGN §9.15.1).
+pub const SCANOUT_POOL_USAGE: u64 = gndrm_daemon::usage::pool_usage(true, true);
+
+/// [`SCANOUT_POOL_USAGE`] minus the overlay hint: the retry set that forces a
+/// tight allocation on a gralloc that compresses under `COMPOSER_OVERLAY`.
+pub const SCANOUT_POOL_USAGE_NO_OVERLAY: u64 = gndrm_daemon::usage::pool_usage(true, false);
 
 /// `native_handle_t` prefix (`<cutils/native_handle.h>`); the NDK does not
 /// expose the type. `data` is a flexible array whose first `num_fds` entries
@@ -216,20 +218,42 @@ pub const ADATASPACE_UNKNOWN: c_int = 0;
 /// An 8-bit framebuffer keeps `ADATASPACE_UNKNOWN` (today's behaviour).
 pub const ADATASPACE_BT2020_PQ: c_int = 163971072;
 
-/// `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM` (`<android/hardware_buffer.h>`,
-/// HAL `0x2b`): the 10-bit 2:10:10:10 layout with red in bits 0-9 that matches
-/// gamescope's `XBGR2101010` scan-out fourcc. This is the format a published
-/// HDR scan-out buffer must be declared with; publishing 10-bit pixels under
-/// an 8-bit label misdescribes them to SurfaceFlinger.
-pub const AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM: u32 = 0x2b;
+/// `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM`: the 10-bit 2:10:10:10 layout with
+/// red in bits 0-9 that matches gamescope's `XBGR2101010` scan-out fourcc. This
+/// is the format a published HDR scan-out buffer must be declared with;
+/// publishing 10-bit pixels under an 8-bit label misdescribes them to
+/// SurfaceFlinger.
+///
+/// The value comes from `gndrm_uapi`, not from here, because the daemon's
+/// `IN_FORMATS` advertisement names the same format: one number, one definition.
+pub const AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM: u32 =
+    gndrm_uapi::wire::SCANOUT_FORMAT_R10G10B10A2_UNORM;
 
 /// Whether a scan-out framebuffer's DRM fourcc is a 10-bit 2:10:10:10 layout
-/// (the HDR output path). `DRM_FORMAT_XRGB2101010` / `DRM_FORMAT_XBGR2101010`.
+/// (the HDR output path).
+///
+/// All four names are the same 32-bit word with a 2:10:10:10 packing; `X`/`A`
+/// says whether the top two bits are undefined or alpha, and `RGB`/`BGR` says
+/// which channel is low. Every one of them is a 10-bit buffer, which is all this
+/// predicate claims — it is not the channel-order test the plane's format list
+/// is (that one admits only the R-low names, see `PRIMARY_FORMATS_*_HDR`).
 #[must_use]
 pub const fn is_ten_bit_drm_format(fourcc: u32) -> bool {
-    // fourcc_code('X','R','3','0') = 0x30335258, ('X','B','3','0') = 0x30334258.
-    fourcc == 0x3033_5258 || fourcc == 0x3033_4258
+    // `fourcc_code('X','R','3','0')` = 0x30335258, `('A','B','3','0')` = 0x30334241.
+    matches!(
+        fourcc,
+        DRM_FOURCC_XRGB2101010 | DRM_FOURCC_ARGB2101010 | DRM_FOURCC_XBGR2101010
+            | DRM_FOURCC_ABGR2101010
+    )
 }
+
+/// `XR30`, `AR30`, `XB30`, `AB30` — see [`is_ten_bit_drm_format`]. Named here
+/// rather than imported so this predicate stays usable from `gndrm-android`,
+/// which does not depend on the daemon's tables.
+const DRM_FOURCC_XRGB2101010: u32 = 0x3033_5258;
+const DRM_FOURCC_ARGB2101010: u32 = 0x3033_5241;
+const DRM_FOURCC_XBGR2101010: u32 = 0x3033_4258;
+const DRM_FOURCC_ABGR2101010: u32 = 0x3033_4241;
 
 /// `ASurfaceTransactionTransparency` (`<android/surface_control.h>`, API 29).
 /// `OPAQUE` tells SurfaceFlinger the buffer's alpha channel is not meaningful,
@@ -309,6 +333,12 @@ pub type FnStStatsReleaseASurfaceControls =
     unsafe extern "C" fn(controls: *mut *mut ASurfaceControl);
 pub type FnAhbGetNativeHandle =
     unsafe extern "C" fn(buffer: *const AHardwareBuffer) -> *mut NativeHandle;
+/// `AHardwareBuffer_isSupported` (`<android/hardware_buffer.h>`), **API 29** —
+/// `__INTRODUCED_IN(29)`, and absent from the API 26/28 stubs. It is therefore
+/// dlsym'd and optional: a hard import would leave an undefined symbol that an
+/// API 28 device cannot resolve, so the whole library would fail to load rather
+/// than degrade.
+pub type FnAhbIsSupported = unsafe extern "C" fn(desc: *const AHardwareBufferDesc) -> c_int;
 
 /// `AColor_xy` (`android/hdr_metadata.h`): one chromaticity, CIE xy.
 #[repr(C)]
@@ -403,6 +433,10 @@ pub struct ScApi {
     /// frames on its own clock.
     pub st_stats_latch_time: Option<FnStStatsGetLatchTime>,
     pub ahb_get_native_handle: FnAhbGetNativeHandle,
+    /// Whether the allocator will produce a given `AHardwareBuffer_Desc`, API 29.
+    /// Optional: absent on API 28, where the pool advertises its compiled-in table
+    /// and finds out from the allocation itself.
+    pub ahb_is_supported: Option<FnAhbIsSupported>,
     pub looper: Option<LooperApi>,
 }
 
@@ -479,6 +513,7 @@ impl ScApi {
                 )?,
                 st_stats_latch_time: sym(handle, c"ASurfaceTransactionStats_getLatchTime"),
                 ahb_get_native_handle: sym(handle, c"AHardwareBuffer_getNativeHandle")?,
+                ahb_is_supported: sym::<FnAhbIsSupported>(handle, c"AHardwareBuffer_isSupported"),
                 looper,
             })
         }

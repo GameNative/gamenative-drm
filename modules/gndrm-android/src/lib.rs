@@ -50,6 +50,7 @@ mod layout;
 #[macro_use]
 mod log;
 mod log_policy;
+mod probe;
 mod vsync;
 
 use std::collections::HashMap;
@@ -69,8 +70,9 @@ use jni::signature::{Primitive, ReturnType};
 use gndrm_daemon::diag;
 use gndrm_daemon::server;
 use gndrm_daemon::{
-    reset_hdr_output_cache, reset_scanout_layout, reset_verbose_logging, select_scanout_layout,
-    Device, FrameCap, NullPresenter, PanelDesc,
+    reset_hdr_output_cache, reset_modifier_family, reset_scanout_layout,
+    reset_scanout_pool_layouts, reset_verbose_logging, select_modifier_family, select_scanout_layout,
+    select_scanout_pool_layouts, Device, FrameCap, NullPresenter, PanelDesc,
 };
 use gndrm_uapi::wire::LsfgConfig;
 
@@ -508,7 +510,11 @@ fn report_panic(subsystem: &str, payload: &(dyn std::any::Any + Send)) {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("<non-string panic payload>");
-    log_error!(
+    // UNGATED. A panic report is the only witness that a subsystem died, and the
+    // subsystem it names may be the one that owns the channel another subsystem is
+    // blocked on — a gated report is how `gndrm-scanout` could vanish from the
+    // process without a single line saying so.
+    log_always!(
         "{}",
         format_args!("{subsystem}: PANICKED: {msg}; subsystem stopped, app continues")
     );
@@ -549,12 +555,18 @@ fn server_thread_inner(
     // 1. Build the presenter first; it is owned by this thread for the whole
     // session and released when `serve` returns. The shared handle is sent back
     // to `start` so a display power cycle can retarget the layer from JNI.
+    // The present route, shared by the presenter (which infers it), the serve
+    // thread (which validates commits against it) and the commit worker (which
+    // publishes). One instance per session, and a session that leaves the route
+    // never returns to it.
+    let route = Arc::new(gndrm_daemon::RouteState::new());
     let asc_state = Arc::new(Mutex::new(asc::AscState::new(
         window.0,
         i32::from(panel.width),
         i32::from(panel.height),
         i32::from(window_size.0),
         i32::from(window_size.1),
+        Arc::clone(&route),
     )));
     let presenter: Box<dyn gndrm_daemon::Presenter> =
         Box::new(asc::AscPresenter::new(Arc::clone(&asc_state)));
@@ -660,6 +672,10 @@ fn server_thread_inner(
     let scanout_thread = stop_fd.and_then(|signal| {
         let doorbell = Arc::clone(&doorbell);
         let fds = Arc::clone(&fds);
+        // The acceptor serves `PresentRequest` on the same presenter state the
+        // commit worker publishes through (both take the one lock), so the
+        // direct route's publish and a composited publish cannot interleave.
+        let asc_state = Arc::clone(&asc_state);
         thread::Builder::new()
             .name("gndrm-scanout".into())
             .spawn(move || {
@@ -700,6 +716,32 @@ fn server_thread_inner(
                                 revents: 0,
                             });
                         }
+                        // UNGATED, first only: the acceptor's own thread id, so a
+                        // later absence from `/proc/<pid>/task` is a fact about
+                        // this thread and not about the name it was given.
+                        static UP: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !UP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            log_always!(
+                                "{}",
+                                format_args!(
+                                    "scan-out acceptor up: tid={}",
+                                    unsafe { libc::gettid() }
+                                )
+                            );
+                        }
+                        // UNGATED, counter-gated: proof the loop is still turning.
+                        // The cap/vsync eventfds wake it constantly, so this is a
+                        // liveness signal and not a per-connection one. Silence
+                        // here plus requests still arriving is the signature of an
+                        // acceptor that died — which is otherwise invisible,
+                        // because every exit path in this loop used to be gated.
+                        static POLLS: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let polls = POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if polls.is_multiple_of(20_000) {
+                            log_always!("{}", format_args!("scan-out acceptor alive: polls={polls}"));
+                        }
                         // Parked waiting for a connection: this row is what proves
                         // the daemon never accepted a request a shim timed out on.
                         diag::diag().set_role(diag::Role::Scanout, diag::State::ScanoutAccepting);
@@ -712,11 +754,11 @@ fn server_thread_inner(
                             if e.raw_os_error() == Some(libc::EINTR) {
                                 continue;
                             }
-                            log_info!("{}", format_args!("scan-out acceptor poll: {e}"));
+                            log_always!("{}", format_args!("scan-out acceptor poll: {e}"));
                             return;
                         }
                         if pfds[1].revents != 0 {
-                            log_info!("{}", "scan-out acceptor stopping");
+                            log_always!("{}", "scan-out acceptor stopping (stop fd)");
                             return;
                         }
                         // A push owes nothing to the allocator: it goes out
@@ -731,7 +773,7 @@ fn server_thread_inner(
                             if pfds[4 + i].revents == 0 {
                                 continue;
                             }
-                            if !asc::drain_retired(*fd) {
+                            if !asc::drain_retired(*fd, &asc_state) {
                                 let _ = gndrm_daemon::pushes::forget(*fd);
                                 // SAFETY: the peer closed; the registry held the
                                 // only claim on the descriptor.
@@ -744,20 +786,31 @@ fn server_thread_inner(
                         let fd = match server::accept_newest(listener) {
                             Ok(fd) => fd,
                             Err(e) => {
-                                log_info!(
-                                    "{}",
-                                    format_args!("accept(scanout): {e}; acceptor stopping")
-                                );
+                                log_always!(
+                                                                "{}",
+                                                                format_args!("accept(scanout): {e}; acceptor stopping")
+                                                            );
                                 return;
                             }
                         };
                         fds.lock().expect(&"fds poisoned").scanout = fd;
-                        log_info!(
+                        log_always!(
                             "{}",
-                            format_args!("scan-out channel connected (fd={fd})")
+                            format_args!(
+                                "scan-out channel connected (fd={fd}, peer={})",
+                                gndrm_daemon::server::peer_pid_of(fd)
+                            )
                         );
                         let outcome =
-                            asc::serve_scanout(fd, listener, signal, cap_fd, &pool, &doorbell);
+                            asc::serve_scanout(
+                                fd,
+                                listener,
+                                signal,
+                                cap_fd,
+                                &pool,
+                                &doorbell,
+                                &asc_state,
+                            );
                         // The channel is done with this fd: it is either gone or
                         // superseded by a newer connection. Clear the published fd
                         // BEFORE closing it, and close it exactly once here (this
@@ -769,7 +822,17 @@ fn server_thread_inner(
                                 guard.scanout = -1;
                             }
                         }
-                        log_info!("{}", format_args!("scan-out channel closed (fd={fd})"));
+                        log_always!(
+                            "{}",
+                            format_args!(
+                                "scan-out channel closed (fd={fd}, outcome={})",
+                                match outcome {
+                                    asc::ScanoutChannel::Closed => "closed",
+                                    asc::ScanoutChannel::Superseded => "superseded",
+                                    asc::ScanoutChannel::Stop => "stop",
+                                }
+                            )
+                        );
                         // A connection that asked for pushes keeps its
                         // registration when it only lost the allocator role: the
                         // cap, the grid and the frame-generation settings are
@@ -783,7 +846,7 @@ fn server_thread_inner(
                         if matches!(outcome, asc::ScanoutChannel::Superseded)
                             && gndrm_daemon::pushes::holds(fd)
                         {
-                            log_info!(
+                            log_always!(
                                 "{}",
                                 format_args!("scan-out channel {fd} keeps its push subscription")
                             );
@@ -793,7 +856,7 @@ fn server_thread_inner(
                             unsafe { libc::close(fd) };
                         }
                         if matches!(outcome, asc::ScanoutChannel::Stop) {
-                            log_info!("{}", "scan-out acceptor stopping");
+                            log_always!("{}", "scan-out acceptor stopping (channel Stop)");
                             return;
                         }
                         // Closed or Superseded: loop and adopt the newest connection
@@ -801,9 +864,17 @@ fn server_thread_inner(
                         // below returns immediately).
                     }
                 }));
+                let panicked = caught.is_err();
                 if let Err(e) = caught {
                     report_panic("gndrm-scanout", e.as_ref());
                 }
+                // UNGATED: the loop returning is the event every counter above
+                // depends on, and `panicked == false` means it returned rather
+                // than unwound — which no panic report would cover.
+                log_always!(
+                    "{}",
+                    format_args!("scan-out acceptor thread exiting (panicked={panicked})")
+                );
             })
             .ok()
     });
@@ -847,6 +918,10 @@ fn server_thread_inner(
     // the container reaches this process (see `Device::set_always_logger`). The
     // probe applies its own rate limit, so this costs nothing per frame.
     dev.set_always_logger(Box::new(crate::log::daemon_always));
+    // The same route instance the presenter infers into: the serve thread reads
+    // it to decide whether a commit is a redundant re-commit, and the commit
+    // worker reads it to decide whether to publish at all.
+    dev.set_route_state(Arc::clone(&route));
     // Teach the pool the geometry of every framebuffer the client registers,
     // so a length-only scan-out request for a window-sized buffer resolves
     // even before that buffer is first published. This takes the pool's own
@@ -952,7 +1027,15 @@ fn start(
     reset_verbose_logging();
     layout::reset();
     reset_scanout_layout();
+    reset_scanout_pool_layouts();
+    reset_modifier_family();
     select_scanout_layout(layout::session_layout());
+    // The plane may name a compressed modifier only where this stack knows the
+    // vendor's mode word, which is Qualcomm's UBWC and nothing else. The probe
+    // below measures *that* the pool's buffer is compressed; this says *whose*
+    // layout it is, and the two answers together decide both what the plane
+    // promises and whether the pool is allowed to keep a compressed allocation.
+    select_modifier_family(layout::modifier_family());
     // First JNI entry point to run: capture the VM so the scan-out thread can
     // push the booting-splash event when the game's window is reported.
     cache_java_vm(env);
@@ -1044,6 +1127,16 @@ fn start(
     // window's so the display's compositor upscales instead of the session
     // compositing at the panel's pixels (see `SCANOUT_GEOMETRY`).
     let (panel_w, panel_h) = scanout_geometry(win_w, win_h);
+    // Measure what gralloc gives the pool for every format this session could
+    // allocate, before the plane advertises anything: the advertisement is a
+    // promise about the pool's buffers, and on another gralloc the same format
+    // may come back compressed where ours is tight, or the reverse. A probe that
+    // measures nothing leaves the daemon's compiled-in table in charge.
+    select_scanout_pool_layouts(&probe::pool_layouts(
+        u32::from(panel_w),
+        u32::from(panel_h),
+        layout::session_layout(),
+    ));
     // The rate is the daemon's own live state, set by `nativeSetPanelRefreshHz`:
     // the mode is built from it on every connector read, so a display change
     // reaches the running session.

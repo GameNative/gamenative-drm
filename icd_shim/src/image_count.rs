@@ -11,7 +11,7 @@
 //! guest's ask (Mesa's convention, `proxy::swapchain_slots`), so what a listed
 //! game needs today is not a different minimum but the absence of the bumps —
 //! and, behind a swapchain with no image to spare, hidden slots to present
-//! from. See `docs/23-strict-image-count.md`.
+//! from. See `docs/v1/23-strict-image-count.md`.
 
 use std::ffi::{c_char, CStr};
 use std::sync::OnceLock;

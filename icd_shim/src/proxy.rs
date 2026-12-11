@@ -926,10 +926,22 @@ const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
 /// (alpha=0 pixel count, non-zero byte count, first pixel RGBA). Used by the
 /// always-on acquire/present trace so an all-zero present can be attributed to
 /// the guest writing nothing rather than to the shim presenting a stale slot.
-unsafe fn slot_signature(sc: *mut GnSwapchain, s: *mut GnSlot) -> (usize, usize, [u8; 4]) {
+unsafe fn slot_signature(
+    sc: *mut GnSwapchain,
+    s: *mut GnSlot,
+) -> Option<(usize, usize, [u8; 4])> {
     unsafe {
-        if (*s).modifier != GN_DRM_MOD_LINEAR || (*s).fd < 0 {
-            return (0, 0, [0; 4]);
+        // Both halves matter. A slot bound to a compressed pool buffer is a
+        // tiled allocation with a metadata region: a linear `mmap` of it reads
+        // that metadata as pixels, and reporting "alpha0 = every pixel" would be
+        // a false fault of exactly the kind this trace exists to avoid. `None`
+        // says the signature was not taken, which is different from a signature
+        // of zero.
+        if (*s).modifier != GN_DRM_MOD_LINEAR
+            || (*s).fd < 0
+            || crate::scanout::pool_is_compressed()
+        {
+            return None;
         }
         let w = (*sc).extent.width as usize;
         let h = (*sc).extent.height as usize;
@@ -945,7 +957,7 @@ unsafe fn slot_signature(sc: *mut GnSwapchain, s: *mut GnSlot) -> (usize, usize,
             0,
         );
         if base == libc::MAP_FAILED {
-            return (0, 0, [0; 4]);
+            return None;
         }
         let begin = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_START;
         libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &begin);
@@ -968,7 +980,7 @@ unsafe fn slot_signature(sc: *mut GnSwapchain, s: *mut GnSlot) -> (usize, usize,
         let end = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
         libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &end);
         libc::munmap(base, len);
-        (a0, nz, first)
+        Some((a0, nz, first))
     }
 }
 
@@ -1045,16 +1057,22 @@ unsafe fn x11_present_slot(sc: *mut GnSwapchain, s: *mut GnSlot, idx: i32) -> bo
     let trace_n = unsafe { (*sc).x11_trace };
     if (trace_n as usize) < X11_TRACE_N {
         unsafe { (*sc).x11_trace = trace_n + 1 };
-        let (a0, nz, px) = unsafe { slot_signature(sc, s) };
         let acq = unsafe { (*s).acq_seq };
-        crate::logf!("x11 trace {trace_n}: sc={sc:?} idx={idx} acq#{acq} {}x{} alpha0={a0}/{} nz={nz} px0=({},{},{},{})",
-            unsafe { (*sc).extent.width },
-            unsafe { (*sc).extent.height },
-            unsafe { (*sc).extent.width as usize * (*sc).extent.height as usize },
-            px[0],
-            px[1],
-            px[2],
-            px[3]);
+        match unsafe { slot_signature(sc, s) } {
+            Some((a0, nz, px)) => crate::logf!(
+                "x11 trace {trace_n}: sc={sc:?} idx={idx} acq#{acq} {}x{} alpha0={a0}/{} nz={nz} px0=({},{},{},{})",
+                unsafe { (*sc).extent.width },
+                unsafe { (*sc).extent.height },
+                unsafe { (*sc).extent.width as usize * (*sc).extent.height as usize },
+                px[0],
+                px[1],
+                px[2],
+                px[3]
+            ),
+            None => crate::logf!(
+                "x11 trace {trace_n}: sc={sc:?} idx={idx} acq#{acq} sig=n/a (slot is not a linear pool buffer)"
+            ),
+        }
         // Bounded one-shot two-view probe (first presents): the shim's own
         // linear mmap above vs the driver's own mapping of the same dma-buf
         // (vkMapMemory of the slot's imported memory). They only differ if the
@@ -1198,7 +1216,9 @@ fn lsfg_barrier(
 fn note_frame_generated() {
     let generated = GEN_COMMITS.fetch_add(1, Ordering::Relaxed) + 1;
     let acquired = ACQ_COUNT.load(Ordering::Relaxed);
-    crate::scanout::send_frame_acquired(acquired, u64::from(generated));
+    // Throttled to one report per panel period: the pair is cumulative, so a
+    // generated frame's total is carried by the next report either way.
+    crate::scanout::maybe_send_frame_acquired(acquired, u64::from(generated));
 }
 
 /// Commit a slot the present path did not produce (a generation destination).
@@ -1855,9 +1875,8 @@ unsafe fn lsfg_generate(sc: *mut GnSwapchain, src_idx: i32) -> bool {
     let mut free: Vec<usize> = (guest..unsafe { (*sc).slots.len() })
         .filter(|&i| {
             let s = unsafe { (*sc).slots.as_mut_ptr().add(i) };
-            let landed = unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()) };
-            landed
-                && !unsafe { (*gd).gen_due.iter().any(|d| d.slot as usize == i) }
+            let landed = unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()).is_freed() };
+            landed && !unsafe { (*gd).gen_due.iter().any(|d| d.slot as usize == i) }
         })
         .collect();
     // Identity found too few: spend notes by order and look again, so a device
@@ -1868,7 +1887,8 @@ unsafe fn lsfg_generate(sc: *mut GnSwapchain, src_idx: i32) -> bool {
         free = (guest..unsafe { (*sc).slots.len() })
             .filter(|&i| {
                 let s = unsafe { (*sc).slots.as_mut_ptr().add(i) };
-                let landed = unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()) };
+                let landed =
+                    unsafe { !(*s).in_flight || slot_just_freed(s, monotonic_ns()).is_freed() };
                 landed && !unsafe { (*gd).gen_due.iter().any(|d| d.slot as usize == i) }
             })
             .collect();
@@ -2643,17 +2663,83 @@ unsafe fn commit_real(sc: *mut GnSwapchain, idx: i32, fence_ms: u128) {
             // the only answer: 2975 of 3407 waits before this was fixed.
             NOID_AT_COMMIT.fetch_add(1, Ordering::Relaxed);
         }
-        if (*s).ino != 0 {
-            // One ticket per commit, and one mark carrying it. Sent whether or
-            // not the guest chained a present id: the id is only the latch
-            // report's key, while the ticket is the release note's, and a title
-            // that chains no id still needs its buffers released.
+        // One ticket per commit, whichever route carries it: it is the release
+        // note's key on both. Hoisted out of the mark below because the direct
+        // route needs it too, and it must be minted exactly once per frame.
+        let committed_ticket = if (*s).ino != 0 {
+            // Sent whether or not the guest chained a present id: the id is only
+            // the latch report's key, while the ticket is the release note's, and
+            // a title that chains no id still needs its buffers released.
             let ticket = TICKET_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
             (*s).ticket.store(ticket, Ordering::Release);
-            crate::scanout::send_present_mark((*s).ino, (*s).present_id, ticket);
+            // On the composited route the mark rides ahead of the atomic commit
+            // it belongs to. On the direct route the `PresentRequest` below
+            // carries the same three fields, so a mark as well would be a second
+            // report for one frame.
+            if !crate::scanout::route_is_direct() {
+                crate::scanout::send_present_mark((*s).ino, presented_id, ticket);
+            }
             // One mark per frame: a guest that stops chaining ids must not keep
             // marking later frames with the last one it sent.
             (*s).present_id = 0;
+            ticket
+        } else {
+            0
+        };
+        // ---- direct route ---------------------------------------------------
+        // The daemon publishes this buffer itself, so nothing below this point
+        // runs: the wl commit, its present-mode declaration, and the presentation
+        // feedback that rides it all belong to the composited route.
+        //
+        // The render fence was already waited above -- the same wait the wl path
+        // takes before its commit -- so the daemon is handed a buffer the GPU has
+        // finished writing and needs no descriptor: the ticket and the present id
+        // on `PresentRequest` are what the publish and its release note are keyed
+        // on. That is why the request carries no fence fd yet; the flag exists for
+        // a producer that can export one (see `wire::PRESENT_REQ_HAS_FENCE`).
+        //
+        // The slot is parked here rather than in the wl release listener, because
+        // on this route there is no wl_buffer and so no release to listen for: the
+        // daemon's `BufferReleased` note, keyed on the ticket minted above, is the
+        // only thing that frees it.
+        //
+        // A send the channel refuses falls through to the wl commit for this
+        // frame, which is the per-frame fallback the route depends on: a dead
+        // channel costs one composited frame, never a dropped one.
+        if committed_ticket != 0 && crate::scanout::route_is_direct() {
+            if crate::scanout::send_present_request((*s).ino, committed_ticket, presented_id, None) {
+                // Nothing on this frame reaches the wl surface, so the feedback
+                // request its wait registered can never be armed by a commit;
+                // cancelled here rather than left to the bound.
+                crate::present::cancel_feedback(feedback_token);
+                N_DIRECT_OK.fetch_add(1, Ordering::Relaxed);
+                // The release notes have to be read somewhere, and this is the
+                // only thing that happens once per frame on this route: there is
+                // no wl_buffer, so `on_buffer_release` — the composited route's
+                // reader — never fires, and the acquire-side reader is only
+                // reached when no slot is free (`slot_waits` 0 at 1:1). Without
+                // this the daemon's notes filled a socket nobody drained:
+                // measured 301 delivered against 5 683 dropped `EAGAIN`, and
+                // every park left to its deadline.
+                //
+                // Before the park, not after: the note for *this* frame cannot
+                // have arrived yet, and a drained backlog is what frees the
+                // slots parked by earlier frames.
+                crate::scanout::poll_notes();
+                // Park under the lock, with `in_flight`: the acquire loop reads
+                // both while holding it, and the daemon's note is what will
+                // unpark this slot (`slot_just_freed`).
+                let park_ns = monotonic_ns();
+                let _g = (*sc).shared.lock().unwrap();
+                (*s).in_flight = true;
+                (*s).parked_ns = park_ns;
+                (*s).park_expired = false;
+                drop(_g);
+                return;
+            }
+            // The channel refused it: this frame goes out composited, and the wl
+            // release listener below parks the slot as it always has.
+            N_DIRECT_FALLBACK.fetch_add(1, Ordering::Relaxed);
         }
         // The frame goes to the compositor now. Under FIFO a wait on it is
         // answered at the latest when the refresh after this commit has
@@ -3389,7 +3475,49 @@ unsafe fn answer_park_from_notes(
     oldest
 }
 
-/// Whether a slot that the compositor has let go may be used again.
+/// How a parked slot came back, and therefore whether anything actually said the
+/// display is finished with its buffer.
+///
+/// The distinction is not bookkeeping. `ByNote` is a release the daemon reported:
+/// the buffer left the layer, so a present wait on that frame can be answered from
+/// it. `ByBound` is the park's own deadline expiring with nothing heard, which is
+/// a guess — answering a wait from it would tell the guest its frame was shown on
+/// the strength of silence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Freed {
+    /// Still parked: the compositor has not let go, or has and the note has not
+    /// arrived.
+    No,
+    /// A release note named this slot's buffer, and this is the instant the panel
+    /// took that frame. The display is done with it.
+    ByNote(u64),
+    /// The park's bound expired with no note. The slot is usable again, but
+    /// nothing reported that the frame was shown.
+    ByBound,
+}
+
+impl Freed {
+    fn is_freed(self) -> bool {
+        self != Freed::No
+    }
+}
+
+/// Whether a slot that came back may answer its frame's present wait.
+///
+/// Only on a release note. `ByBound` means the park ran out its deadline with
+/// nothing heard: the slot is usable again, but no one reported that the frame
+/// reached the panel, and answering `vkWaitForPresentKHR` from a timer would tell
+/// the guest its frame was shown because time passed. That is the one answer the
+/// wait must not invent — it is the difference between "later" and "yes".
+fn answers_from_release(wait_id: u64, freed: Freed) -> Option<u64> {
+    match freed {
+        Freed::ByNote(latch_ns) if wait_id != 0 => Some(latch_ns),
+        _ => None,
+    }
+}
+
+/// Whether a slot that the compositor has let go may be used again, and on what
+/// authority.
 ///
 /// A parked slot is one the compositor released but the *display* may still be
 /// reading, so it waits for the daemon's note. That note must not be the only way
@@ -3402,34 +3530,34 @@ unsafe fn answer_park_from_notes(
 /// It was inline in the first, and the second had no unpark path at all: the only
 /// release check in the shim scanned `0..guest_slots`, so a parked destination was
 /// never released, never timed out, and never counted — it just left the ring.
-unsafe fn slot_just_freed(s: *mut GnSlot, now: u64) -> bool {
+unsafe fn slot_just_freed(s: *mut GnSlot, now: u64) -> Freed {
     let parked = unsafe { (*s).parked_ns };
     if parked == 0 {
-        return false;
+        return Freed::No;
     }
     // The bound already answered this park: say so without counting it again.
     if unsafe { (*s).park_expired } {
-        return true;
+        return Freed::ByBound;
     }
     // A note describes the frame that was committed, and it can arrive before the
     // compositor's release that parks the slot. Anchoring on the commit is what
     // pairs them; anchoring on the park dropped the note for this very frame as
     // stale and left every slot on the bound.
     // Exact pairing first: the note names the frame this slot committed.
-    if unsafe { crate::scanout::take_released_ticket((*s).ticket.load(Ordering::Acquire)) } {
+    if let Some(latch_ns) = unsafe { crate::scanout::take_released_ticket((*s).ticket.load(Ordering::Acquire)) } {
         NOTES_APPLIED.fetch_add(1, Ordering::Relaxed);
         PARK_UNANSWERED.store(0, Ordering::Relaxed);
         let lag = now.saturating_sub(parked);
         NOTELAG[note_lag_bucket(lag)].fetch_add(1, Ordering::Relaxed);
-        return true;
+        return Freed::ByNote(latch_ns);
     }
     let since = unsafe { (*s).commit_ns }.min(parked);
-    if unsafe { crate::scanout::take_released((*s).ino, since, (*s).ticket.load(Ordering::Acquire)) } {
+    if let Some(latch_ns) = unsafe { crate::scanout::take_released((*s).ino, since, (*s).ticket.load(Ordering::Acquire)) } {
         NOTES_APPLIED.fetch_add(1, Ordering::Relaxed);
         PARK_UNANSWERED.store(0, Ordering::Relaxed);
         let lag = now.saturating_sub(parked);
         NOTELAG[note_lag_bucket(lag)].fetch_add(1, Ordering::Relaxed);
-        return true;
+        return Freed::ByNote(latch_ns);
     }
 
     if now.saturating_sub(parked) >= release_note_limit_ns() {
@@ -3449,9 +3577,9 @@ unsafe fn slot_just_freed(s: *mut GnSlot, now: u64) -> bool {
                 crate::scanout::released_snapshot()
             );
         }
-        return true;
+        return Freed::ByBound;
     }
-    false
+    Freed::No
 }
 
 /// Called with `shared` **held**: nothing reached from here may lock it again.
@@ -3480,14 +3608,26 @@ unsafe fn acquire_scan_identity(sc: *mut GnSwapchain, idx: &mut i32) {
     for k in 0..unsafe { (*sc).guest_slots as usize } {
         let s = unsafe { (*sc).slots.as_mut_ptr().add(k) };
         let released = unsafe { slot_just_freed(s, now) };
-        let free = unsafe { !(*s).acquired && (!(*s).in_flight || released) };
+        let free = unsafe { !(*s).acquired && (!(*s).in_flight || released.is_freed()) };
         if free {
             *idx = k as i32;
-            unsafe {
+            // The slot's present id goes back with it, and a release note is what
+            // answers the wait it belongs to. This is the direct route's only
+            // per-frame completion: there is no `wl_buffer`, so the composited
+            // route's release listener never fires, and the note that just freed
+            // this slot is the same fact `PresentDone` used to carry — one message
+            // later rather than one message more. Counted apart (`release`) so a
+            // session that starts answering here instead of at `daemon` says so.
+            let wait_id = unsafe {
+                let id = core::mem::replace(&mut (*s).wait_id, 0);
                 (*s).acquired = true;
                 (*s).in_flight = false;
                 (*s).parked_ns = 0;
                 (*s).park_expired = false;
+                id
+            };
+            if let Some(latch_ns) = answers_from_release(wait_id, released) {
+                crate::present::complete_on_release(wait_id, sc as usize, latch_ns);
             }
             let seq = ACQ_SEQ.fetch_add(1, Ordering::Relaxed);
             unsafe {
@@ -3779,9 +3919,10 @@ unsafe fn gn_acquire_common(
     // a message the socket refuses is carried by the next one.
     let acquired = ACQ_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     // With what generation has inserted so far: the pair is what the session has
-    // produced, and the daemon turns the deltas into the app's frame ring. Sent
-    // once per acquired frame, so the ring's granularity is one frame.
-    crate::scanout::send_frame_acquired(
+    // produced, and the daemon turns the deltas into the app's frame ring.
+    // Throttled to one report per panel period — the deltas are what the ring
+    // counts, so a report carrying two frames says what two reports did.
+    crate::scanout::maybe_send_frame_acquired(
         acquired,
         GEN_COMMITS.load(Ordering::Relaxed).into(),
     );
@@ -4096,6 +4237,13 @@ fn log_present_chain_once(p_next: *const c_void, id: u64) {
 static MODE_SWITCH_NOTED: AtomicBool = AtomicBool::new(false);
 /// Present fences signalled (`VkSwapchainPresentFenceInfo`), for the census.
 static N_PRESENT_FENCE: AtomicUsize = AtomicUsize::new(0);
+/// Frames the daemon published itself on the direct route, and frames the route
+/// refused so they went out composited instead. The pair is the route's health:
+/// a `fallback` rate that keeps climbing means the channel is refusing requests,
+/// and a `direct` rate that matches the presented rate means the route is doing
+/// the work rather than the compositor.
+static N_DIRECT_OK: AtomicUsize = AtomicUsize::new(0);
+static N_DIRECT_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 /// Images handed back by `vkReleaseSwapchainImagesKHR`, for the census.
 static N_RELEASED_IMAGES: AtomicUsize = AtomicUsize::new(0);
 
@@ -7463,6 +7611,43 @@ mod swapchain_slots_tests {
 mod tests {
     use super::*;
 
+    /// A present wait is answered from a release **only** when a note actually
+    /// said the buffer had left the layer.
+    ///
+    /// `ByBound` is the case that matters: the park ran out its deadline with
+    /// nothing heard, so the slot is reusable but nothing reported that the frame
+    /// was shown. Answering `vkWaitForPresentKHR` there would tell the guest yes on
+    /// the strength of a timer.
+    ///
+    /// The answer must also carry the **panel's** latch, not the instant the
+    /// release was noticed: a wait answered with `now` reports a present a frame
+    /// later than it happened, which is the one fact a presentation-timing query
+    /// exists to get right.
+    #[test]
+    fn a_present_wait_is_answered_only_by_a_release_note() {
+        assert_eq!(answers_from_release(7, Freed::ByNote(1234)), Some(1234));
+        assert_eq!(
+            answers_from_release(7, Freed::ByBound),
+            None,
+            "a park that timed out heard nothing about the frame"
+        );
+        assert_eq!(answers_from_release(7, Freed::No), None);
+        assert_eq!(
+            answers_from_release(0, Freed::ByNote(1234)),
+            None,
+            "a slot with no present id has no wait to answer"
+        );
+    }
+
+    /// The park's own deadline still frees the slot; it just does not claim to
+    /// know anything about the frame.
+    #[test]
+    fn a_freed_slot_is_usable_either_way() {
+        assert!(Freed::ByNote(1).is_freed());
+        assert!(Freed::ByBound.is_freed());
+        assert!(!Freed::No.is_freed());
+    }
+
     #[test]
     fn other_spellings_cover_the_whole_alias_group() {
         let mut s: Vec<&str> = other_spellings("vkCmdSetLineStipple").collect();
@@ -7501,7 +7686,7 @@ mod tests {
 
     #[test]
     fn external_memory_counts_as_present_once_it_is_core() {
-        let listed = |e: &CStr| DMA_BUF_EXTS[1..].contains(&e);
+        let listed = |e: &CStr| DMA_BUF_CORE_EXTS[1..].contains(&e) || e == MODIFIER_EXT;
         assert_eq!(import_mode(&listed, false), None);
         EXTERNAL_MEMORY_CORE.store(true, Ordering::Relaxed);
         assert_eq!(import_mode(&listed, false), Some(false));
@@ -7906,6 +8091,61 @@ mod tests {
         );
     }
 
+    /// **A driver with dma-buf import but no modifier extension still serves
+    /// every process.** Measured on a MediaTek MT6899 / Mali-G720 after its
+    /// Android 17 update: the driver dropped `VK_EXT_image_drm_format_modifier`,
+    /// the probe refused it, and gamescope aborted in `CVulkanDevice::BInit`
+    /// because no ICD answered `vkCreateInstance`.
+    ///
+    /// The extension is not what makes dma-buf import work — LINEAR tiling plus a
+    /// row pitch is — so its absence is not a refusal. What changes is which route
+    /// each caller takes: a guest keeps the `AHardwareBuffer` import its device
+    /// has proven, and a process that can only import dma-bufs continues LINEAR-only
+    /// rather than not starting.
+    /// `has` over a fixed list of extension names.
+    fn has_in<'a>(set: &'a [&'static CStr]) -> impl Fn(&CStr) -> bool + 'a {
+        move |e: &CStr| set.iter().any(|x| **x == *e)
+    }
+
+    #[test]
+    fn a_driver_without_the_modifier_extension_is_still_usable() {
+        let full: [&CStr; 5] = [
+            c"VK_KHR_external_memory",
+            c"VK_KHR_external_memory_fd",
+            c"VK_EXT_external_memory_dma_buf",
+            c"VK_EXT_image_drm_format_modifier",
+            c"VK_ANDROID_external_memory_android_hardware_buffer",
+        ];
+        let no_mod: [&CStr; 4] = [
+            c"VK_KHR_external_memory",
+            c"VK_KHR_external_memory_fd",
+            c"VK_EXT_external_memory_dma_buf",
+            c"VK_ANDROID_external_memory_android_hardware_buffer",
+        ];
+        let full_has = has_in(&full);
+        let no_mod_has = has_in(&no_mod);
+
+        // Everything present: dma-buf import with a describable layout, unchanged.
+        assert_eq!(decide_import(&full_has, true), Some(ImportMode::DmaBuf));
+        assert_eq!(decide_import(&full_has, false), Some(ImportMode::DmaBuf));
+
+        // Modifier missing, guest: the AHB route, which needs no extension.
+        assert_eq!(decide_import(&no_mod_has, true), Some(ImportMode::Ahb));
+
+        // Modifier missing, gamescope: dma-buf import, LINEAR only — not a refusal.
+        assert_eq!(
+            decide_import(&no_mod_has, false),
+            Some(ImportMode::DmaBufLinearOnly)
+        );
+
+        // A driver with neither the core trio nor AHB is still refused, and the
+        // reason names the core extension rather than the modifier one.
+        let bare: [&CStr; 0] = [];
+        let bare_has = has_in(&bare);
+        assert_eq!(decide_import(&bare_has, false), None);
+        assert_eq!(decide_import(&bare_has, true), None);
+    }
+
     /// Only the scan-out pool's layout is accepted by default, so a guest cannot
     /// render one channel order into a buffer the daemon publishes in the
     /// other. The other order is reachable only under the explicit opt-in.
@@ -7924,6 +8164,45 @@ mod tests {
         }
         assert_eq!(other_eight_bit_env(Bgra8888), "GN_VKSHIM_ALLOW_RGBA");
         assert_eq!(other_eight_bit_env(Rgba8888), "GN_VKSHIM_ALLOW_BGRA");
+    }
+
+    /// The pool's format and the guest's request are two decisions, and only the
+    /// guest's can move mid-session. An HDR pool is 10-bit, so an 8-bit request
+    /// must not take a pool buffer: the image would be created from the request
+    /// over an allocation in the other packing, and the panel would read the
+    /// guest's bytes under the wrong channel order — the measured neon image.
+    #[test]
+    fn a_ten_bit_pool_only_serves_ten_bit_requests() {
+        use gndrm_uapi::wire::ScanoutLayout::{Bgra8888, Rgba8888};
+        const A2B10: VkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        const A2R10: VkFormat = VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+        const B8: VkFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        const R8: VkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        for layout in [Bgra8888, Rgba8888] {
+            assert!(pool_buffer_serves(A2B10, layout, true, false));
+            assert!(pool_buffer_serves(A2R10, layout, true, true));
+            // The demoted-format arm: Ori's in-game HDR off in an HDR container.
+            assert!(!pool_buffer_serves(B8, layout, true, false));
+            assert!(!pool_buffer_serves(R8, layout, true, true));
+        }
+    }
+
+    /// The SDR arm is unchanged, and that is the point: it is the configuration
+    /// that already renders correctly, so the gate must not narrow it.
+    #[test]
+    fn an_eight_bit_pool_still_serves_its_own_layout() {
+        use gndrm_uapi::wire::ScanoutLayout::{Bgra8888, Rgba8888};
+        const B8: VkFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        const R8: VkFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        const A2B10: VkFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        assert!(pool_buffer_serves(B8, Bgra8888, false, false));
+        assert!(!pool_buffer_serves(R8, Bgra8888, false, false));
+        assert!(pool_buffer_serves(R8, Bgra8888, false, true));
+        assert!(pool_buffer_serves(R8, Rgba8888, false, false));
+        assert!(pool_buffer_serves(B8, Rgba8888, false, true));
+        // A 10-bit request in an SDR session has no pool buffer either: the
+        // allocation is 8-bit, so importing it as 10-bit is the same defect.
+        assert!(!pool_buffer_serves(A2B10, Bgra8888, false, false));
     }
 
     /// Each layout serves its own 8-bit format, and the other one only under
@@ -9652,12 +9931,20 @@ unsafe fn slice_or_empty<'a, T>(p: *const T, n: usize) -> &'a [T] {
 
 // ------------------------------------------------------- prereq probe
 
-const DMA_BUF_EXTS: [&CStr; 4] = [
+/// The dma-buf extensions without which no dma-buf import is possible at all.
+///
+/// `VK_EXT_image_drm_format_modifier` is deliberately **not** here: it is the
+/// extension that lets a caller *describe* a buffer's layout, and a driver
+/// without it can still import LINEAR rows. Whether its absence is fatal depends
+/// on what the caller asks for, which is what [`import_mode`] decides.
+const DMA_BUF_CORE_EXTS: [&CStr; 3] = [
     c"VK_KHR_external_memory",
     c"VK_KHR_external_memory_fd",
     c"VK_EXT_external_memory_dma_buf",
-    c"VK_EXT_image_drm_format_modifier",
 ];
+
+/// The extension that lets a caller describe a buffer's layout.
+const MODIFIER_EXT: &CStr = c"VK_EXT_image_drm_format_modifier";
 
 const AHB_EXTS: [&CStr; 2] = [
     c"VK_KHR_external_memory",
@@ -9669,22 +9956,93 @@ const AHB_EXTS: [&CStr; 2] = [
 /// the list does not mean the driver lacks it.
 static EXTERNAL_MEMORY_CORE: AtomicBool = AtomicBool::new(false);
 
+/// Set when the driver imports dma-bufs but has no
+/// `VK_EXT_image_drm_format_modifier` — measured on a MediaTek MT6899 / Mali-G720
+/// after its Android 17 update, which ships a driver that dropped the extension.
+///
+/// Such a driver can still import a LINEAR buffer: the layout is implicit in
+/// `VK_IMAGE_TILING_LINEAR` plus the row pitch, which needs no extension. What it
+/// cannot do is honour a modifier, so the shim stops handing it one — the export
+/// and import creates take the LINEAR-tiling shape, and the extension the shim
+/// serves to gamescope reports `DRM_FORMAT_MOD_LINEAR` only.
+///
+/// Without this the prerequisite probe refused every driver on that device and
+/// `gamescope` aborted in `CVulkanDevice::BInit` (`vkCreateInstance` returned
+/// `VK_ERROR_INCOMPATIBLE_DRIVER`), because the probe is a hard gate: one missing
+/// extension means no driver at all.
+static MODIFIER_EXT_ABSENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the active driver imports dma-bufs but cannot describe their layout.
+#[must_use]
+pub fn modifier_ext_absent() -> bool {
+    MODIFIER_EXT_ABSENT.load(Ordering::Relaxed)
+}
+
+/// Whether the notice for the extension the shim serves on such a driver has been
+/// printed, so a per-device query does not repeat it.
+static MOD_EXT_FAKED: AtomicBool = AtomicBool::new(false);
+
+/// How slots reach the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportMode {
+    /// dma-buf import, and the driver can describe a buffer's layout.
+    DmaBuf,
+    /// dma-buf import, but the driver cannot describe a layout: LINEAR only.
+    DmaBufLinearOnly,
+    /// `AHardwareBuffer` import.
+    Ahb,
+}
+
+/// [`import_mode`]'s decision, without the side effects.
+fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportMode> {
+    let ahb = allow_ahb && AHB_EXTS.iter().all(|e| has(e));
+    let Some(missing) = DMA_BUF_CORE_EXTS.iter().copied().find(|e| !has(e)) else {
+        if has(MODIFIER_EXT) {
+            return Some(ImportMode::DmaBuf);
+        }
+        // dma-buf import is available, a modifier is not. A guest prefers the
+        // route its own device has proven — the `AHardwareBuffer` import needs no
+        // extension and is what an Adreno system driver takes anyway — while a
+        // process that can only import dma-bufs (gamescope, which imports the
+        // clients' buffers) continues in LINEAR-only mode rather than not starting.
+        return Some(if ahb {
+            ImportMode::Ahb
+        } else {
+            ImportMode::DmaBufLinearOnly
+        });
+    };
+    if ahb {
+        return Some(ImportMode::Ahb);
+    }
+    crate::log_reason!("proxy prereq: device lacks {}", missing.to_str().unwrap());
+    None
+}
+
 /// How swapchain slots reach the driver, from its device extensions: `Some(false)`
 /// for dma-buf import, `Some(true)` for `AHardwareBuffer` import (only when
 /// `allow_ahb`), `None` when neither set is complete.
 fn import_mode(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<bool> {
     let core = EXTERNAL_MEMORY_CORE.load(Ordering::Relaxed);
     let has = |e: &CStr| has(e) || (core && e == c"VK_KHR_external_memory");
-    let missing = DMA_BUF_EXTS.iter().copied().find(|e| !has(e));
-    let Some(missing) = missing else {
-        return Some(false);
-    };
-    if allow_ahb && AHB_EXTS.iter().all(|e| has(e)) {
-        return Some(true);
+    match decide_import(&has, allow_ahb)? {
+        ImportMode::DmaBuf => Some(false),
+        ImportMode::Ahb => {
+            if !has(MODIFIER_EXT) {
+                crate::logi!(
+                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers"
+                );
+            }
+            Some(true)
+        }
+        ImportMode::DmaBufLinearOnly => {
+            MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
+            crate::logi!(
+                "proxy prereq: no {MODIFIER_EXT:?}; dma-buf import is LINEAR-only, \
+                 so nothing may describe this driver's layout as a modifier"
+            );
+            Some(false)
+        }
     }
-    crate::log_reason!("proxy prereq: device lacks {}",
-        missing.to_str().unwrap());
-    None
 }
 
 fn dev_exts_satisfied(
@@ -10306,7 +10664,7 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
                 extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
                 specVersion: 0,
             };
-            n as usize + 4 + shim_wsi.len()
+            n as usize + 5 + shim_wsi.len()
         ];
         let mut got = n;
         let res = real(pd, layer, &mut got, buf.as_mut_ptr());
@@ -10317,6 +10675,7 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
         let mut has_hdr_metadata = false;
         let mut has_robustness2 = false;
         let mut has_placed = false;
+        let mut has_modifier_ext = false;
         let mut has_divisor_ext = false;
         let mut has_divisor_khr = false;
         for i in 0..got as usize {
@@ -10338,6 +10697,9 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             }
             if name == crate::placed::EXT_NAME {
                 has_placed = true;
+            }
+            if name == MODIFIER_EXT {
+                has_modifier_ext = true;
             }
             if name == crate::divisor::EXT_NAME {
                 has_divisor_ext = true;
@@ -10365,6 +10727,32 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             buf[kept] = prop;
             kept += 1;
             crate::logf!("proxy: advertised VK_EXT_hdr_metadata (driver does not list it)");
+        }
+        if !has_modifier_ext && layer.is_null() && modifier_ext_absent() {
+            // The driver imports LINEAR dma-bufs but has no modifier extension, so
+            // it cannot describe a layout. The shim can, and does: it serves every
+            // modifier entry point itself (`export::gn_vk*`), answering LINEAR for
+            // the queries and creating LINEAR-tiled images for the creates, which
+            // is exactly what this driver can honour.
+            //
+            // gamescope needs to *see* the name: it sets `m_bSupportsModifiers`
+            // from the device extension list alone, and with that false it takes a
+            // path that never reaches the pool — measured on the MT6899 after its
+            // Android 17 update, where the probe refused the driver outright.
+            let mut prop = VkExtensionProperties {
+                extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                specVersion: 1,
+            };
+            for (j, b) in MODIFIER_EXT.to_bytes().iter().enumerate() {
+                prop.extensionName[j] = *b as std::os::raw::c_char;
+            }
+            buf[kept] = prop;
+            kept += 1;
+            if !MOD_EXT_FAKED.swap(true, Ordering::Relaxed) {
+                crate::logf!(
+                    "proxy: advertised {MODIFIER_EXT:?} (driver does not list it; the shim serves LINEAR only)"
+                );
+            }
         }
         if !has_robustness2 && layer.is_null() && FAKE_ROBUSTNESS2.load(Ordering::Relaxed) {
             let mut prop = VkExtensionProperties {
@@ -10507,7 +10895,7 @@ unsafe extern "C" fn gn_vkCreateWaylandSurfaceKHR(
 /// window content — Vulkan-only, the cheapest, and independent of Xwayland's
 /// DRI3. It is the default because it is the route that keeps presenting here:
 /// the guest-surface route's commit stream stalls when the guest's Vulkan
-/// swapchain comes up (see `docs/14-guest-surface-commit-stall.md`).
+/// swapchain comes up (see `docs/v1/14-guest-surface-commit-stall.md`).
 ///
 /// Setting `GN_VKSHIM_GUEST_SURFACE=1` opts in to the guest-surface route: the
 /// DRI3 1.2 + Present route into wine's own X window, which carries wine's
@@ -11357,7 +11745,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
     };
     // Since the last line, so each line reads one window's cadence.
     let gaps = COMMIT_GAPS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
-    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} commits={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} daemon:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
+    crate::logf!("present mode: declared={} source={} route={} cap={} gate={} lsfg={} acquire={} generate={} acquires={} acq_rep=[sent:{} skipped:{}] commits={} direct={} direct_fb={} dr={} declared_fifo={} declared_other={} releases={} feedback={} presented={} discarded={} fallback={} at_queue={} gate_holds={} gate_late={} skipped={} slot_waits={} commit_lat_us={} spacing=[<15:{} 15-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] gated={} ungated={} gate_wait_us={} acq_spacing=[<14:{} 14-16.2:{} 16.2-17.2:{} 17.2-20:{} >20:{}] age_s={} calls={} ok={} retry={} notes={} park_timeouts={} rnotes={} reldrop=[stale:{} predates:{} age:<1p:{} 1-2p:{} 2-3p:{} >=3p:{}] noid={} notelag=[<5:{} <33:{} <100:{} >100:{}] waitans=[n:{} q:{} commit:{} fb:{} grace:{} release:{} discard:{} unarmed:{} timeout:{} nocommit:{} uncommitted:{}]",
         mode_name(line.declared),
         line.source,
         if route { "gamescope" } else { "x11" },
@@ -11367,7 +11755,12 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         line.acquire,
         line.generate,
         N_ACQ.load(Ordering::Relaxed),
+        crate::scanout::frame_report_counts().0,
+        crate::scanout::frame_report_counts().1,
         N_COMMIT_OK.load(Ordering::Relaxed),
+        N_DIRECT_OK.load(Ordering::Relaxed),
+        N_DIRECT_FALLBACK.load(Ordering::Relaxed),
+        crate::scanout::route_name_now(),
         DECL_FIFO_N.load(Ordering::Relaxed),
         DECL_OTHER_N.load(Ordering::Relaxed),
         REL_ALL_N.load(Ordering::Relaxed),
@@ -11401,6 +11794,12 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         NOTES_APPLIED.load(Ordering::Relaxed),
         PARK_TIMEOUTS.load(Ordering::Relaxed),
         crate::scanout::release_notes_received(),
+        crate::scanout::release_drop_counts()[0],
+        crate::scanout::release_drop_counts()[1],
+        crate::scanout::release_drop_counts()[2],
+        crate::scanout::release_drop_counts()[3],
+        crate::scanout::release_drop_counts()[4],
+        crate::scanout::release_drop_counts()[5],
         NOID_AT_COMMIT.load(Ordering::Relaxed),
         NOTELAG[0].load(Ordering::Relaxed),
         NOTELAG[1].load(Ordering::Relaxed),
@@ -11416,8 +11815,7 @@ unsafe fn mode_census(sc: *mut GnSwapchain) {
         wait_census[7],
         wait_census[8],
         wait_census[9],
-        wait_census[10],
-        wait_census[11],);
+        wait_census[10],);
 }
 
 /// The wire value for `gamescope_swapchain.set_present_mode` that declares
@@ -11807,7 +12205,19 @@ unsafe extern "C" fn gn_vkCreateDevice(
     if import_ahb && !AHB_MODE_LOGGED.swap(true, Ordering::Relaxed) {
         crate::logf!("proxy device: importing swapchain slots as AHardwareBuffers");
     }
-    let add_exts: &[&CStr] = if import_ahb { &AHB_EXTS } else { &DMA_BUF_EXTS };
+    // A driver that does not export the modifier extension must not be asked to
+    // enable it: `vkCreateDevice` fails the whole call with
+    // `VK_ERROR_EXTENSION_NOT_PRESENT`. The shim serves the name itself (see
+    // `gn_vkEnumerateDeviceExtensionProperties`), so it is requested only when
+    // the driver has it.
+    let dma_buf_add: Vec<&CStr> = {
+        let mut v = DMA_BUF_CORE_EXTS.to_vec();
+        if !modifier_ext_absent() {
+            v.push(MODIFIER_EXT);
+        }
+        v
+    };
+    let add_exts: &[&CStr] = if import_ahb { &AHB_EXTS } else { &dma_buf_add };
     let mut n: usize = 0;
     let names = unsafe {
         slice_or_empty(
@@ -11854,6 +12264,12 @@ unsafe extern "C" fn gn_vkCreateDevice(
                 && !have.iter().any(|h| h.as_c_str() == n_))
             || (strip_robustness2 && n_ == c"VK_EXT_robustness2")
             || (crate::placed::faked() && n_ == crate::placed::EXT_NAME)
+            // Advertised upward, never forwarded: the driver has no such
+            // extension, and asking it to enable one it does not export fails the
+            // whole create with `VK_ERROR_EXTENSION_NOT_PRESENT` (measured: -7 on
+            // gamescope's device create, which enables every extension it sees).
+            // The shim answers those entry points itself.
+            || (modifier_ext_absent() && n_ == MODIFIER_EXT)
         {
             crate::logf!("proxy device: masking {}",
                 n_.to_string_lossy());
@@ -12436,6 +12852,43 @@ fn hdr_session() -> bool {
     std::env::var_os("GNDRM_HDR").is_some_and(|v| v == "1")
 }
 
+/// Whether a pool buffer can back a swapchain created with `format`.
+///
+/// The daemon allocates every scan-out buffer in **its** session format, chosen
+/// from the container's HDR flag (`scanout_pool_ahb_format`), while the guest
+/// picks its swapchain format from what this shim advertises. The two only agree
+/// when the guest asks for the layout the pool actually has, and the
+/// disagreement is silent and total: the slot image is created from the guest's
+/// format over an allocation in the other one, so the same 32 bits per pixel are
+/// written in one channel packing and scanned out in another. A warm sunset
+/// arrives cyan and magenta, at full frame rate, with every counter healthy.
+///
+/// [`swapchain_format_allowed`] deliberately still accepts the 8-bit names in an
+/// HDR session — vkd3d's DXGI wildcard needs the `(<8-bit>, PQ)` pair advertised,
+/// and a create that fails is worse than a composite, because the client takes
+/// the offer and then retries forever. So the refusal belongs here, at the
+/// allocation: a guest that asked for a format the pool cannot describe gets a
+/// local allocation, which keeps it off the direct route (that route only
+/// publishes pool buffers) and lets gamescope composite the frame at the format
+/// the guest declared.
+fn pool_buffer_serves(
+    format: VkFormat,
+    layout: ScanoutLayout,
+    hdr: bool,
+    allow_other: bool,
+) -> bool {
+    if hdr {
+        // The pool is `R10G10B10A2`; only a 10-bit request describes its pixels.
+        format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+            || format == VK_FORMAT_A2R10G10B10_UNORM_PACK32
+    } else {
+        // Unchanged: the layout's own 8-bit format, plus the opt-in sibling the
+        // guard above already admits.
+        format == scanout_swapchain_format(layout)
+            || (allow_other && format == other_eight_bit_format(layout))
+    }
+}
+
 unsafe fn slot_release(sc: *mut GnSwapchain, s: *mut GnSlot) {
     let gd = (*sc).dev;
     unsafe {
@@ -12838,13 +13291,30 @@ unsafe fn slot_init_with_usage(
     usage: VkImageUsageFlags,
 ) -> VkResult {
     let gd = (*sc).dev;
+    // A pool buffer can only back a swapchain whose pixels it can describe
+    // ([`pool_buffer_serves`]). Everything below that takes one is gated on this,
+    // and a refused format falls through to the local allocation.
+    let pool_serves = pool_buffer_serves(
+        (*sc).format,
+        crate::scanout::layout(),
+        hdr_session(),
+        allows_other_eight_bit(crate::scanout::layout()),
+    );
+    if !pool_serves {
+        crate::logf!(
+            "proxy slot: swapchain format {} is not the scan-out pool's format ({} session); \
+             using a local allocation, so this swapchain composites instead of scanning out",
+            (*sc).format,
+            if hdr_session() { "HDR" } else { "SDR" }
+        );
+    }
     if !SLOT_DMABUF_REFUSED.load(Ordering::Relaxed)
         && std::env::var_os("GNDRM_EXPORT_AHB").is_some_and(|v| v == "1")
     {
         SLOT_DMABUF_REFUSED.store(true, Ordering::Relaxed);
         crate::logf!("proxy slot: GNDRM_EXPORT_AHB=1, importing pool buffers as AHardwareBuffers from the start");
     }
-    if unsafe { (*gd).import_ahb } || SLOT_DMABUF_REFUSED.load(Ordering::Relaxed) {
+    if pool_serves && (unsafe { (*gd).import_ahb } || SLOT_DMABUF_REFUSED.load(Ordering::Relaxed)) {
         return unsafe { slot_init_ahb(sc, s, usage) };
     }
     let dev = unsafe { (*gd).real };
@@ -12853,6 +13323,11 @@ unsafe fn slot_init_with_usage(
     (*s).stride = ((*sc).extent.width * 4 + 255) & !255;
     (*s).offset = 0;
     (*s).modifier = GN_DRM_MOD_LINEAR;
+    // A local allocation is not guest memory: `0` here is what keeps the direct
+    // route from scanning this buffer out (the route's evidence is that the
+    // guest marked the committed inode, see `note_guest_ino`), which is the
+    // whole point of taking the local path for a mismatched format.
+    (*s).ino = 0;
     unsafe {
         if (*s).fd >= 0 {
             libc::close((*s).fd);
@@ -12863,8 +13338,29 @@ unsafe fn slot_init_with_usage(
     // the scan-out channel explicitly rather than relying on the
     // LD_PRELOAD shim to intercept this process's heap allocation. The
     // returned stride is authoritative for the image this fd backs.
-    match crate::scanout::allocate((*sc).extent.width, (*sc).extent.height) {
+    let pool = if pool_serves {
+        crate::scanout::allocate_ahb((*sc).extent.width, (*sc).extent.height)
+            .or_else(|| crate::scanout::allocate((*sc).extent.width, (*sc).extent.height))
+    } else {
+        None
+    };
+    match pool {
         Some(buf) => {
+            // The pool's buffer has a layout gralloc chose, and a LINEAR image
+            // over a compressed one would be written in one layout and read in
+            // another — the §9.12 failure, silent and total. Only the
+            // `AHardwareBuffer` import asks gralloc for the layout, so a
+            // compressed buffer takes that route with the allocation already in
+            // hand. Keyed on the buffer, not on a session flag: the flag is only
+            // set once a compressed reply has been seen, and the first slot of
+            // the session would be too early.
+            if buf.compressed {
+                crate::logf!(
+                    "proxy slot: pool buffer ino={} is compressed; importing it as an AHardwareBuffer",
+                    buf.ino
+                );
+                return unsafe { slot_init_ahb_with(sc, s, usage, buf) };
+            }
             (*s).fd = buf.fd;
             // The ino the daemon registered this buffer under is the key its
             // frame-cap note files the release floor by.
@@ -12872,6 +13368,11 @@ unsafe fn slot_init_with_usage(
             if buf.stride != 0 {
                 (*s).stride = buf.stride;
             }
+            // This slot is a plain dma-buf slot: it holds `fd`, not `ahb`, so the
+            // handle the request asked for has no owner here and goes back now.
+            // `slot_release` frees what the slot actually holds, so a reference
+            // kept here would leak one handle per slot for the session.
+            crate::scanout::ahb_release(buf.ahb);
             crate::logf!("proxy slot: pool buffer fd={} ino={} stride={}",
                 buf.fd,
                 buf.ino,
@@ -13165,6 +13666,26 @@ unsafe fn slot_init_ahb(
     s: *mut GnSlot,
     usage: VkImageUsageFlags,
 ) -> VkResult {
+    let (width, height) = unsafe { ((*sc).extent.width, (*sc).extent.height) };
+    let Some(buf) = crate::scanout::allocate_ahb(width, height) else {
+        crate::logf!("proxy slot: no AHardwareBuffer from the daemon for {width}x{height}");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    unsafe { slot_init_ahb_with(sc, s, usage, buf) }
+}
+
+/// [`slot_init_ahb`] for a pool buffer already in hand.
+///
+/// The buffer is a parameter because whether a slot needs this route is a
+/// property of *that buffer* — its layout — and the layout only arrives with the
+/// allocation reply. A caller that has the buffer must not allocate a second one
+/// to find out.
+unsafe fn slot_init_ahb_with(
+    sc: *mut GnSwapchain,
+    s: *mut GnSlot,
+    usage: VkImageUsageFlags,
+    buf: crate::scanout::ScanoutBuf,
+) -> VkResult {
     let gd = unsafe { (*sc).dev };
     let dev = unsafe { (*gd).real };
     let f = unsafe { (*gd).f };
@@ -13175,10 +13696,6 @@ unsafe fn slot_init_ahb(
         (*s).ahb = ptr::null_mut();
     }
     let (width, height) = unsafe { ((*sc).extent.width, (*sc).extent.height) };
-    let Some(buf) = crate::scanout::allocate_ahb(width, height) else {
-        crate::logf!("proxy slot: no AHardwareBuffer from the daemon for {width}x{height}");
-        return VK_ERROR_INITIALIZATION_FAILED;
-    };
     unsafe {
         (*s).fd = buf.fd;
         (*s).ino = buf.ino;

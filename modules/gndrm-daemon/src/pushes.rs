@@ -21,7 +21,7 @@
 //! closes when the failed push surfaces there.
 
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 #[cfg(test)]
@@ -120,6 +120,24 @@ pub fn clear_served(fd: RawFd) {
     let _ = SERVED_FD.compare_exchange(fd, -1, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// Push outcomes, for the daemon's own report line: `(sent, eagain, nosink, dead)`
+/// `eagain` is the only one a producer can feel, because a release note is an
+/// event — unlike a cap update or a grid, it is not re-sent with the next one.
+static PUSH_SENT: AtomicU64 = AtomicU64::new(0);
+static PUSH_EAGAIN: AtomicU64 = AtomicU64::new(0);
+static PUSH_NOSINK: AtomicU64 = AtomicU64::new(0);
+static PUSH_DEAD: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn push_counts() -> [u64; 4] {
+    [
+        PUSH_SENT.load(Ordering::Relaxed),
+        PUSH_EAGAIN.load(Ordering::Relaxed),
+        PUSH_NOSINK.load(Ordering::Relaxed),
+        PUSH_DEAD.load(Ordering::Relaxed),
+    ]
+}
+
 /// Send one encoded `frame` to every sink that declared `cap` in its subscribe.
 ///
 /// Non-blocking, and it must be: these descriptors are blocking sockets and the
@@ -131,6 +149,13 @@ pub fn clear_served(fd: RawFd) {
 pub fn push(cap: u32, frame: &[u8]) {
     let served = SERVED_FD.load(Ordering::Relaxed);
     let mut sinks = SINKS.lock().unwrap_or_else(PoisonError::into_inner);
+    // Whether anything was *offered* the frame. A cap nobody subscribed to and a
+    // cap whose subscriber is temporarily full look identical from the caller,
+    // and they have opposite fixes: the first is a protocol mismatch, the second
+    // a lost event.
+    if !sinks.iter().any(|s| s.caps & cap != 0) {
+        PUSH_NOSINK.fetch_add(1, Ordering::Relaxed);
+    }
     sinks.retain(|sink| {
         if sink.caps & cap == 0 {
             return true;
@@ -147,13 +172,19 @@ pub fn push(cap: u32, frame: &[u8]) {
             )
         };
         if sent == frame.len() as isize {
+            PUSH_SENT.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         let full = sent < 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
         if full {
+            // A dropped release note is not "carried by the next one": the next
+            // note describes a different frame. This is the counter that says
+            // whether a producer waiting on notes ever saw one.
+            PUSH_EAGAIN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        PUSH_DEAD.fetch_add(1, Ordering::Relaxed);
         if sink.fd != served {
             // SAFETY: the failed send proved the peer unusable, and this
             // registry holds the only claim on the descriptor.

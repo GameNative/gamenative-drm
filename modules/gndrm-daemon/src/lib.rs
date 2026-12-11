@@ -19,24 +19,29 @@ mod edid;
 pub mod foreign;
 pub mod frame_cap;
 mod objects;
+pub mod pace;
 #[doc(hidden)] // exposed for integration tests; not public API
 pub mod pod;
 mod props;
 pub mod pushes;
 pub mod scanout;
 pub mod server;
+pub mod usage;
 pub mod vblank;
 
 use std::collections::{HashSet, VecDeque};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use gndrm_uapi::drm::*;
 use gndrm_uapi::mode::*;
-use gndrm_uapi::wire::{errno, ScanoutLayout, SCANOUT_LAYOUT_ENV};
+use gndrm_uapi::wire::{
+    errno, scanout_pool_ahb_format, ScanoutLayout, SCANOUT_FORMAT_R10G10B10A2_UNORM,
+    SCANOUT_FORMAT_RGBA_8888, SCANOUT_LAYOUT_ENV,
+};
 
 pub use frame_cap::FrameCap;
 pub use objects::{CrtcState, Framebuffer, GemObject, PanelDesc, PlaneState, Stores};
@@ -107,12 +112,22 @@ const PRIMARY_FORMATS_RGBA_SDR: &[u32] =
 /// * the 10-bit entry cannot be appended to a flat list — that moves the SDR
 ///   path onto a 10-bit buffer too, which the presenter/pool describe as
 ///   the 8-bit layout. So the set is gated on [`hdr_output_enabled`].
-/// * only `XBGR2101010` is offered, never `XRGB2101010`. The pool's AHB is
-///   `R10G10B10A2_UNORM` (`RGBA_1010102`), whose channels are R-low/B-high;
+/// * only the R-low 10-bit fourccs are offered, never `XRGB2101010`. The pool's
+///   AHB is `R10G10B10A2_UNORM` (`RGBA_1010102`), whose channels are R-low/B-high;
 ///   gamescope's `XBGR2101010` (`xB:G:R`, R-low) matches it, while
 ///   `XRGB2101010` (`x:R:G:B`, B-low) is the opposite order and reaches the
 ///   panel with red and blue exchanged. Offering both would let gamescope pick
 ///   the mismatched one.
+/// * **both** R-low 10-bit fourccs are offered: `XBGR2101010` and
+///   `ABGR2101010`. They describe the same channel order and differ only in
+///   whether the top two bits are alpha or undefined, so either is a correct
+///   description of the pool's buffer — and a guest that presents a swapchain is
+///   entitled to pick its own name for it. vkd3d-proton does: it presents
+///   `VK_FORMAT_A2B10G10R10_UNORM_PACK32` as `ABGR2101010`, measured on The
+///   Witcher 3 under DX12 with HDR10 PQ. With only `XBGR2101010` advertised,
+///   that buffer had no entry on the plane, gamescope composited every frame,
+///   and the direct route never engaged despite a 10-bit guest buffer at the
+///   output's size — the one case where HDR and the route can coexist (§9.13.2).
 const PRIMARY_FORMATS_BGRA_HDR: &[u32] = &[
     DRM_FORMAT_XRGB8888,
     DRM_FORMAT_ARGB8888,
@@ -120,14 +135,16 @@ const PRIMARY_FORMATS_BGRA_HDR: &[u32] = &[
     DRM_FORMAT_ABGR8888,
     DRM_FORMAT_RGB565,
     DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_ABGR2101010,
 ];
-/// [`PRIMARY_FORMATS_RGBA_SDR`] plus `XBGR2101010`; see
+/// [`PRIMARY_FORMATS_RGBA_SDR`] plus the two R-low 10-bit fourccs; see
 /// [`PRIMARY_FORMATS_BGRA_HDR`].
 const PRIMARY_FORMATS_RGBA_HDR: &[u32] = &[
     DRM_FORMAT_XBGR8888,
     DRM_FORMAT_ABGR8888,
     DRM_FORMAT_RGB565,
     DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_ABGR2101010,
 ];
 
 /// Cached `GNDRM_LOG_DAEMON` verdict (see [`verbose_logging`]).
@@ -138,7 +155,20 @@ const VERBOSE_ON: u8 = 2;
 
 /// The primary plane's format list for the current session.
 fn primary_formats() -> &'static [u32] {
-    primary_formats_for(hdr_output_enabled(), scanout_layout())
+    primary_formats_for(ten_bit_scanout(), scanout_layout())
+}
+
+/// Whether this session scans out in 10 bits: the launcher asked for HDR **and**
+/// the allocator will produce the pool's 10-bit format.
+///
+/// The second half is not a formality. Offering `XBGR2101010` makes gamescope scan
+/// out in it unconditionally, so on a device whose allocator refuses
+/// `R10G10B10A2` every scan-out would be refused and the session would lose the
+/// plane for the whole run. Asking first keeps such a session in 8-bit SDR, which
+/// works.
+fn ten_bit_scanout() -> bool {
+    hdr_output_enabled()
+        && scanout_pool_verdict(SCANOUT_FORMAT_R10G10B10A2_UNORM) != Some(PoolVerdict::Unsupported)
 }
 
 /// Pure core of [`primary_formats`], so the HDR and layout branches are
@@ -212,6 +242,63 @@ pub fn select_scanout_layout(layout: ScanoutLayout) {
 pub fn reset_scanout_layout() {
     LAYOUT_SELECTED.store(LAYOUT_UNRESOLVED, Ordering::Relaxed);
     LAYOUT_GATE.store(LAYOUT_UNRESOLVED, Ordering::Relaxed);
+}
+
+/// What the pool measured for one `AHardwareBuffer` format.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PoolVerdict {
+    /// Allocated, and the length is a linear one (`w*h*4`, or row-padded from it).
+    Linear,
+    /// Allocated, and the length is outside every linear one — a compressed
+    /// (UBWC-class) layout, which carries an auxiliary metadata region.
+    Compressed,
+    /// The allocator will not produce this format with the pool's usage set at
+    /// all, so the plane must not offer it: every scan-out in it would fail.
+    Unsupported,
+}
+
+/// What the pool's allocations measured this session, per `AHardwareBuffer`
+/// format.
+///
+/// The plane's advertisement is otherwise a table in a `match` (see
+/// `modifiers_for`), and a table is a statement about the device it was measured
+/// on. `AHardwareBuffer_Desc` has no modifier field — the pool asks for a format
+/// and gralloc picks the layout — so a different gralloc can return the opposite
+/// answer for the same format, and the plane would then promise a layout the pool
+/// does not hold. `gndrm-android` therefore allocates one throwaway buffer per
+/// candidate format at the session's scan-out geometry, before the first client
+/// can read `IN_FORMATS`, and reports what came back.
+///
+/// Absent means nothing was measured (no probe, or the allocation failed for a
+/// reason that is not a refusal), in which case the compiled-in table is in
+/// charge.
+static POOL_LAYOUTS: Mutex<Vec<(u32, PoolVerdict)>> = Mutex::new(Vec::new());
+
+/// Record the pool verdicts measured at session start.
+pub fn select_scanout_pool_layouts(measured: &[(u32, PoolVerdict)]) {
+    let mut slot = POOL_LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+    slot.clear();
+    slot.extend_from_slice(measured);
+}
+
+/// Drop the measured verdicts at session start: a new session measures its own,
+/// and a verdict carried over would describe another session's device state.
+pub fn reset_scanout_pool_layouts() {
+    POOL_LAYOUTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// What `format` measured this session, or `None` when it was not probed.
+#[must_use]
+pub fn scanout_pool_verdict(format: u32) -> Option<PoolVerdict> {
+    POOL_LAYOUTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(f, _)| *f == format)
+        .map(|(_, verdict)| *verdict)
 }
 
 /// Whether the session asked for HDR output, so the plane may offer the 10-bit
@@ -487,6 +574,44 @@ pub trait Presenter: Send {
     fn publish_cursor(&mut self, cursor: &CursorUpdate, src_fd: Option<RawFd>) {
         let _ = (cursor, src_fd);
     }
+
+    /// Publish a buffer the guest presented directly, without a commit.
+    ///
+    /// The direct route's whole present: `ino` is a buffer the pool handed out,
+    /// `ticket` is the shim's id for this frame and is what the answering
+    /// [`gndrm_uapi::wire::BufferReleased`] carries, and `id` is the guest's
+    /// present id (0 when it chained none). `fence` is the acquire fence, and
+    /// ownership transfers: the implementation must close it or hand it to the
+    /// composer, never drop it.
+    ///
+    /// The default does the only safe thing a presenter without the tile can do —
+    /// closes the fence and presents nothing — which is also how a presenter
+    /// refuses.
+    fn publish_direct(&mut self, ino: u64, ticket: u64, id: u64, fence: Option<RawFd>) -> DirectPresent {
+        let _ = (ino, ticket, id);
+        if let Some(fd) = fence {
+            close_fd(fd);
+        }
+        DirectPresent::Refused
+    }
+}
+
+/// What a presenter did with a [`Presenter::publish_direct`] call.
+///
+/// Three outcomes, not two, because the shim's fallback depends on which: a frame
+/// the daemon *held* for the next latch point must not be committed to the
+/// compositor instead (that would defeat the route and show the frame twice),
+/// while a frame the daemon *refused* must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectPresent {
+    /// Put on the panel now.
+    Published,
+    /// Held for the next latch point, superseding whatever was pending. The shim
+    /// treats this as presented: the slot stays parked and the release note
+    /// arrives when the frame the daemon actually keeps is done with.
+    Queued,
+    /// Not this route's frame. The shim commits it to the compositor instead.
+    Refused,
 }
 
 /// What the cursor layer last showed: the plane state, the buffer's identity
@@ -535,6 +660,444 @@ impl Presenter for NullPresenter {
 }
 
 type ClockFn = Box<dyn Fn() -> (u32, u32) + Send + Sync>;
+
+/// How many consecutive commits may name a buffer the guest did not present
+/// before the direct route leaves for good.
+///
+/// One was too few. Gamescope alternates between scanning the guest's buffer out
+/// and committing its own output image, so a *single* composite commit ended the
+/// route for the whole session: measured on Nidhogg, `direct -> composited`
+/// arrived one frame after `composited -> direct`, and on a Mali device that same
+/// disengage is what turned the screen black (the composited path then had to
+/// copy a buffer whose length the kernel would not report).
+///
+/// Two is the smallest number that survives a 1:1 alternation, and it bounds the
+/// cost of being wrong to one frame: a session that really does composite every
+/// frame — a scaling filter, tone mapping — shows one unfiltered frame and then
+/// leaves, as it did before.
+pub const FOREIGN_COMMITS_TO_DISENGAGE: u32 = 2;
+
+/// The counter behind [`FOREIGN_COMMITS_TO_DISENGAGE`].
+///
+/// Kept out of the presenter so the rule is testable on a host, and so the number
+/// lives next to the route state it decides about.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ForeignStreak {
+    consecutive: u32,
+}
+
+impl ForeignStreak {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one commit. `guest` says whether its primary framebuffer was one the
+    /// guest presented — i.e. whether the route is still reproducing what
+    /// gamescope had on the plane. Returns whether the route should leave.
+    ///
+    /// True on every commit past the threshold, so a caller that failed to
+    /// disengage for some other reason retries on the next one rather than
+    /// silently staying.
+    pub fn observe(&mut self, guest: bool) -> bool {
+        if guest {
+            self.consecutive = 0;
+            return false;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.consecutive >= FOREIGN_COMMITS_TO_DISENGAGE
+    }
+
+    /// Commits since the last guest-presented one, for the log line.
+    #[must_use]
+    pub fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+}
+
+/// Which present route a session is on.
+///
+/// The direct route publishes the guest's own buffer from this process, without
+/// gamescope and without an atomic commit. It is *inferred*, never configured:
+/// a commit whose primary framebuffer resolves to a scan-out pool inode is
+/// gamescope scanning the guest's buffer out unmodified, which is the one
+/// configuration the direct route reproduces. Anything that makes gamescope
+/// composite — a look, a filter, HDR, rotation, a second window — produces a
+/// buffer the pool does not own, and the route never engages.
+///
+/// [`Route::Switching`] exists because the shim cannot switch instantly: it only
+/// stops committing after a `RouteNote` reaches it, and until it does the
+/// commits keep arriving. A design that went straight to `Direct` would compare
+/// each of those commits against `last_direct` — which the first
+/// `PresentRequest` has not set yet — and the rotating pool makes the very
+/// next commit name a different inode, so it would disengage itself two frames
+/// after engaging, every session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// gamescope composites (or scans out) and the daemon publishes its commit.
+    /// What every session starts on and what a session returns to.
+    Composited,
+    /// Engaged, waiting for the shim's first direct present. Every commit is
+    /// still published, whatever its inode: suppressing here would turn "the
+    /// shim never switched" into a black screen instead of a slow session.
+    Switching,
+    /// The shim presents directly. A commit naming the last direct inode is a
+    /// redundant re-commit and presents nothing; any other commit means the
+    /// compositor has something to show, and the session leaves for good.
+    Direct,
+}
+
+impl Route {
+    /// The [`gndrm_uapi::wire::RouteNote`] value for this route.
+    ///
+    /// `Switching` announces **direct**, and that is what makes the route
+    /// possible at all: the shim only sends a `PresentRequest` once it believes
+    /// the route is direct, and the daemon only promotes on receiving one. A
+    /// `Switching` that announced "composited" would leave both sides waiting
+    /// for the other — the shim committing forever, the daemon timing out every
+    /// session.
+    ///
+    /// The shim stopping its commits is the *point* of the announcement, not a
+    /// contradiction of `Switching` presenting them: whatever gamescope already
+    /// has queued still arrives and is still shown.
+    #[must_use]
+    fn wire(self) -> u32 {
+        match self {
+            Route::Direct | Route::Switching => gndrm_uapi::wire::ROUTE_DIRECT,
+            Route::Composited => gndrm_uapi::wire::ROUTE_COMPOSITED,
+        }
+    }
+
+    /// The name the log lines use.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Route::Composited => "composited",
+            Route::Switching => "switching",
+            Route::Direct => "direct",
+        }
+    }
+}
+
+/// How much time a session may spend in [`Route::Switching`] **while it is
+/// actually drawing** before the daemon gives up and returns to the composited
+/// route.
+///
+/// Sixty periods at a 120 Hz panel, the same order as the release watch's own
+/// bound. A failed switch costs those frames at today's behaviour and nothing
+/// worse; the deadline exists because a shim that never reads its notes would
+/// otherwise leave the session engaged forever with the compositor still
+/// painting, which looks like a route that does nothing.
+///
+/// **Drawn time, not wall time.** A commit tick charges this budget only for the
+/// gap since the previous tick, and a gap longer than
+/// [`ROUTE_TICK_MAX_NS`] charges nothing at all — see [`RouteState::timeout`] for
+/// why a wall-clock deadline is the wrong instrument here. Measured on the
+/// Retroid Pocket Nova: Dave the Diver engaged the route, stalled 2.8 s on its
+/// load screen, and the shim's first chance to read the note came one
+/// millisecond *after* a wall-clock deadline had already spent the session's one
+/// attempt (DESIGN §9.15.3).
+pub const ROUTE_SWITCH_MAX_NS: u64 = 500_000_000;
+
+/// The longest gap between two commit ticks that still counts as the guest
+/// drawing, in ns.
+///
+/// A longer gap is a stall — a load screen, a shader compile, a paused client,
+/// an alt-tab — and time spent in one is not charged against
+/// [`ROUTE_SWITCH_MAX_NS`]. The shim reads route notes on the frame path only
+/// (`poll_notes` is reached from the direct present, a starved acquire and the wl
+/// release callback), so a guest that is not producing frames cannot read a note
+/// and cannot be judged for not acting on it.
+///
+/// 100 ms is ten frames at 60 Hz and a 10 fps floor: a guest presenting slower
+/// than that is not "drawing slowly", it is loading.
+pub const ROUTE_TICK_MAX_NS: u64 = 100_000_000;
+
+/// How many commit refusals print before the ungated line goes quiet. The first
+/// few are the interesting ones (start-up ordering); after that the latch on the
+/// message is what makes a *new* refusal show up.
+const REJECT_LOG_FIRST: u64 = 8;
+
+/// The route a session is on, shared between the serve thread (which validates
+/// commits), the commit worker (which publishes) and the presenter (which infers
+/// the verdict, because that is where the pool lookup already happens).
+///
+/// Atomics, not a mutex: it is read on the publish path of every frame, and
+/// written a handful of times per session.
+pub struct RouteState {
+    route: AtomicU32,
+    /// Bumped on every change. The shim ignores a note whose `seq` it has already
+    /// seen, so a push that was reaped and re-sent cannot move the route back.
+    seq: AtomicU32,
+    /// The inode the direct route last published, 0 for none.
+    last_direct: AtomicU64,
+    /// How much *drawing* time [`Route::Switching`] has left, in
+    /// `CLOCK_MONOTONIC` ns; 0 when not switching.
+    switch_left_ns: AtomicU64,
+    /// The tick the budget was last charged at, in `CLOCK_MONOTONIC` ns. The gap
+    /// since this is what a commit charges, and a gap beyond
+    /// [`ROUTE_TICK_MAX_NS`] charges nothing and is treated as a stall.
+    switch_tick_ns: AtomicU64,
+    /// Whether this session has already left the route, or spent its one attempt
+    /// at it.
+    ///
+    /// The one-way rule lives here rather than in the callers because every
+    /// caller is on a per-frame path: without it, a session that disengaged
+    /// re-engages on the next qualifying commit and flaps between two writers,
+    /// and a session whose shim never switched re-engages every deadline,
+    /// pushing a note and logging a transition for the whole session while the
+    /// compositor paints throughout — a route that looks alive and does nothing.
+    spent: AtomicBool,
+}
+
+impl Default for RouteState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouteState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            route: AtomicU32::new(0),
+            seq: AtomicU32::new(0),
+            last_direct: AtomicU64::new(0),
+            switch_left_ns: AtomicU64::new(0),
+            switch_tick_ns: AtomicU64::new(0),
+            spent: AtomicBool::new(false),
+        }
+    }
+
+    /// The route now.
+    #[must_use]
+    pub fn route(&self) -> Route {
+        match self.route.load(Ordering::Relaxed) {
+            x if x == ROUTE_DIRECT_SLOT => Route::Direct,
+            x if x == ROUTE_SWITCHING_SLOT => Route::Switching,
+            _ => Route::Composited,
+        }
+    }
+
+    /// Whether the direct route is live.
+    #[must_use]
+    pub fn is_direct(&self) -> bool {
+        self.route() == Route::Direct
+    }
+
+    /// The inode the direct route last published, if any.
+    #[must_use]
+    pub fn last_direct(&self) -> Option<u64> {
+        match self.last_direct.load(Ordering::Relaxed) {
+            0 => None,
+            ino => Some(ino),
+        }
+    }
+
+    /// Whether a commit naming `ino` is a redundant re-commit of what the direct
+    /// route already put on the panel, and must therefore present nothing.
+    ///
+    /// Only true on [`Route::Direct`]: while switching, every commit is still
+    /// shown, because the shim may never arrive and the panel must not stop.
+    #[must_use]
+    pub fn suppresses(&self, ino: Option<u64>) -> bool {
+        if !self.is_direct() {
+            return false;
+        }
+        match (ino, self.last_direct()) {
+            (Some(ino), Some(last)) => ino == last,
+            _ => false,
+        }
+    }
+
+    /// Enter [`Route::Switching`] and arm the deadline. No-op unless the session
+    /// is on the composited route and has not spent its attempt: a session that
+    /// already left never returns.
+    ///
+    /// Returns whether it moved, so the caller can log the transition once.
+    pub fn engage(&self, now_ns: u64) -> bool {
+        if self.spent.load(Ordering::Acquire) {
+            return false;
+        }
+        let moved = self
+            .route
+            .compare_exchange(
+                ROUTE_COMPOSITED_SLOT,
+                ROUTE_SWITCHING_SLOT,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if moved {
+            self.switch_left_ns.store(ROUTE_SWITCH_MAX_NS, Ordering::Relaxed);
+            self.switch_tick_ns.store(now_ns, Ordering::Relaxed);
+            self.publish_note(Route::Switching);
+        }
+        moved
+    }
+
+    /// Charge one commit tick against a switch, and give up if the budget is out.
+    /// Returns the route it left, or `None` when nothing happened.
+    ///
+    /// `shim_waiting` is whether any subscriber declared `CAP_ROUTE_NOTE`, i.e.
+    /// whether there is a shim that could have acted. The deadline measures how
+    /// long the *shim* has had to act, so it does not run while there is nobody
+    /// to tell. At startup gamescope scans a pool buffer out before the guest's
+    /// ICD connects its scan-out channel — measured on device at 3.8 s — and a
+    /// deadline counted from the engage spends the session's one attempt before
+    /// the subscriber that could answer it exists. Nothing waits in the
+    /// meantime: `Switching` publishes every commit, so an unclaimed switch
+    /// behaves exactly like the composited route and the panel never stalls.
+    ///
+    /// **The tick charges drawn time, not wall time.** The shim reads route notes
+    /// only on the frame path — `poll_notes` is reached from the direct present
+    /// (which cannot run before promotion), a starved acquire, and the wl release
+    /// callback — so a guest that is not producing frames cannot read the note no
+    /// matter how willing it is. A gap longer than [`ROUTE_TICK_MAX_NS`] is
+    /// therefore a stall, and a stall charges nothing: the budget is a measure of
+    /// how long the shim has had a frame on which to act, not of how long ago the
+    /// note was written. Measured on the Retroid Pocket Nova (DESIGN §9.15.3):
+    /// Dave the Diver engaged at 24.472, stalled 2.8 s on its load screen, and the
+    /// shim read the note at 27.265 — one millisecond after a wall-clock deadline
+    /// had spent the attempt. Both notes then arrived in one read and `seq`
+    /// ordering kept the composited one.
+    ///
+    /// A guest that alternates long stalls with drawing still expires: only drawn
+    /// frames are charged, so [`ROUTE_SWITCH_MAX_NS`] of real drawing always ends
+    /// the switch. A guest permanently below the [`ROUTE_TICK_MAX_NS`] rate never
+    /// expires, which is the intended trade — such a guest is loading, `Switching`
+    /// publishes every commit exactly as `Composited` does, and the panel is never
+    /// held open by it.
+    pub fn timeout(&self, now_ns: u64, shim_waiting: bool) -> Option<Route> {
+        if self.route() != Route::Switching {
+            return None;
+        }
+        if !shim_waiting {
+            self.switch_left_ns.store(ROUTE_SWITCH_MAX_NS, Ordering::Relaxed);
+            self.switch_tick_ns.store(now_ns, Ordering::Relaxed);
+            return None;
+        }
+        // The gap since the previous tick, and this tick becomes the next one's
+        // reference whatever the answer: a stall must not be charged twice.
+        let last = self.switch_tick_ns.swap(now_ns, Ordering::Relaxed);
+        let gap = now_ns.saturating_sub(last);
+        if last == 0 || gap > ROUTE_TICK_MAX_NS {
+            // Nothing was drawn since the previous tick, so the shim had nothing
+            // to read a note on. Charge nothing.
+            return None;
+        }
+        let left = self.switch_left_ns.load(Ordering::Relaxed);
+        if left > gap {
+            self.switch_left_ns.store(left - gap, Ordering::Relaxed);
+            return None;
+        }
+        self.route
+            .store(ROUTE_COMPOSITED_SLOT, Ordering::Release);
+        self.switch_left_ns.store(0, Ordering::Relaxed);
+        self.switch_tick_ns.store(0, Ordering::Relaxed);
+        // Spend the attempt: a shim that never read one note will not read the
+        // next, and re-engaging every deadline would flap for the session.
+        self.spent.store(true, Ordering::Release);
+        self.publish_note(Route::Composited);
+        Some(Route::Switching)
+    }
+
+    /// Restart the deadline from `now_ns`, for a shim that has just been told
+    /// the route.
+    ///
+    /// A subscriber that arrives after the engage would otherwise inherit a
+    /// deadline that has already passed: `current_note` hands it the verdict and
+    /// the next commit abandons the switch, which is what the first device run
+    /// showed. The window belongs to the shim that has to act on it, so it starts
+    /// when the shim is told, and every late subscriber refreshes it.
+    pub fn rearm_switch(&self, now_ns: u64) {
+        if self.route() != Route::Switching {
+            return;
+        }
+        self.switch_left_ns.store(ROUTE_SWITCH_MAX_NS, Ordering::Relaxed);
+        self.switch_tick_ns.store(now_ns, Ordering::Relaxed);
+    }
+
+    /// The shim served its first direct present: the switch is complete.
+    ///
+    /// Returns whether it moved. A session already `Direct` keeps the new inode
+    /// (the pool rotates) without a second note.
+    pub fn promote(&self, ino: u64) -> bool {
+        self.last_direct.store(ino, Ordering::Relaxed);
+        let moved = self
+            .route
+            .compare_exchange(
+                ROUTE_SWITCHING_SLOT,
+                ROUTE_DIRECT_SLOT,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok();
+        if moved {
+            self.switch_left_ns.store(0, Ordering::Relaxed);
+            self.switch_tick_ns.store(0, Ordering::Relaxed);
+            self.publish_note(Route::Direct);
+        }
+        moved
+    }
+
+    /// Leave for good. One-way for the session: a session that needed the
+    /// compositor once will need it again, and flapping per frame would be worse
+    /// than either route alone.
+    pub fn disengage(&self) -> bool {
+        let moved = self
+            .route
+            .swap(ROUTE_COMPOSITED_SLOT, Ordering::AcqRel)
+            != ROUTE_COMPOSITED_SLOT;
+        self.spent.store(true, Ordering::Release);
+        self.switch_left_ns.store(0, Ordering::Relaxed);
+        self.switch_tick_ns.store(0, Ordering::Relaxed);
+        if moved {
+            self.publish_note(Route::Composited);
+        }
+        moved
+    }
+
+    /// Announce the route to every subscriber that declared
+    /// [`gndrm_uapi::wire::CAP_ROUTE_NOTE`].
+    fn publish_note(&self, route: Route) {
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        // A session's first note is 1: 0 is what `RouteNote::decode` refuses, so
+        // a zeroed buffer cannot be read as a verdict.
+        let seq = if seq == 0 { 1 } else { seq };
+        crate::pushes::push(
+            gndrm_uapi::wire::CAP_ROUTE_NOTE,
+            &gndrm_uapi::wire::RouteNote {
+                route: route.wire(),
+                seq,
+            }
+            .encode(),
+        );
+    }
+
+    /// The note describing the route in force now, for a connection that has
+    /// just declared [`gndrm_uapi::wire::CAP_ROUTE_NOTE`].
+    ///
+    /// A push reaches only the sinks registered when it was made, so a shim that
+    /// subscribes after the route moved (the usual case: the route is inferred
+    /// from gamescope's first scan-out commits, which happen before the guest
+    /// connects its scan-out channel) would otherwise wait for the next change
+    /// and never learn where it stands. `seq` is the next value a change will
+    /// take, so a note pushed after this one always sorts above it.
+    #[must_use]
+    pub fn current_note(&self) -> gndrm_uapi::wire::RouteNote {
+        gndrm_uapi::wire::RouteNote {
+            route: self.route().wire(),
+            seq: self.seq.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// `RouteState::route`'s encoding: an atomic cannot hold the enum directly.
+const ROUTE_COMPOSITED_SLOT: u32 = 0;
+const ROUTE_SWITCHING_SLOT: u32 = 1;
+const ROUTE_DIRECT_SLOT: u32 = 2;
+
 /// The event clock, shared between the [`Device`] and the commit worker, which
 /// re-stamps a page-flip event at emission (see [`commit_worker_loop`]); the
 /// indirection lets [`Device::set_clock`] (tests) reach the worker too.
@@ -600,6 +1163,29 @@ pub struct Device {
     /// never shown), so only a commit that changes it reaches the cursor layer.
     pub(crate) presented_cursor: Option<CursorKey>,
 
+    /// Which present route the session is on.
+    ///
+    /// Shared with the presenter, which is where the verdict is inferred (it
+    /// already resolves every committed buffer against the pool), and read by
+    /// the commit path to decide whether a commit still needs publishing.
+    ///
+    /// Defaults to a state nothing infers on, i.e. `Composited` forever: an app
+    /// that builds a control arm simply does not call
+    /// [`Device::set_route_state`], and no route can engage.
+    route: Arc<RouteState>,
+
+    /// Whether the "a re-commit was suppressed" probe has printed. One-shot: the
+    /// suppression is per frame on an uncapped session, and the interesting fact
+    /// is that it started.
+    route_logged_suppress: bool,
+
+    /// Whether the one-shot scan-out advertisement line has printed. It is the
+    /// only place the session states which pool format it is going to allocate
+    /// and which layouts it therefore advertises, and it is ungated on purpose:
+    /// no `GNDRM_LOG_*` from the container reaches the app process the daemon
+    /// runs in, so a gated line could not be turned on for a device pass at all.
+    advert_logged: bool,
+
     /// Which node type this connection impersonates. A card node carries the
     /// full KMS surface (gamescope); a render node carries only the
     /// rendering-capable ioctls (Xwayland's glamor/dri3/drm). Set once by the
@@ -658,6 +1244,12 @@ pub struct Device {
     /// guest, never the app process the daemon runs in, so a gated line cannot
     /// be turned on for a device pass at all. Serve thread only.
     always_logger: Option<LogFn>,
+    /// Commit refusals seen this session, and the last reason — the latch that
+    /// keeps the ungated refusal line readable (see [`Device::reject`]).
+    rejects: u64,
+    last_reject: Option<String>,
+    /// Framebuffers registered this session, for the ungated ADDFB2 record.
+    addfb_logged: u64,
     /// Optional sink for framebuffer geometries (`ADDFB2`); see
     /// [`Device::set_addfb_geometry`]. Called on the serve thread only.
     addfb_geometry: Option<AddFbGeometryFn>,
@@ -685,6 +1277,10 @@ pub struct Device {
     /// comparing against it logs every change, not just the rate policy's
     /// samples. Empty until the first commit.
     pub(crate) plane_census: String,
+    /// The `TEST_ONLY` verdict cache (see `commit.rs`): the digest of the last
+    /// accepted commit, so the test a client runs before the commit it is about
+    /// to make does not re-validate the same properties every frame.
+    pub(crate) test_cache: commit::TestCache,
 }
 
 impl Device {
@@ -703,6 +1299,15 @@ impl Device {
     pub fn new(panel: PanelDesc, presenter: Box<dyn Presenter>) -> Self {
         let mut stores = Stores::default();
         let mode = panel.modeinfo(mode_refresh_mhz());
+        // The three blobs below whose contents turn on the session's HDR intent
+        // are built with HDR **off** and rebuilt when a client reads them (see
+        // `refresh_session_blobs`). Construction is too early to ask: the app
+        // calls `nativeStart` from the SurfaceView's `surfaceCreated`, and the
+        // launcher sets `GNDRM_HDR` afterwards, just before it builds the
+        // gamescope command. `hdr_output_enabled` caches its verdict on first
+        // read, so asking here would freeze the previous session's value — and
+        // an SDR default is the value to be wrong with.
+        //
         // Infallible: a fresh store has the whole blob space free.
         let in_formats_blob = stores
             .alloc_blob()
@@ -711,7 +1316,10 @@ impl Device {
             in_formats_blob,
             Blob {
                 id: in_formats_blob,
-                data: in_formats_blob_data(primary_formats(), primary_scanout_modifiers()),
+                data: in_formats_blob_data(
+                    primary_formats_for(false, scanout_layout()),
+                    modifiers_for(scanout_pool_ahb_format(scanout_layout(), false)),
+                ),
             },
         );
         let cursor_in_formats_blob = stores
@@ -724,15 +1332,16 @@ impl Device {
                 data: in_formats_blob_data(CURSOR_FORMATS, &[DRM_FORMAT_MOD_LINEAR]),
             },
         );
-        // The EDID tells gamescope whether this display is HDR10. Built once
-        // per session from the capability the launcher passes in, so an SDR
-        // panel gets no HDR static metadata block and gamescope stays in SDR.
+        // The EDID tells gamescope whether this display is HDR10, from the
+        // capability the launcher passes in: an SDR panel gets no HDR static
+        // metadata block and gamescope stays in SDR. SDR here for the reason
+        // above; `refresh_session_blobs` fills in the real capability.
         let edid_blob = stores.alloc_blob().expect("edid blob id");
         stores.blobs.insert(
             edid_blob,
             Blob {
                 id: edid_blob,
-                data: edid::build(hdr_output_capability(), &mode, &panel),
+                data: edid::build(None, &mode, &panel),
             },
         );
         let (commit_tx, commit_rx) = mpsc::channel();
@@ -770,6 +1379,9 @@ impl Device {
             cap_writeback: false,
             cap_cursor_layer: false,
             presented_cursor: None,
+            route: Arc::new(RouteState::new()),
+            route_logged_suppress: false,
+            advert_logged: false,
             node_kind: NODE_KIND_CARD,
             conn_crtc_id: 0,
             conn_colorspace: DRM_MODE_COLORIMETRY_DEFAULT,
@@ -790,6 +1402,9 @@ impl Device {
             worker,
             logger,
             always_logger: None,
+            rejects: 0,
+            last_reject: None,
+            addfb_logged: 0,
             addfb_geometry: None,
             emulated_fences: HashSet::new(),
             seen_ioctls: Vec::new(),
@@ -800,7 +1415,14 @@ impl Device {
             logged_commit_state: None,
             commit_count: 0,
             plane_census: String::new(),
+            test_cache: commit::TestCache::new(),
         }
+    }
+
+    /// What the `TEST_ONLY` cache has answered this session, as `(hits, misses)`.
+    #[must_use]
+    pub fn test_cache_counts(&self) -> (u64, u64) {
+        self.test_cache.counts()
     }
 
     /// Install a diagnostics logger (rejections only; see commit.rs).
@@ -817,6 +1439,24 @@ impl Device {
         self.always_logger = Some(logger);
     }
 
+    /// Share the session's route state with the presenter that infers it.
+    ///
+    /// The app creates one [`RouteState`], gives it to the presenter (which sees
+    /// the pool lookup and therefore the verdict) and to this device (which
+    /// decides whether a commit still needs publishing). An app that does not
+    /// call this gets the device's own private state, which nothing ever moves
+    /// off `Composited` — that is the control arm, and it needs no other
+    /// mechanism.
+    pub fn set_route_state(&mut self, route: Arc<RouteState>) {
+        self.route = route;
+    }
+
+    /// The session's route state.
+    #[must_use]
+    pub fn route_state(&self) -> Arc<RouteState> {
+        Arc::clone(&self.route)
+    }
+
     /// Emit the commit probe through the ungated sink, if one is installed.
     ///
     /// `msg` is a thunk so the message is built only at the probe's own rate
@@ -824,6 +1464,30 @@ impl Device {
     pub(crate) fn always_log(&self, msg: impl FnOnce() -> String) {
         if let Some(log) = &self.always_logger {
             log(&msg());
+        }
+    }
+
+    /// Record a commit refusal where a device pass can see it.
+    ///
+    /// `validate_commit`'s reasons went only to the gated diagnostic sink, which
+    /// this process can never switch on: the daemon runs inside
+    /// `app.gamenative`, where the container's `GNDRM_LOG_DAEMON` does not
+    /// reach. A refused `TEST_ONLY` is exactly what makes gamescope drop the
+    /// plane and composite instead, so the single most important event in the
+    /// direct route's life left **no trace at all** — a session that cannot scan
+    /// out looked identical to one gamescope never asked to.
+    ///
+    /// Latched on the message: a refusal that repeats every frame prints once,
+    /// and a different refusal prints immediately.
+    pub(crate) fn reject(&mut self, msg: impl FnOnce() -> String) {
+        let text = msg();
+        self.rejects = self.rejects.wrapping_add(1);
+        let n = self.rejects;
+        if n <= REJECT_LOG_FIRST || self.last_reject.as_deref() != Some(text.as_str()) {
+            self.last_reject = Some(text.clone());
+            if let Some(log) = &self.always_logger {
+                log(&format!("atomic: refused (#{n} this session) {text}"));
+            }
         }
     }
 
@@ -946,6 +1610,8 @@ impl Device {
 
     pub(crate) fn set_conn_crtc(&mut self, crtc: u32) {
         self.conn_crtc_id = crtc;
+        // The connector's routing is part of every verdict formed against it.
+        self.test_cache.invalidate();
     }
 
     pub(crate) fn set_conn_colorspace(&mut self, value: u64) {
@@ -973,6 +1639,9 @@ impl Device {
 
     pub(crate) fn set_crtc_mode(&mut self, blob_id: u32) {
         self.crtc.mode_id = blob_id;
+        // A mode change re-scales every plane's limits and the connector's
+        // timings, so no verdict formed against the old mode survives it.
+        self.test_cache.invalidate();
     }
 
     /// Apply one property to plane `idx` (0 = primary, 1 = cursor).
@@ -1179,7 +1848,7 @@ impl Device {
             // without a spurious error.
             DRM_CAP_SYNCOBJ_TIMELINE => 0,
             // Explicit modifiers accepted (LINEAR, and the presenter's own
-            // compressed layout; see IN_FORMATS and `primary_scanout_modifiers`).
+            // compressed layout; see IN_FORMATS and `modifiers_for`).
             DRM_CAP_ADDFB2_MODIFIERS => 1,
             // Not supported, and a kernel reports that as value 0 with success
             // rather than as an error. gamescope queries this at init and logs
@@ -1223,6 +1892,9 @@ impl Device {
             }
             _ => return DispatchResult::err(errno::EINVAL),
         }
+        // A capability decides which checks run at all (`cap_cursor_layer`
+        // changes the cursor limit), so it invalidates every verdict.
+        self.test_cache.invalidate();
         DispatchResult::ok(Vec::new())
     }
 
@@ -1599,10 +2271,70 @@ impl Device {
         DispatchResult::ok(body)
     }
 
+    /// Rebuild the blobs whose contents depend on the session's HDR intent.
+    ///
+    /// Called when a client asks for one of them, which is the first moment the
+    /// answer is known to be final: the reader is gamescope, inside the guest,
+    /// and the guest forks after the launcher has set `GNDRM_HDR`. [`Device::new`]
+    /// cannot make the call for the ordering reason recorded there.
+    ///
+    /// Cheap and idempotent — a few hundred bytes, and once
+    /// [`hdr_output_enabled`] has resolved every later call produces the same
+    /// bytes. The cursor plane's blob is not touched: nothing about it is
+    /// session-dependent.
+    ///
+    /// The first call also prints the one-shot scan-out line: the pool format
+    /// this session will allocate, the HDR intent that chose it and the layouts
+    /// the plane therefore advertises. It is ungated because it is the line a
+    /// device pass needs — see [`Device::set_always_logger`].
+    fn refresh_session_blobs(&mut self) {
+        // `ten_bit_scanout`, not `hdr_output_enabled`: a session whose allocator
+        // cannot produce the 10-bit pool format stays in SDR whatever the
+        // launcher asked for, and the EDID must not tell gamescope otherwise.
+        let hdr = ten_bit_scanout();
+        let layout = scanout_layout();
+        let ahb_format = scanout_pool_ahb_format(layout, hdr);
+        let formats = primary_formats_for(hdr, layout);
+        let modifiers = modifiers_for(ahb_format);
+
+        let in_formats_blob = self.in_formats_blob;
+        if let Some(blob) = self.stores.blobs.get_mut(&in_formats_blob) {
+            blob.data = in_formats_blob_data(formats, modifiers);
+        }
+        let mode = self.panel.modeinfo(mode_refresh_mhz());
+        let capability = if hdr { hdr_output_capability() } else { None };
+        let edid = edid::build(capability, &mode, &self.panel);
+        let edid_blob = self.edid_blob;
+        if let Some(blob) = self.stores.blobs.get_mut(&edid_blob) {
+            blob.data = edid;
+        }
+
+        if !self.advert_logged {
+            self.advert_logged = true;
+            let advertised = modifier_names(modifiers);
+            let measured = measured_name(scanout_pool_verdict(ahb_format));
+            self.always_log(|| {
+                format!(
+                    "{}",
+                    format_args!(
+                        "gndrm-daemon: scan-out layout={} ahb={ahb_format} hdr={} formats={} vendor={} measured={measured} advertised=[{advertised}]",
+                        layout.as_env_value(),
+                        u8::from(hdr),
+                        formats.len(),
+                        modifier_family().name(),
+                    )
+                )
+            });
+        }
+    }
+
     fn ioctl_get_blob(&mut self, payload: &[u8]) -> DispatchResult {
         let Some(mut g) = pod_read::<DrmModeGetBlob>(payload) else {
             return DispatchResult::err(errno::EINVAL);
         };
+        if g.blob_id == self.in_formats_blob || g.blob_id == self.edid_blob {
+            self.refresh_session_blobs();
+        }
         let Some(blob) = self.stores.blobs.get(&g.blob_id) else {
             return DispatchResult::err(errno::ENOENT);
         };
@@ -1942,7 +2674,7 @@ impl Device {
         }
         // Modifiers are recorded, not gated on: gamescope scans out the client
         // dma-bufs directly, and a compressed (UBWC) slot is one of them. The
-        // primary plane advertises LINEAR and, since `primary_scanout_modifiers`,
+        // primary plane advertises LINEAR and, since `modifiers_for`,
         // the compressed layout too — but a framebuffer registered with any
         // modifier is still a buffer the presenter can publish, so nothing is
         // refused for its modifier alone. Refusing here is what once kept the
@@ -2003,8 +2735,40 @@ impl Device {
                 pitches: cmd.pitches,
                 offsets: cmd.offsets,
                 modifier: cmd.modifier,
+                ino: self
+                    .stores
+                    .gems
+                    .get(&cmd.handles[0])
+                    .map_or(0, |gem| gem.ino),
             },
         );
+        // A new framebuffer can be one no verdict has ever seen — and the
+        // cursor limit and the publishability rule both read this table.
+        self.test_cache.invalidate();
+        // UNGATED, first N: every framebuffer the client registers, with the
+        // dma-buf inode it was built from.
+        //
+        // This is the join the scan-out question needs. A commit is validated
+        // against an fb id, a refusal names that id, and the presenter's probe
+        // names the inodes the *guest* presented — but nothing tied the two
+        // together, so "which 1280x720 buffer is gamescope trying to scan out"
+        // could not be asked at all. With this line the id in a refusal resolves
+        // to a geometry, a modifier and an inode, and that inode can be compared
+        // against the guest's set directly.
+        //
+        // Bounded: a session registers a handful (motion vectors, cursor, two
+        // outputs per rotation slot), so the first 24 are the whole story.
+        if self.addfb_logged < 24 {
+            self.addfb_logged = self.addfb_logged.wrapping_add(1);
+            let fb = self.stores.fbs[&id].clone();
+            let n = self.addfb_logged;
+            self.always_log(|| {
+                format!(
+                    "atomic: ADDFB2 #{n} fb={} {}x{} format={:#x} flags={:#x} mods={:#x} ino={}",
+                    fb.id, fb.width, fb.height, fb.pixel_format, fb.flags, fb.modifier[0], fb.ino
+                )
+            });
+        }
         // Teach the presentation layer this geometry, so a length-only scan-out
         // request of the same pixel size resolves to it. Only a 32-bpp
         // framebuffer is a buffer of the pixel size the pool serves; the pool's
@@ -2395,26 +3159,204 @@ fn in_formats_blob_data(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
     data
 }
 
-/// The modifiers the primary plane advertises.
+/// The modifiers the primary plane advertises for `ahb_format`.
 ///
-/// `LINEAR` alone is what this used to say, and it was a promise the presenter
-/// did not keep: `ioctl_addfb2` accepts a framebuffer carrying a modifier the
-/// plane did not advertise, and that path exists precisely so gamescope can scan
-/// a compressed client dma-buf out directly. Advertising only `LINEAR` made
-/// libliftoff refuse that same buffer at plane assignment, so the design intent
-/// and the plane's own declaration disagreed and the composite path won.
+/// **Derived from what the pool can actually allocate, and keyed on the key
+/// gralloc decides with — not on a switch.** The pool allocates through
+/// `AHardwareBuffer_allocate` with a fixed usage set, so the layout gralloc
+/// produces is chosen from `(format, usage)`, and `AHardwareBuffer_Desc` carries
+/// **no modifier field at all**: the pool cannot ask for a layout, it can only
+/// ask for a format. Measured on Odin 3 (Adreno, API 35) with
+/// `tools/check-ahb-layout.c`, both geometries the product runs:
 ///
-/// Read once at init, when the blobs are created. `GNDRM_SCANOUT_LINEAR_ONLY=1`
-/// restores the old single-modifier blob, which is the escape hatch if a
-/// compressed buffer reaches the presenter that it cannot actually publish.
-fn primary_scanout_modifiers() -> &'static [u64] {
+/// ```text
+/// AHB format              fd0 size     tight       verdict
+/// 5  B8G8R8A8             8 294 400    8 294 400   linear
+/// 43 R10G10B10A2 (HDR)    8 294 400    8 294 400   linear
+/// 1  R8G8B8A8             8 355 840    8 294 400   +61 440 aux bytes
+/// ```
+///
+/// So the advertisement follows the format: `LINEAR` alone steers a client to
+/// allocate exactly the buffer the pool can own, which is what the direct route
+/// needs, and advertising a compressed layout the pool cannot produce is what
+/// made the route unreachable (§9.6.1).
+///
+/// **The earlier version of this keyed on the session *layout*, which was a step
+/// removed from that table and wrong for HDR.** `layout` decides the format only
+/// while HDR is off; with HDR on the pool allocates `R10G10B10A2` for either
+/// layout, so an HDR `rgba` session advertised `LINEAR + QCOM_COMPRESSED` for a
+/// buffer that is measured tight linear. Keying on the format makes the rule
+/// state what it is actually a statement about, and the HDR case falls out of it
+/// instead of needing its own branch.
+///
+/// A format that is not in the table — a device we have not measured, or one
+/// whose gralloc chooses differently — gets `LINEAR` alone. That is the safe
+/// direction: a client then allocates a tight linear buffer, and if the pool
+/// turns out to hold something else, `serves_len` refuses the request and the
+/// session degrades to compositing rather than showing wrong pixels.
+fn modifiers_for(ahb_format: u32) -> &'static [u64] {
+    modifiers_for_with(ahb_format, compressed_scanout_enabled())
+}
+
+/// Whether the compressed arm is enabled for this session (`GNDRM_SCANOUT_COMPRESSED=1`).
+///
+/// **Off by default, and that is a measurement rather than caution.** With the arm on, a
+/// session whose pool measured format 1 compressed reached the daemon with
+/// `guest_inos=0[]` on every commit and the direct route never engaged, while the same
+/// build at `layout=bgra` carried `direct=5511/5516` with `fallback=0`. The compression
+/// mechanism itself works — the pool keeps the UBWC allocation, the plane advertises
+/// `[linear ubwc]`, the guest's slots import as `AHardwareBuffer`s and the picture is
+/// correct at 60 fps — but the route that carries every frame does not survive it, and a
+/// scan-out buffer the panel has to composite is a worse trade than an uncompressed one it
+/// can scan out. So the arm exists, is measurable, and is not what ships.
+///
+/// Read per call rather than cached: this is consulted when the `IN_FORMATS` blob is built
+/// and when the pool allocates, neither of which is on the per-frame path.
+fn compressed_scanout_enabled() -> bool {
+    std::env::var_os("GNDRM_SCANOUT_COMPRESSED").is_some_and(|v| v == "1")
+}
+
+/// [`modifiers_for`] with the compressed arm's enablement supplied.
+fn modifiers_for_with(ahb_format: u32, compressed_allowed: bool) -> &'static [u64] {
     static LINEAR_ONLY: [u64; 1] = [DRM_FORMAT_MOD_LINEAR];
     static LINEAR_AND_UBWC: [u64; 2] = [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED];
-    if std::env::var_os("GNDRM_SCANOUT_LINEAR_ONLY").is_some_and(|v| v == "1") {
-        &LINEAR_ONLY
-    } else {
-        &LINEAR_AND_UBWC
+    // Two gates, and both have to hold before a compressed modifier is named.
+    //
+    // **The measurement.** "Measured tight" is always safe to act on — LINEAR
+    // alone is precisely what a tight buffer is, and it is the answer that lets a
+    // client allocate a buffer the pool can own. "Measured compressed" only says
+    // the pool holds *some* compressed layout; it does not say whose.
+    //
+    // **The vendor.** A compressed modifier is a vendor's exact mode word, not a
+    // family name, so the measurement cannot supply it: `AHardwareBuffer_Desc`
+    // carries no modifier and no Android API reports one back. This stack can
+    // name exactly one family — Qualcomm's UBWC — and only on a Qualcomm SoC is
+    // that the family in use. On anything else the plane keeps LINEAR alone, and
+    // the pool is made to allocate linearly (see `advertises_compressed`), which
+    // is the honest pair: a linear buffer and a linear promise.
+    if scanout_pool_verdict(ahb_format) == Some(PoolVerdict::Linear) {
+        return &LINEAR_ONLY;
     }
+    match ahb_format {
+        SCANOUT_FORMAT_RGBA_8888
+            if compressed_allowed && modifier_family() == ModifierFamily::Qualcomm =>
+        {
+            &LINEAR_AND_UBWC
+        }
+        _ => &LINEAR_ONLY,
+    }
+}
+
+/// Whether the plane promises a compressed layout for `ahb_format` this session.
+///
+/// This is the pool's licence to keep what gralloc hands it: a pool buffer may
+/// stay compressed only when the plane has said so, because the plane's promise
+/// and the pool's contents are the same fact from two sides. Where the answer is
+/// false the pool forces a linear allocation, exactly as it did before there was
+/// a compressed arm at all.
+#[must_use]
+pub fn advertises_compressed(ahb_format: u32) -> bool {
+    modifiers_for(ahb_format).len() > 1
+}
+
+/// The SoC family whose compressed layout this stack can name.
+///
+/// Defaults to [`ModifierFamily::Other`], which names nothing and forces the pool
+/// linear: a family we cannot name is a layout we cannot promise. `gndrm-android`
+/// sets it from the device's own properties at session start, beside the SDK
+/// level and render engine the layout rule reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierFamily {
+    /// Qualcomm, whose `DRM_FORMAT_MOD_QCOM_COMPRESSED` (UBWC) this stack knows.
+    Qualcomm,
+    /// Every other SoC: Arm's AFBC, Samsung's SBWC, MediaTek's tiles. Their
+    /// layouts exist and gralloc will still produce them; what is missing is a
+    /// *name* — an AFBC modifier is a 13-bit block-size-and-feature word that no
+    /// API reports — so the plane cannot promise one and the pool does not keep
+    /// one. The buffers themselves are still handled correctly, because the ICD
+    /// imports them as `AHardwareBuffer`s and lets the driver decide the layout;
+    /// naming is what is unnecessary there, not support.
+    Other,
+}
+
+impl ModifierFamily {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Qualcomm => "qualcomm",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The family from the device's `ro.hardware` and `ro.board.platform`.
+///
+/// Only the Qualcomm answer matters: everything else — including a device that
+/// reports neither property — takes the conservative branch, so a new SoC family
+/// needs no entry here to be safe. `qcom` is `ro.hardware` on every Qualcomm
+/// Android build; `ro.board.platform` is the SoC codename (`sun`, `kalama`, …)
+/// and is matched too because a few builds carry the vendor only there.
+#[must_use]
+pub fn modifier_family_from_props(hardware: &str, platform: &str) -> ModifierFamily {
+    let qcom = |s: &str| s.eq_ignore_ascii_case("qcom") || s.starts_with("msm") || s.starts_with("sm");
+    if qcom(hardware) || qcom(platform) {
+        return ModifierFamily::Qualcomm;
+    }
+    // `ro.board.platform` on Qualcomm devices is the SoC codename rather than a
+    // vendor string, and the codenames do not follow the `sm` prefix (`sun` is
+    // SM8750). `ro.hardware` is authoritative when present; when it is not, the
+    // caller passes an empty string and we stay conservative.
+    ModifierFamily::Other
+}
+
+static MODIFIER_FAMILY: Mutex<ModifierFamily> = Mutex::new(ModifierFamily::Other);
+
+/// Record the device's SoC family for this session.
+pub fn select_modifier_family(family: ModifierFamily) {
+    *MODIFIER_FAMILY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = family;
+}
+
+/// Drop the recorded family; the next session reads its own device's.
+pub fn reset_modifier_family() {
+    select_modifier_family(ModifierFamily::Other);
+}
+
+/// The family recorded for this session.
+#[must_use]
+pub fn modifier_family() -> ModifierFamily {
+    *MODIFIER_FAMILY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The measured verdict by name, for the scan-out line.
+fn measured_name(measured: Option<PoolVerdict>) -> &'static str {
+    match measured {
+        Some(PoolVerdict::Linear) => "linear",
+        Some(PoolVerdict::Compressed) => "compressed",
+        Some(PoolVerdict::Unsupported) => "unsupported",
+        None => "unprobed",
+    }
+}
+
+/// The advertised modifier list by name, for the one scan-out line. An
+/// unrecognised modifier prints as its number rather than as a name we made up:
+/// the line's job is to report what the plane promised, not to interpret it.
+fn modifier_names(modifiers: &[u64]) -> String {
+    let mut out = String::new();
+    for (i, m) in modifiers.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        match *m {
+            DRM_FORMAT_MOD_LINEAR => out.push_str("linear"),
+            DRM_FORMAT_MOD_QCOM_COMPRESSED => out.push_str("ubwc"),
+            other => out.push_str(&format!("{other:#x}")),
+        }
+    }
+    out
 }
 
 /// Bits-per-pixel for the formats we accept (single-plane only in phase 1).
@@ -2605,22 +3547,401 @@ mod tests {
         Device::new(PanelDesc::default(), Box::<NullPresenter>::default())
     }
 
-    /// The HDR flag gates exactly the 10-bit fourcc, keeping each layout's
-    /// first format and its SDR set untouched.
+    /// The HDR flag gates exactly the R-low 10-bit fourccs, keeping each
+    /// layout's first format and its SDR set untouched.
     #[test]
     fn primary_formats_are_hdr_gated() {
         for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
             let sdr = primary_formats_for(false, layout);
             assert!(!sdr.contains(&DRM_FORMAT_XRGB2101010));
+            assert!(
+                !sdr.contains(&DRM_FORMAT_ABGR2101010),
+                "no 10-bit format may appear in an SDR session"
+            );
             let hdr = primary_formats_for(true, layout);
-            assert_eq!(hdr.len(), sdr.len() + 1);
-            assert!(hdr.contains(&DRM_FORMAT_XBGR2101010));
+            // The SDR set is a prefix: enabling HDR only appends.
+            assert_eq!(&hdr[..sdr.len()], sdr);
+            // Both R-low 10-bit fourccs, and nothing else, are appended: the
+            // pool's buffer is R-low, and a guest may name it either way.
+            assert_eq!(
+                &hdr[sdr.len()..],
+                &[DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010]
+            );
             // XRGB2101010 is deliberately absent: its channel order does not
             // match the R10G10B10A2 pool layout, and gamescope would prefer it.
             assert!(!hdr.contains(&DRM_FORMAT_XRGB2101010));
-            // The SDR set is a prefix: enabling HDR only appends.
-            assert_eq!(&hdr[..sdr.len()], sdr);
         }
+    }
+
+    /// The plane advertises `LINEAR` alone exactly when the pool allocates a tight
+    /// linear buffer — measured to be the `bgra` layout, and only it
+    /// (`tools/check-ahb-layout.c`). Advertising a compressed layout the pool
+    /// cannot produce is what left the direct route unreachable (§9.6.1), so this
+    /// pairing is the invariant, not an implementation detail.
+    #[test]
+    fn the_advertised_modifiers_follow_what_the_pool_allocates() {
+        use gndrm_uapi::wire::{SCANOUT_FORMAT_BGRA_8888, SCANOUT_FORMAT_R10G10B10A2_UNORM};
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_scanout_pool_layouts();
+        // On the device these answers were measured on — a Qualcomm SoC — the
+        // compressed arm is nameable. The family is a separate gate and has its
+        // own test below.
+        select_modifier_family(ModifierFamily::Qualcomm);
+
+        // Measured with tools/check-ahb-layout.c at the pool's own usage set: a
+        // BGRA and a 10-bit buffer come back tight linear, an RGBA one carries
+        // 61 440 auxiliary bytes at 1080p. The plane may promise only what
+        // gralloc actually hands the pool, and it is keyed the way gralloc
+        // decides — on the format, not on the channel order or the HDR flag.
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_BGRA_8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "a BGRA pool buffer is tight linear, so that is all the plane may promise"
+        );
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_R10G10B10A2_UNORM),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an HDR pool buffer is tight linear whatever the session layout is"
+        );
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "an RGBA pool buffer carries auxiliary bytes, so a LINEAR-only \
+             advertisement would be a different length than the pool serves"
+        );
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "the compressed arm is opt-in; the default session forces the pool linear"
+        );
+        // A format nobody has measured gets the conservative answer: LINEAR
+        // alone. If the pool turns out to hold something else the request is
+        // refused, which costs the route but never shows a wrong picture.
+        assert_eq!(modifiers_for(2), [DRM_FORMAT_MOD_LINEAR]);
+        // Every arm keeps LINEAR: it is the one modifier the pool can always
+        // produce, and the one a client has to pick for the pool to own the
+        // buffer at all.
+        for format in [
+            SCANOUT_FORMAT_BGRA_8888,
+            SCANOUT_FORMAT_RGBA_8888,
+            SCANOUT_FORMAT_R10G10B10A2_UNORM,
+        ] {
+            assert!(modifiers_for(format).contains(&DRM_FORMAT_MOD_LINEAR));
+        }
+        reset_modifier_family();
+    }
+
+    /// The measurement says the pool holds *a* compressed layout; only the
+    /// vendor says whose. The plane names a compressed modifier on a Qualcomm
+    /// SoC and on nothing else, and `advertises_compressed` is what makes the
+    /// pool keep the buffer instead of forcing a linear one — so the two answers
+    /// have to move together or the plane promises a layout the pool does not
+    /// hold.
+    #[test]
+    fn a_compressed_modifier_is_named_only_on_the_vendor_that_owns_it() {
+        use gndrm_uapi::wire::SCANOUT_FORMAT_RGBA_8888;
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_scanout_pool_layouts();
+        // Measured compressed, which is the interesting arm: the pool would hand
+        // out an RGBA buffer with 61 440 auxiliary bytes at 1080p.
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Compressed)]);
+
+        select_modifier_family(ModifierFamily::Qualcomm);
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "UBWC is the layout a Qualcomm gralloc produces, so naming it is honest"
+        );
+        // The arm is off unless asked for: on this device the route did not survive it.
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, false),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an arm whose cost is the direct route is not one that ships by default"
+        );
+
+        // The same measurement on another SoC: the layout is just as compressed,
+        // but its modifier is a vendor word this stack cannot write down, so the
+        // plane keeps LINEAR alone and the pool is made to allocate linearly.
+        select_modifier_family(ModifierFamily::Other);
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an unnamed family is a promised layout we would be guessing at"
+        );
+
+        // A tight measurement narrows whichever family is in force.
+        select_modifier_family(ModifierFamily::Qualcomm);
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Linear)]);
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR]
+        );
+
+        reset_scanout_pool_layouts();
+        reset_modifier_family();
+    }
+
+    /// `ro.hardware` is the authoritative vendor string and `ro.board.platform`
+    /// the SoC codename; only Qualcomm is recognised, and everything else —
+    /// including a device that reports neither — takes the conservative branch,
+    /// so a new SoC family needs no entry to be safe.
+    #[test]
+    fn the_soc_family_is_recognised_from_its_own_properties() {
+        use ModifierFamily::{Other, Qualcomm};
+        let cases = [
+            ("qcom", "sun", Qualcomm),
+            ("qcom", "", Qualcomm),
+            ("", "msm8996", Qualcomm),
+            ("", "sm8750", Qualcomm),
+            ("qcom", "kalama", Qualcomm),
+            // A codename is not a vendor string: `sun` is SM8750 and would be
+            // `Other` on its own, which is why `ro.hardware` is read first.
+            ("", "sun", Other),
+            ("exynos", "exynos990", Other),
+            ("mt6877", "mt6877", Other),
+            ("", "", Other),
+            ("QCOM", "SUN", Qualcomm),
+        ];
+        for (hardware, platform, want) in cases {
+            assert_eq!(
+                modifier_family_from_props(hardware, platform),
+                want,
+                "ro.hardware={hardware:?} ro.board.platform={platform:?}"
+            );
+        }
+    }
+
+    /// The pool's format — and therefore the plane's advertisement — follows the
+    /// session's HDR intent, not only the layout.
+    ///
+    /// This is the bug the layout key had: an HDR `rgba` session allocates
+    /// format 43, which is measured tight linear, but the layout said `rgba` and
+    /// the plane advertised `QCOM_COMPRESSED` for it.
+    #[test]
+    fn the_pool_format_follows_hdr_not_just_the_layout() {
+        use gndrm_uapi::wire::SCANOUT_FORMAT_R10G10B10A2_UNORM;
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_scanout_pool_layouts();
+
+        for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
+            assert_eq!(
+                scanout_pool_ahb_format(layout, true),
+                SCANOUT_FORMAT_R10G10B10A2_UNORM,
+                "HDR scans out in 10 bits whichever channel order the pool uses"
+            );
+        }
+        assert_eq!(
+            scanout_pool_ahb_format(ScanoutLayout::Rgba8888, false),
+            SCANOUT_FORMAT_RGBA_8888
+        );
+        assert_eq!(
+            modifiers_for(scanout_pool_ahb_format(ScanoutLayout::Rgba8888, true)),
+            [DRM_FORMAT_MOD_LINEAR],
+            "an HDR rgba session's pool allocates format 43, which is tight \
+             linear: keying on the layout advertised UBWC for it"
+        );
+    }
+
+    /// A measurement can narrow the table to LINEAR, and cannot widen it.
+    ///
+    /// Narrowing is the whole point: "the pool came back tight" is a fact about
+    /// this device, and LINEAR alone is exactly what a tight buffer is. Widening
+    /// is deliberately not attempted — the only compressed modifier this stack can
+    /// name is Qualcomm's, so a device that compresses in some other vendor's
+    /// layout proves the table wrong without saying what to write instead. That
+    /// is what the family gate below is: a measurement may not *widen* past
+    /// LINEAR on a device whose compressed modifier this stack cannot write down.
+    #[test]
+    fn a_tight_measurement_narrows_the_advertisement_to_linear() {
+        use gndrm_uapi::wire::SCANOUT_FORMAT_BGRA_8888;
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        select_modifier_family(ModifierFamily::Qualcomm);
+
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Compressed)]);
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "measured compressed leaves the table standing: it is the only \
+             spelling of a compressed layout we have"
+        );
+
+        select_scanout_pool_layouts(&[(SCANOUT_FORMAT_RGBA_8888, PoolVerdict::Linear)]);
+        assert_eq!(
+            modifiers_for(SCANOUT_FORMAT_RGBA_8888),
+            [DRM_FORMAT_MOD_LINEAR],
+            "a pool that measured tight must not be promised as compressed"
+        );
+
+        // A format the probe did not reach keeps the table's answer.
+        reset_scanout_pool_layouts();
+        assert_eq!(
+            modifiers_for_with(SCANOUT_FORMAT_RGBA_8888, true),
+            [DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_QCOM_COMPRESSED],
+            "no measurement means the compiled-in table decides"
+        );
+        assert_eq!(modifiers_for(SCANOUT_FORMAT_BGRA_8888), [DRM_FORMAT_MOD_LINEAR]);
+        reset_modifier_family();
+    }
+
+    /// A ten-bit pool format the allocator refuses keeps the session in SDR.
+    ///
+    /// Offering `XBGR2101010` makes gamescope scan out in it unconditionally, so a
+    /// plane that advertises it on a device whose allocator refuses
+    /// `R10G10B10A2` loses every scan-out for the whole run. Withdrawing the
+    /// advertisement keeps the session on the plane, in 8-bit.
+    #[test]
+    fn an_unsupported_ten_bit_pool_keeps_the_session_in_sdr() {
+        let _t = POOL_TABLE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _h = HDR_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::set_var("GNDRM_HDR", "1");
+        reset_hdr_output_cache();
+        reset_scanout_pool_layouts();
+
+        assert!(
+            primary_formats().contains(&DRM_FORMAT_XBGR2101010),
+            "HDR asked for and nothing measured: ten-bit is offered"
+        );
+
+        select_scanout_pool_layouts(&[(
+            SCANOUT_FORMAT_R10G10B10A2_UNORM,
+            PoolVerdict::Unsupported,
+        )]);
+        assert!(!ten_bit_scanout());
+        assert!(
+            !primary_formats().contains(&DRM_FORMAT_XBGR2101010),
+            "no ten-bit fourcc may be offered when the pool cannot allocate it"
+        );
+
+        std::env::remove_var("GNDRM_HDR");
+        reset_hdr_output_cache();
+        reset_scanout_pool_layouts();
+    }
+
+    /// Serialises the tests that mutate the process-wide HDR environment.
+    static HDR_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialises the tests that read or write the measured pool-layout table,
+    /// which is process-wide: a measurement is a statement about this device, and
+    /// two tests disagreeing about it must not overlap.
+    static POOL_TABLE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The format list out of a `drm_format_modifier_blob`.
+    fn blob_formats(data: &[u8]) -> Vec<u32> {
+        let n = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        data[24..24 + 4 * n]
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// Fetch a blob the way a client does — twice, as the ioctl's two-call
+    /// convention requires — so the read path, including its rebuild, is what is
+    /// being exercised.
+    fn blob_body(d: &mut Device, blob_id: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        pod_write(
+            &mut body,
+            &DrmModeGetBlob {
+                blob_id,
+                ..Default::default()
+            },
+        );
+        let r = d.dispatch(DRM_IOCTL_MODE_GETPROPBLOB, &body, None);
+        assert_eq!(r.ret, 0, "GETPROPBLOB length query failed");
+        let len: DrmModeGetBlob = pod_read(&r.body).unwrap();
+
+        let mut body = Vec::new();
+        pod_write(
+            &mut body,
+            &DrmModeGetBlob {
+                blob_id,
+                length: len.length,
+                data: 1,
+            },
+        );
+        let r = d.dispatch(DRM_IOCTL_MODE_GETPROPBLOB, &body, None);
+        assert_eq!(r.ret, 0, "GETPROPBLOB payload query failed");
+        let off = core::mem::size_of::<DrmModeGetBlob>();
+        r.body[off..].to_vec()
+    }
+
+    /// A blob is rebuilt when a client reads it, so an HDR session still gets the
+    /// 10-bit table even though [`Device`] was constructed before the launcher set
+    /// `GNDRM_HDR`.
+    ///
+    /// That order is the app's: `nativeStart` runs from the SurfaceView's
+    /// `surfaceCreated`, and the launcher sets the variable later, when it builds
+    /// the gamescope command. Reading the flag at construction would freeze the
+    /// previous session's answer — and `hdr_output_enabled` caches on first read,
+    /// so the mistake would be permanent for the session.
+    #[test]
+    fn reading_a_blob_rebuilds_it_for_the_hdr_intent_set_after_construction() {
+        let _guard = HDR_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::remove_var("GNDRM_HDR");
+        reset_hdr_output_cache();
+
+        let mut d = dev();
+        let id = d.in_formats_blob;
+        let before = blob_formats(&blob_body(&mut d, id));
+        assert!(
+            !before.contains(&DRM_FORMAT_XBGR2101010),
+            "a session that has not asked for HDR offers no 10-bit scan-out: {before:?}"
+        );
+
+        // The launcher's setenv, after construction.
+        std::env::set_var("GNDRM_HDR", "1");
+        reset_hdr_output_cache();
+
+        let after = blob_formats(&blob_body(&mut d, id));
+        assert!(
+            after.contains(&DRM_FORMAT_XBGR2101010),
+            "the read has to follow the flag this session resolved, not the one in \
+             force at construction: {after:?}"
+        );
+
+        std::env::remove_var("GNDRM_HDR");
+        reset_hdr_output_cache();
+    }
+
+    /// The scan-out line prints once per device, through the ungated sink, and
+    /// names the pool format and the advertised layouts.
+    ///
+    /// It is the only report of what the plane promised and what the pool will
+    /// allocate, and the container's `GNDRM_LOG_*` cannot reach the process the
+    /// daemon runs in — so it has to be ungated and it has to be the first thing
+    /// a device pass can read. Asserted structurally: the scan-out layout is
+    /// process-wide and another test may have selected it.
+    #[test]
+    fn the_scan_out_line_prints_once_through_the_ungated_sink() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let mut d = dev();
+        d.set_always_logger(Box::new(move |m: &str| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(m.to_string());
+        }));
+
+        let id = d.in_formats_blob;
+        blob_body(&mut d, id);
+        blob_body(&mut d, id);
+
+        let lines: Vec<String> = seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.contains("scan-out layout="))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 1, "one line per device: {lines:?}");
+        let line = &lines[0];
+        assert!(line.contains(" ahb="), "{line}");
+        assert!(line.contains(" hdr="), "{line}");
+        assert!(line.contains(" formats="), "{line}");
+        assert!(
+            line.contains("advertised=[linear"),
+            "LINEAR is the one modifier every arm offers: {line}"
+        );
     }
 
     /// The BGRA layout offers the list shipped before the RGBA layout existed;
@@ -2641,8 +3962,62 @@ mod tests {
             primary_formats_for(false, ScanoutLayout::Rgba8888),
             &[DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_RGB565]
         );
-        assert_eq!(primary_formats_for(true, ScanoutLayout::Bgra8888).len(), 6);
-        assert_eq!(primary_formats_for(true, ScanoutLayout::Rgba8888).len(), 4);
+        assert_eq!(
+            primary_formats_for(true, ScanoutLayout::Bgra8888),
+            &[
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_XBGR8888,
+                DRM_FORMAT_ABGR8888,
+                DRM_FORMAT_RGB565,
+                DRM_FORMAT_XBGR2101010,
+                DRM_FORMAT_ABGR2101010,
+            ],
+            "an HDR BGRA session offers both R-low 10-bit fourccs"
+        );
+        assert_eq!(
+            primary_formats_for(true, ScanoutLayout::Rgba8888),
+            &[
+                DRM_FORMAT_XBGR8888,
+                DRM_FORMAT_ABGR8888,
+                DRM_FORMAT_RGB565,
+                DRM_FORMAT_XBGR2101010,
+                DRM_FORMAT_ABGR2101010,
+            ]
+        );
+    }
+
+    /// Both R-low 10-bit fourccs are offered, and neither B-low one is.
+    ///
+    /// `XBGR2101010` and `ABGR2101010` are the same channel order with a
+    /// different top two bits, so either is a correct description of the pool's
+    /// `R10G10B10A2` buffer and a guest may name it either way — vkd3d-proton
+    /// presents `A2B10G10R10_UNORM_PACK32` as `ABGR2101010`. With only
+    /// `XBGR2101010` advertised, that buffer had no plane entry and gamescope
+    /// composited every frame of an HDR session that could otherwise have gone
+    /// direct (§9.13.2).
+    ///
+    /// `XRGB2101010` and `ARGB2101010` are B-low and must never appear: they
+    /// reach the panel with red and blue exchanged.
+    #[test]
+    fn the_hdr_formats_are_r_low_only() {
+        for layout in [ScanoutLayout::Bgra8888, ScanoutLayout::Rgba8888] {
+            let hdr = primary_formats_for(true, layout);
+            assert!(
+                hdr.contains(&DRM_FORMAT_XBGR2101010),
+                "XBGR2101010 is what gamescope prefers when it picks its own buffer"
+            );
+            assert!(
+                hdr.contains(&DRM_FORMAT_ABGR2101010),
+                "ABGR2101010 is what vkd3d presents an A2B10G10R10 swapchain as"
+            );
+            for wrong in [DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010] {
+                assert!(
+                    !hdr.contains(&wrong),
+                    "a B-low 10-bit format would exchange red and blue: {wrong:#x}"
+                );
+            }
+        }
     }
 
     /// The selected layout applies until the next reset, and an unselected
@@ -2836,6 +4211,456 @@ mod tests {
         assert_eq!(
             d.dispatch(DRM_IOCTL_GEM_MMAP, &body_of(&missing), None).ret,
             -errno::ENOENT
+        );
+    }
+}
+
+/// The route's own rules, one test per transition.
+///
+/// These are the states a session actually passes through, and the ones a
+/// two-state design gets wrong: every case below was a live failure mode in the
+/// design record before it was a test.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    /// `now` values, in ns. The deadline is `ROUTE_SWITCH_MAX_NS` from the
+    /// engage, so "inside" and "past" are that apart.
+    const T0: u64 = 1_000_000_000;
+
+    /// One period at 60 Hz, the tick step a guest that is drawing produces.
+    const TICK: u64 = 16_666_667;
+
+    /// Drive `frames` commit ticks from `from`, returning the time reached and
+    /// anything the switch gave up on the way.
+    ///
+    /// The budget is charged per drawn frame, so a test that wants it spent has
+    /// to present frames: a single jump of half a second is a stall, not 30
+    /// frames, and charging it as 30 was the defect.
+    fn ticks(r: &RouteState, from: u64, frames: u64, shim_waiting: bool) -> (u64, Option<Route>) {
+        let mut now = from;
+        for _ in 0..frames {
+            now += TICK;
+            if let Some(left) = r.timeout(now, shim_waiting) {
+                return (now, Some(left));
+            }
+        }
+        (now, None)
+    }
+
+    /// Nothing is inferred before a commit arrives: a session opens on the
+    /// composited route, which is the one that always works.
+    #[test]
+    fn a_session_starts_on_the_composited_route() {
+        let r = RouteState::new();
+        assert_eq!(r.route(), Route::Composited);
+        assert!(!r.is_direct());
+        assert_eq!(r.last_direct(), None);
+        // Nothing is redundant on a route that has published nothing.
+        assert!(!r.suppresses(Some(7)));
+        assert!(!r.suppresses(None));
+    }
+
+    /// A commit whose buffer the pool owns is gamescope saying it had nothing
+    /// to do: the route moves to `Switching`, not to `Direct`, because the shim
+    /// has not been told yet.
+    #[test]
+    fn a_pool_commit_engages_switching() {
+        let r = RouteState::new();
+        assert!(r.engage(T0), "the first qualifying commit engages");
+        assert_eq!(r.route(), Route::Switching);
+        assert!(!r.is_direct(), "the shim has not presented yet");
+        assert_eq!(r.last_direct(), None);
+    }
+
+    /// **The regression a two-state design ships.** After engaging, the pool
+    /// rotates: the very next commit names a different inode, and `last_direct`
+    /// is still unset. The route must stay in `Switching` and the frame must be
+    /// presented, or the session disarms itself two frames after engaging.
+    #[test]
+    fn a_second_pool_commit_while_switching_still_presents() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        // Frame N+1's inode, which nobody has published: while switching it is
+        // still shown, and the route does not move.
+        assert!(
+            !r.suppresses(Some(1)),
+            "a commit inside the switch must still be presented"
+        );
+        assert!(
+            !r.suppresses(Some(2)),
+            "and so must the next one, whatever the inode"
+        );
+        assert_eq!(r.route(), Route::Switching, "and the route must not move");
+        // Engaging again is a no-op: a session already in flight never restarts.
+        assert!(!r.engage(T0 + 1_000), "engage is one-way out of composited");
+        assert_eq!(r.route(), Route::Switching);
+    }
+
+    /// The shim's first direct present completes the switch, and records the
+    /// buffer it put on the panel.
+    #[test]
+    fn the_first_direct_present_promotes() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42), "Switching -> Direct");
+        assert_eq!(r.route(), Route::Direct);
+        assert!(r.is_direct());
+        assert_eq!(r.last_direct(), Some(42));
+    }
+
+    /// On `Direct`, a commit naming the buffer the route already published
+    /// carries nothing new: it presents nothing — and that is the whole of the
+    /// coalescing the composited route got from its paint stage.
+    #[test]
+    fn a_recommit_of_the_published_buffer_is_suppressed() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42));
+        assert!(r.suppresses(Some(42)), "same inode: nothing to show");
+        assert!(
+            !r.suppresses(Some(43)),
+            "a different buffer is the compositor's turn, not a duplicate"
+        );
+        assert!(
+            !r.suppresses(None),
+            "a commit the pool does not own is never suppressed"
+        );
+    }
+
+    /// The pool rotates, so every direct present names a new inode. Promoting
+    /// again must keep the route and move the marker, not bounce to composited.
+    #[test]
+    fn promoting_again_follows_the_pool() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42));
+        assert!(!r.promote(43), "already direct: no second promotion");
+        assert_eq!(r.route(), Route::Direct);
+        assert_eq!(r.last_direct(), Some(43));
+        assert!(r.suppresses(Some(43)));
+        assert!(!r.suppresses(Some(42)), "the previous buffer is not redundant");
+    }
+
+    /// A commit the pool does not own means gamescope has something to show —
+    /// a dialog, a look, a second window. The session leaves for good, and the
+    /// frame is presented (the caller passes it on).
+    #[test]
+    fn a_foreign_commit_disengages_for_good() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        assert!(r.promote(42));
+        assert!(r.disengage(), "Direct -> Composited");
+        assert_eq!(r.route(), Route::Composited);
+        // Nothing is suppressed on the way out: that frame is shown.
+        assert!(!r.suppresses(Some(42)));
+        assert!(
+            !r.engage(T0 + 1),
+            "one-way for the session: a session that needed the compositor once              will need it again"
+        );
+        assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// **The rule that keeps a filtering session compositing.** Every commit is
+    /// the compositor's own buffer, so the streak reaches the threshold and the
+    /// route leaves — one frame later than it used to, and no later.
+    #[test]
+    fn a_session_that_always_composites_still_leaves_after_the_threshold() {
+        let mut streak = ForeignStreak::new();
+        // The first commit is the one that used to be enough. It is not any more.
+        assert!(!streak.observe(false), "one stray composite frame is not a verdict");
+        // Commits 2..=threshold-1 are still not a verdict, whatever the value.
+        for n in 2..FOREIGN_COMMITS_TO_DISENGAGE.max(2) {
+            assert!(!streak.observe(false), "commit {n}");
+        }
+        assert!(
+            streak.observe(false),
+            "a session compositing every frame must still leave"
+        );
+        assert_eq!(streak.consecutive(), FOREIGN_COMMITS_TO_DISENGAGE);
+        // And it keeps saying so, so a disengage that failed for another reason
+        // is retried rather than silently abandoned.
+        assert!(streak.observe(false));
+    }
+
+    /// **The rule that keeps an alternating session direct.** Gamescope on
+    /// Nidhogg committed its own buffer every other frame; with a single-commit
+    /// verdict that ended the route one frame after it engaged, and on a device
+    /// whose foreign copy fails it turned the screen black.
+    #[test]
+    fn an_alternating_session_keeps_the_route() {
+        let mut streak = ForeignStreak::new();
+        for frame in 0..64 {
+            let guest = frame % 2 == 0;
+            assert!(
+                !streak.observe(guest),
+                "frame {frame}: alternation must never reach the threshold"
+            );
+        }
+        assert_eq!(streak.consecutive(), 1);
+    }
+
+    /// A run of foreign commits broken by one guest frame starts over, which is
+    /// what "consecutive" has to mean for the alternation case to hold.
+    #[test]
+    fn a_guest_frame_resets_the_streak() {
+        let mut streak = ForeignStreak::new();
+        assert!(!streak.observe(false));
+        assert!(!streak.observe(true), "the guest frame resets, never leaves");
+        assert_eq!(streak.consecutive(), 0);
+        assert!(!streak.observe(false), "and the count starts from one again");
+    }
+
+    /// Disengaging from a route that was never engaged changes nothing.
+    #[test]
+    fn disengaging_an_unengaged_session_is_a_no_op() {
+        let r = RouteState::new();
+        assert!(!r.disengage());
+        assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// Inside the deadline, a switch in flight is left alone: the shim may
+    /// still be about to read its note.
+    #[test]
+    fn a_switch_inside_its_deadline_is_left_alone() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        // 29 frames at 60 Hz is 483 ms of drawing, short of the 500 ms budget.
+        let (_, gave_up) = ticks(&r, T0, 29, true);
+        assert_eq!(gave_up, None);
+        assert_eq!(r.route(), Route::Switching);
+    }
+
+    /// Past the deadline the shim is not coming: give up, and say so once.
+    #[test]
+    fn a_switch_past_its_deadline_gives_up() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        // The 30th drawn frame is the one that spends the budget.
+        let (spent, gave) = ticks(&r, T0, 30, true);
+        assert_eq!(gave, Some(Route::Switching), "the route it left");
+        assert_eq!(r.route(), Route::Composited);
+        let (_, again) = ticks(&r, spent, 5, true);
+        assert_eq!(again, None, "a timeout fires once, not every tick");
+    }
+
+    /// **A stall does not spend the attempt.** The shim reads route notes only on
+    /// the frame path — the direct present (which cannot run before promotion), a
+    /// starved acquire, and the wl release callback — so a guest that has stopped
+    /// drawing cannot read the note however willing it is. Measured on the
+    /// Retroid Pocket Nova: the note was published at 24.472, the guest stalled
+    /// 2.8 s on a load screen, the shim read it at 27.265, and a wall-clock
+    /// deadline had already given up one millisecond earlier.
+    #[test]
+    fn a_stall_does_not_spend_the_attempt() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let (drawn, gave) = ticks(&r, T0, 5, true);
+        assert_eq!(gave, None);
+        // The load screen: no frames for 2.8 s.
+        assert_eq!(
+            r.timeout(drawn + 2_800_000_000, true),
+            None,
+            "a stall charges nothing: the shim had no frame to read the note on"
+        );
+        assert_eq!(r.route(), Route::Switching, "the attempt is intact");
+        // Drawing resumes, and the shim can still complete the switch.
+        assert!(r.promote(7));
+        assert_eq!(r.route(), Route::Direct);
+    }
+
+    /// A guest that alternates stalls with drawing still expires: only drawn
+    /// frames are charged, so the budget is always spent eventually by real
+    /// frames rather than by wall time.
+    #[test]
+    fn drawn_frames_alone_exhaust_the_budget() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let mut now = T0;
+        let mut gave = None;
+        for _ in 0..40 {
+            now += TICK;
+            if let Some(left) = r.timeout(now, true) {
+                gave = Some(left);
+                break;
+            }
+            now += 1_000_000_000;
+            assert_eq!(r.timeout(now, true), None, "a stall between frames charges nothing");
+        }
+        assert_eq!(
+            gave,
+            Some(Route::Switching),
+            "40 drawn frames are 666 ms, past the 500 ms budget"
+        );
+    }
+
+    /// **A switch with nobody to tell does not expire.** The verdict is reached
+    /// from gamescope's first scan-out commit, which at startup precedes the
+    /// guest's scan-out channel by seconds (3.8 s, measured on device): a
+    /// deadline counted from the engage spends the session's one attempt before
+    /// the shim that answers it has connected, and the one-way rule then leaves
+    /// the session composited for good. `Switching` publishes every commit, so
+    /// waiting costs nothing — the panel is not held open by this.
+    #[test]
+    fn a_switch_with_no_subscriber_does_not_expire() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        for tick in 1..=10 {
+            assert_eq!(
+                r.timeout(T0 + ROUTE_SWITCH_MAX_NS * tick, false),
+                None,
+                "nobody is listening, so nothing is late"
+            );
+        }
+        assert_eq!(r.route(), Route::Switching, "still engaged, not spent");
+        // The attempt is intact: a shim that connects now can still complete it,
+        // and from then on the budget is charged against drawn frames again.
+        let told = T0 + ROUTE_SWITCH_MAX_NS * 10;
+        let (_, gave) = ticks(&r, told, 30, true);
+        assert_eq!(
+            gave,
+            Some(Route::Switching),
+            "with a subscriber, the budget applies again"
+        );
+    }
+
+    /// A shim that subscribes after the engage is given the full window from the
+    /// moment it was told, not the remainder of a deadline that started without
+    /// it.
+    #[test]
+    fn a_late_shim_gets_its_own_deadline() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        // Four windows pass with no subscriber: the switch simply waits.
+        assert_eq!(r.timeout(T0 + ROUTE_SWITCH_MAX_NS * 4, false), None);
+        // It connects and is handed the route, so the window restarts here.
+        let told = T0 + ROUTE_SWITCH_MAX_NS * 4;
+        r.rearm_switch(told);
+        let (inside, gave) = ticks(&r, told, 29, true);
+        assert_eq!(gave, None, "inside the window the shim was given");
+        assert_eq!(r.route(), Route::Switching);
+        let (_, past) = ticks(&r, inside, 1, true);
+        assert_eq!(
+            past,
+            Some(Route::Switching),
+            "past it, a silent shim is abandoned as before"
+        );
+    }
+
+    /// **A failed switch is spent.** Without this a session that cannot switch
+    /// re-engages every deadline, pushing a note each time and re-logging the
+    /// transition for the whole session, with the compositor painting throughout
+    /// — a route that looks alive and does nothing.
+    #[test]
+    fn a_failed_switch_is_not_retried() {
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let (spent, gave) = ticks(&r, T0, 30, true);
+        assert_eq!(gave, Some(Route::Switching));
+        assert!(
+            !r.engage(spent + 1),
+            "the session already spent its attempt"
+        );
+        assert_eq!(r.route(), Route::Composited);
+    }
+
+    /// The timeout is only defined while switching: on the other two routes a
+    /// tick must not move anything.
+    #[test]
+    fn the_timeout_only_applies_while_switching() {
+        let fresh = RouteState::new();
+        assert_eq!(fresh.timeout(T0, true), None);
+        assert_eq!(fresh.route(), Route::Composited);
+
+        let direct = RouteState::new();
+        assert!(direct.engage(T0));
+        assert!(direct.promote(1));
+        assert_eq!(direct.timeout(T0 + ROUTE_SWITCH_MAX_NS * 10, true), None);
+        assert_eq!(direct.route(), Route::Direct);
+    }
+
+    /// A note carries a sequence number, and a zero is not one: the shim refuses
+    /// a zeroed buffer, so the first note a session sends must be at least 1.
+    #[test]
+    fn every_transition_publishes_a_note() {
+        let r = RouteState::new();
+        assert_eq!(r.route(), Route::Composited);
+        assert!(r.engage(T0));
+        assert_eq!(r.seq.load(Ordering::Relaxed), 1, "the engage's note");
+        assert!(r.promote(1));
+        assert_eq!(r.seq.load(Ordering::Relaxed), 2, "the promotion's note");
+        assert!(r.disengage());
+        assert_eq!(r.seq.load(Ordering::Relaxed), 3, "the exit's note");
+    }
+
+    /// `current_note` is what a shim that connects *after* the verdict is told:
+    /// the route in force, at the sequence a change will take next.
+    ///
+    /// Two properties make it usable in place of a push. The route it names is
+    /// the one the shim must act on, and its `seq` sorts below every later push,
+    /// so the push that follows a subscription is never dropped as stale.
+    #[test]
+    fn current_note_describes_the_route_in_force() {
+        let fresh = RouteState::new();
+        let note = fresh.current_note();
+        assert_eq!(note.route, gndrm_uapi::wire::ROUTE_COMPOSITED);
+        // A fresh session's sequence is 0, which `RouteNote::decode` refuses:
+        // the subscribe path must not send it, and does not.
+        assert_eq!(note.seq, 0);
+        assert_eq!(gndrm_uapi::wire::RouteNote::decode(&note.encode()), None);
+
+        let r = RouteState::new();
+        assert!(r.engage(T0));
+        let switching = r.current_note();
+        assert_eq!(
+            switching.route,
+            gndrm_uapi::wire::ROUTE_DIRECT,
+            "a shim must be told to start asking, or the two sides wait forever"
+        );
+        assert!(switching.is_direct());
+
+        assert!(r.promote(9));
+        let direct = r.current_note();
+        assert_eq!(direct.route, gndrm_uapi::wire::ROUTE_DIRECT);
+        assert_eq!(direct.seq, 2);
+        assert_eq!(
+            gndrm_uapi::wire::RouteNote::decode(&direct.encode()),
+            Some(direct)
+        );
+        // The note a later change pushes sorts above the one just handed out,
+        // so the shim's stale-replay guard cannot swallow it.
+        assert!(r.disengage());
+        assert!(r.current_note().seq > direct.seq);
+        assert_eq!(
+            r.current_note().route,
+            gndrm_uapi::wire::ROUTE_COMPOSITED,
+            "leaving says so"
+        );
+    }
+
+    /// **The announcement must make the shim act, or nothing ever happens.**
+    ///
+    /// The shim sends `PresentRequest` only when it believes the route is
+    /// direct; the daemon promotes to `Direct` only on receiving one. If
+    /// `Switching` announced "composited", both sides would wait for the other
+    /// and every session would time out at `ROUTE_SWITCH_MAX` — engaged, never
+    /// switched, compositing forever.
+    ///
+    /// This is asserted on the note itself rather than through the two
+    /// processes, because it is the one interface the deadlock lives on.
+    #[test]
+    fn engaging_announces_direct_so_the_shim_starts_asking() {
+        let r = RouteState::new();
+        assert!(
+            !r.current_note().is_direct(),
+            "before engaging there is nothing to ask for"
+        );
+        assert!(r.engage(T0));
+        assert_eq!(r.route(), Route::Switching, "the daemon's own state");
+        assert!(
+            r.current_note().is_direct(),
+            "but what the shim is told is `direct` — this is the pair that \
+             would otherwise deadlock"
         );
     }
 }

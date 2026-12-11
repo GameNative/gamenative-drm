@@ -280,6 +280,37 @@ pub const SCANOUT_FORMAT_BGRA_8888: u32 = scanout_ahb_format(ScanoutLayout::Bgra
 /// [`scanout_ahb_format`]`(ScanoutLayout::Rgba8888)`.
 pub const SCANOUT_FORMAT_RGBA_8888: u32 = scanout_ahb_format(ScanoutLayout::Rgba8888);
 
+/// `AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM` (HAL value 43, `0x2b`): the
+/// 2:10:10:10 layout with red in bits 0-9, matching the `XBGR2101010` fourcc a
+/// session with HDR output scans out in.
+///
+/// It lives here rather than in `gndrm-android` because both sides have to name
+/// the same number: the daemon builds the plane's `IN_FORMATS` from it and the
+/// Android side allocates against that advertisement, so a constant defined
+/// twice is a constant that can drift.
+pub const SCANOUT_FORMAT_R10G10B10A2_UNORM: u32 = 0x2b;
+
+/// The `AHardwareBuffer` format the scan-out pool allocates for `layout` when
+/// the session's HDR output is `hdr`.
+///
+/// HDR changes the pool's format for *both* layouts, because the buffer has to
+/// be declared with the layout its pixels actually are: a 10-bit scan-out is not
+/// an 8-bit one whatever channel order it carries. So the pool's format is
+/// [`SCANOUT_FORMAT_R10G10B10A2_UNORM`] whenever HDR is on, and the layout's
+/// 8-bit format otherwise.
+///
+/// This is the key the plane's modifier advertisement is a function of, and it is
+/// the same key gralloc decides a layout with — see `modifiers_for` in
+/// `gndrm-daemon`.
+#[must_use]
+pub const fn scanout_pool_ahb_format(layout: ScanoutLayout, hdr: bool) -> u32 {
+    if hdr {
+        SCANOUT_FORMAT_R10G10B10A2_UNORM
+    } else {
+        scanout_ahb_format(layout)
+    }
+}
+
 /// Allocation request.
 ///
 /// Two shapes, told apart by `width`/`height`:
@@ -392,18 +423,65 @@ impl ScanoutAllocReq {
 /// Allocation response, accompanied by one dma-buf fd via `SCM_RIGHTS`.
 ///
 /// Encoded little-endian, 24 bytes:
-/// `magic:u32, ret:i32, ino:u64, stride:u32, reserved:u32`.
-/// `ret` is 0 or negative errno; `ino`/`stride` are meaningless unless it is
-/// 0.
+/// `magic:u32, ret:i32, ino:u64, stride:u32, pool:u8, reserved:[u8;3]`.
+/// `ret` is 0 or negative errno; `ino`/`stride`/`pool` are meaningless unless
+/// it is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanoutAllocResp {
     pub ret: i32,
     pub ino: u64,
     pub stride: u32,
+    /// The layout gralloc actually gave this buffer, one of the
+    /// `SCANOUT_POOL_*` constants.
+    ///
+    /// The response carries it because the daemon is the process that measured
+    /// it, and the shim is the process that has to act on it: a buffer whose
+    /// length is not a linear one holds a compressed plane plus its metadata,
+    /// so the shim must not create an image over it that assumes linear rows —
+    /// that is the §9.12 wrong-pixels failure, and it happens *inside* the
+    /// driver, silently. [`SCANOUT_POOL_UNKNOWN`] is what a daemon that
+    /// predates the field sends; the shim then behaves as it did before,
+    /// because an unknown verdict licenses no new route.
+    pub pool: u8,
 }
+
+/// The pool's layout was not reported (a daemon that predates the field, or a
+/// refusal with no buffer behind it).
+pub const SCANOUT_POOL_UNKNOWN: u8 = 0;
+
+/// The buffer's length is a linear one: either tight for the image, or a row
+/// padding of it. Safe to map and write row by row.
+pub const SCANOUT_POOL_LINEAR: u8 = 1;
+
+/// The buffer carries a compressed plane and its auxiliary metadata region.
+/// Only an importer that asks gralloc for the layout — i.e. the driver through
+/// `VK_ANDROID_external_memory_android_hardware_buffer` — may write it.
+pub const SCANOUT_POOL_COMPRESSED: u8 = 2;
 
 impl ScanoutAllocResp {
     pub const LEN: usize = 24;
+
+    /// A served buffer, with the layout it was measured to have.
+    #[must_use]
+    pub fn served(ino: u64, stride: u32, pool: u8) -> Self {
+        Self {
+            ret: 0,
+            ino,
+            stride,
+            pool,
+        }
+    }
+
+    /// A refusal: no descriptor follows, so no layout is claimed either.
+    #[must_use]
+    pub fn refused(ret: i32) -> Self {
+        Self {
+            ret,
+            ino: 0,
+            stride: 0,
+            pool: SCANOUT_POOL_UNKNOWN,
+        }
+    }
 
     #[must_use]
     pub fn encode(self) -> [u8; Self::LEN] {
@@ -412,6 +490,7 @@ impl ScanoutAllocResp {
         b[4..8].copy_from_slice(&self.ret.to_le_bytes());
         b[8..16].copy_from_slice(&self.ino.to_le_bytes());
         b[16..20].copy_from_slice(&self.stride.to_le_bytes());
+        b[20] = self.pool;
         b
     }
 
@@ -425,6 +504,7 @@ impl ScanoutAllocResp {
             ret: i32::from_le_bytes(b[4..8].try_into().ok()?),
             ino: u64::from_le_bytes(b[8..16].try_into().ok()?),
             stride: u32::from_le_bytes(b[16..20].try_into().ok()?),
+            pool: b[20],
         })
     }
 }
@@ -535,7 +615,8 @@ impl FrameCapNote {
 /// current target as a [`FrameCapNote`]; it pushes the same note again whenever
 /// the target changes. `caps` is a bitmask of what the shim can honour:
 /// [`CAP_FRAME_CAP`], [`CAP_VSYNC_NOTE`], [`CAP_PRESENT_ID`] and
-/// [`CAP_RELEASE_NOTE`]. A shim that never sends this is sent no
+/// [`CAP_RELEASE_NOTE`], though a bit it sets is only ever answered if this build
+/// pushes that message. A shim that never sends this is sent no
 /// [`FrameCapNote`] -- one frame per request, as before -- which is what keeps an
 /// older shim on the channel it expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,16 +739,16 @@ mod frame_acquired_tests {
 /// chain [`VkPresentIdKHR`]) sends nothing.
 pub const PRESENT_MARK_MAGIC: u32 = 0x474E_504D;
 
-/// Present-done magic: ASCII "GNPD". Daemon -> shim, on the scan-out channel.
+/// The `caps` bit a [`FrameCapSubscribe`] sets when the shim sends [`PresentMark`].
 ///
-/// The daemon reports that the transaction carrying a marked frame completed,
-/// with the panel's latch time for it. Only a connection that declared
-/// [`CAP_PRESENT_ID`] is sent one.
-pub const PRESENT_DONE_MAGIC: u32 = 0x474E_5044;
-
-/// The `caps` bit a [`FrameCapSubscribe`] sets when the shim can send
-/// [`PresentMark`] and read [`PresentDone`]. A daemon pushes no done note to a
-/// connection that did not set it.
+/// It used to cover a second message, `PresentDone` (daemon -> shim, the panel's
+/// latch for a marked frame). That message is **retired** (E6 6c): on every route
+/// this shim serves, `vkWaitForPresentKHR` is answered at the commit or at the
+/// queue — `present_wait_answer` returns `Later` for neither — so the daemon's
+/// latch report could only ever arrive for an id that had already been answered,
+/// and `waitans` read `daemon:0` in every session measured. The bit stays because
+/// the shim still sends marks on the composited route, and the daemon uses it to
+/// know a connection's ticket sequence starts fresh.
 pub const CAP_PRESENT_ID: u32 = 1 << 2;
 
 /// A frame's present id, shim -> daemon.
@@ -723,6 +804,178 @@ impl PresentMark {
     }
 }
 
+/// Route-note magic: ASCII "GNR1". Daemon -> shim, on the scan-out channel.
+///
+/// The daemon infers which route a session takes from what gamescope does with
+/// the guest's own buffer (a commit whose primary framebuffer is a pool inode is
+/// a scan-out, so the compositor had nothing to do). This note is how the shim
+/// learns that verdict: it is pushed on subscribe and on every change, and the
+/// shim switches its present path on it.
+///
+/// `seq` orders notes against each other. A shim that receives a note with a `seq`
+/// it has already seen, or with an older one, ignores it — the channel is a
+/// queue, and a push that was reaped and re-sent must not move the route back.
+pub const ROUTE_NOTE_MAGIC: u32 = 0x474E_5231;
+
+/// `RouteNote.route`: the composited route. The shim commits to gamescope, which
+/// publishes; this is what every session starts on and what a session returns to.
+pub const ROUTE_COMPOSITED: u32 = 0;
+
+/// `RouteNote.route`: the direct route. The shim asks the daemon to publish the
+/// guest's buffer itself, and stops committing to the compositor.
+pub const ROUTE_DIRECT: u32 = 1;
+
+/// Which route this session is on, daemon -> shim.
+///
+/// Encoded little-endian, 16 bytes: `magic:u32, route:u32, seq:u32, reserved:u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteNote {
+    /// [`ROUTE_COMPOSITED`] or [`ROUTE_DIRECT`]. Anything else is ignored by a
+    /// shim that does not know it, as an unknown route rather than an error.
+    pub route: u32,
+    /// Monotonic per session; a stale note is ignored.
+    pub seq: u32,
+}
+
+impl RouteNote {
+    pub const LEN: usize = 16;
+
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let mut b = [0u8; Self::LEN];
+        b[0..4].copy_from_slice(&ROUTE_NOTE_MAGIC.to_le_bytes());
+        b[4..8].copy_from_slice(&self.route.to_le_bytes());
+        b[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        b
+    }
+
+    /// `None` when `b` is not exactly one encoded note. `seq` 0 is refused: a
+    /// session's first note is 1, so a zeroed buffer cannot be read as "the
+    /// composited route, seq 0" and silently accepted.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::LEN || u32::from_le_bytes(b[0..4].try_into().ok()?) != ROUTE_NOTE_MAGIC {
+            return None;
+        }
+        let seq = u32::from_le_bytes(b[8..12].try_into().ok()?);
+        if seq == 0 {
+            return None;
+        }
+        Some(Self {
+            route: u32::from_le_bytes(b[4..8].try_into().ok()?),
+            seq,
+        })
+    }
+
+    /// Whether this note asks for the direct route.
+    #[must_use]
+    pub fn is_direct(self) -> bool {
+        self.route == ROUTE_DIRECT
+    }
+}
+
+/// Present-request magic: ASCII "GNPR". Shim -> daemon, on the scan-out channel.
+///
+/// One message per presented frame, replacing — on the direct route — the
+/// present-mode declaration, the buffer attach, the damage region, the
+/// presentation-feedback object, the `wl_surface.commit` and the flush. It also
+/// carries the ticket and present id that [`PresentMark`] and [`FrameAcquired`]
+/// carry on the composited route, which is why it can stand in for both there.
+///
+/// The acquire fence rides as one `SCM_RIGHTS` descriptor, present only when
+/// [`PRESENT_REQ_HAS_FENCE`] is set in `flags`. The descriptor is the slot's
+/// fence: the daemon hands it to the panel and closes it, so ownership transfers.
+pub const PRESENT_REQUEST_MAGIC: u32 = 0x474E_5052;
+
+/// `PresentRequest.flags`: one acquire-fence descriptor is attached.
+pub const PRESENT_REQ_HAS_FENCE: u32 = 1 << 0;
+
+/// Publish this buffer, shim -> daemon.
+///
+/// Encoded little-endian, 32 bytes:
+/// `magic:u32, flags:u32, ino:u64, ticket:u64, id:u64`.
+///
+/// `ino` is the scan-out inode the slot's buffer was allocated from — the daemon
+/// resolves it against the present pool, which is the only way it can reach the
+/// `AHardwareBuffer`. `ticket` is the shim's own monotonic id for this frame and
+/// is the pairing key for the [`BufferReleased`] that answers it. `id` is the
+/// guest's `VkPresentIdKHR`, 0 when it chained none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentRequest {
+    /// [`PRESENT_REQ_HAS_FENCE`], or 0.
+    pub flags: u32,
+    /// The scan-out inode of the buffer to publish.
+    pub ino: u64,
+    /// The shim's ticket for this frame: the release note's key.
+    pub ticket: u64,
+    /// The guest's present id, 0 when it chained none.
+    pub id: u64,
+}
+
+impl PresentRequest {
+    pub const LEN: usize = 32;
+
+    /// A request with no fence attached.
+    #[must_use]
+    pub fn new(ino: u64, ticket: u64, id: u64) -> Self {
+        Self {
+            flags: 0,
+            ino,
+            ticket,
+            id,
+        }
+    }
+
+    /// The same request, declaring that one acquire-fence descriptor rides it.
+    #[must_use]
+    pub fn with_fence(self) -> Self {
+        Self {
+            flags: self.flags | PRESENT_REQ_HAS_FENCE,
+            ..self
+        }
+    }
+
+    /// Whether this request declares an attached fence.
+    #[must_use]
+    pub fn has_fence(self) -> bool {
+        self.flags & PRESENT_REQ_HAS_FENCE != 0
+    }
+
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let mut b = [0u8; Self::LEN];
+        b[0..4].copy_from_slice(&PRESENT_REQUEST_MAGIC.to_le_bytes());
+        b[4..8].copy_from_slice(&self.flags.to_le_bytes());
+        b[8..16].copy_from_slice(&self.ino.to_le_bytes());
+        b[16..24].copy_from_slice(&self.ticket.to_le_bytes());
+        b[24..32].copy_from_slice(&self.id.to_le_bytes());
+        b
+    }
+
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::LEN
+            || u32::from_le_bytes(b[0..4].try_into().ok()?) != PRESENT_REQUEST_MAGIC
+        {
+            return None;
+        }
+        let req = Self {
+            flags: u32::from_le_bytes(b[4..8].try_into().ok()?),
+            ino: u64::from_le_bytes(b[8..16].try_into().ok()?),
+            ticket: u64::from_le_bytes(b[16..24].try_into().ok()?),
+            id: u64::from_le_bytes(b[24..32].try_into().ok()?),
+        };
+        // A request with no inode names nothing the pool can resolve, and no
+        // ticket cannot be answered by a release note. Either is a sender bug,
+        // not a frame: refusing it here keeps the serve loop from arming a
+        // watch nothing will ever end.
+        if req.ino == 0 || req.ticket == 0 {
+            return None;
+        }
+        Some(req)
+    }
+}
+
 /// The largest frame the daemon reads from a shim connection.
 ///
 /// Every inbound type must fit, because `SOCK_SEQPACKET` preserves boundaries but
@@ -755,44 +1008,6 @@ pub const INBOUND_MAX: usize = {
     m
 };
 
-/// A completed present, daemon -> shim.
-///
-/// Encoded little-endian, 24 bytes:
-/// `magic:u32, reserved:u32, id:u64, latch_ns:u64`. `latch_ns` is the panel's
-/// latch time for the transaction that carried the frame, in
-/// `CLOCK_MONOTONIC` nanoseconds, or 0 when the platform reported none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PresentDone {
-    /// The present id the frame was marked with.
-    pub id: u64,
-    /// The panel's latch time for it, 0 when unknown.
-    pub latch_ns: u64,
-}
-
-impl PresentDone {
-    pub const LEN: usize = 24;
-
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::LEN] {
-        let mut b = [0u8; Self::LEN];
-        b[0..4].copy_from_slice(&PRESENT_DONE_MAGIC.to_le_bytes());
-        b[8..16].copy_from_slice(&self.id.to_le_bytes());
-        b[16..24].copy_from_slice(&self.latch_ns.to_le_bytes());
-        b
-    }
-
-    #[must_use]
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != Self::LEN || u32::from_le_bytes(b[0..4].try_into().ok()?) != PRESENT_DONE_MAGIC {
-            return None;
-        }
-        Some(Self {
-            id: u64::from_le_bytes(b[8..16].try_into().ok()?),
-            latch_ns: u64::from_le_bytes(b[16..24].try_into().ok()?),
-        })
-    }
-}
-
 /// Buffer-released magic: ASCII "GNBR". Daemon -> shim, on the scan-out channel.
 ///
 /// The daemon reports that `SurfaceFlinger` has finished reading a scan-out
@@ -810,6 +1025,13 @@ pub const BUFFER_RELEASED_MAGIC: u32 = 0x474E_4252;
 /// scan-out buffer on [`BufferReleased`]. A daemon pushes no release note to a
 /// connection that did not set it.
 pub const CAP_RELEASE_NOTE: u32 = 1 << 3;
+
+/// The `caps` bit a [`FrameCapSubscribe`] sets once the shim honours a
+/// [`RouteNote`]: it switches its present path on the daemon's verdict.
+///
+/// A daemon pushes the note only to a connection that set it, so a shim that
+/// predates the direct route is never sent a frame it would read as unknown.
+pub const CAP_ROUTE_NOTE: u32 = 1 << 4;
 
 /// A scan-out buffer `SurfaceFlinger` is finished with, daemon -> shim.
 ///
@@ -852,6 +1074,27 @@ pub const RELEASE_POOL_COPY: u64 = 2;
 /// `source`: a buffer no subscription was watching, reported so the shim learns
 /// the buffer is free rather than inferring it from silence.
 pub const RELEASE_UNWATCHED: u64 = 3;
+
+/// The release this note reports was *not* the panel's: the frame was replaced
+/// before it could be shown, so its slot came back without ever reaching a
+/// latch point.
+///
+/// The direct route's coalescer is the only producer of this. It publishes at
+/// most one frame per panel period, so a frame that arrives inside a period
+/// already published in will never be shown — and its slot was parked on a
+/// release that would then never come. Reporting one still keeps a three-deep
+/// pool from starving within three frames.
+pub const RELEASE_SUPERSEDED: u64 = 4;
+
+/// `source`: the daemon refused the direct request, so the frame was never shown.
+///
+/// The shim parked the slot on a release that would then never come, and its
+/// park timeout is the wrong answer to a decision the daemon already made: the
+/// buffer is free the moment the request is refused. Refusals happen in the
+/// window between the route leaving `Direct` and the shim reading the
+/// [`RouteNote`] that says so, so this is one note per frame for a handful of
+/// frames rather than a per-frame cost.
+pub const RELEASE_REFUSED: u64 = 5;
 
 impl BufferReleased {
     pub const LEN: usize = 40;
@@ -1244,20 +1487,23 @@ mod tests {
         assert_eq!(ScanoutAllocReq::decode(&by_len.encode()), Some(by_len));
         assert!(by_len.is_length_only());
 
-        let resp = ScanoutAllocResp {
-            ret: 0,
-            ino: 0xDEAD_BEEF_1234_5678,
-            stride: 5120,
-        };
+        let resp = ScanoutAllocResp::served(0xDEAD_BEEF_1234_5678, 5120, SCANOUT_POOL_COMPRESSED);
         let enc = resp.encode();
         assert_eq!(enc.len(), ScanoutAllocResp::LEN);
         assert_eq!(ScanoutAllocResp::decode(&enc), Some(resp));
 
-        let err = ScanoutAllocResp {
-            ret: -errno::EINVAL,
-            ..Default::default()
-        };
+        let err = ScanoutAllocResp::refused(-errno::EINVAL);
         assert_eq!(ScanoutAllocResp::decode(&err.encode()), Some(err));
+
+        // A daemon that predates the field leaves the byte zero, and zero has to
+        // mean "no verdict" rather than "linear": the shim licenses a new route
+        // only on a layout it was told about.
+        let mut old = resp.encode();
+        old[20] = 0;
+        assert_eq!(
+            ScanoutAllocResp::decode(&old).map(|r| r.pool),
+            Some(SCANOUT_POOL_UNKNOWN)
+        );
     }
 
     #[test]
@@ -1281,11 +1527,7 @@ mod tests {
                 0x00, 0x00, 0x4B, 0x00, 0x00, 0x00, 0x00, 0x00, // 4915200
             ]
         );
-        let resp = ScanoutAllocResp {
-            ret: 0,
-            ino: 0xDEAD_BEEF_1234_5678,
-            stride: 5120,
-        };
+        let resp = ScanoutAllocResp::served(0xDEAD_BEEF_1234_5678, 5120, SCANOUT_POOL_COMPRESSED);
         assert_eq!(
             resp.encode(),
             [
@@ -1293,7 +1535,7 @@ mod tests {
                 0x00, 0x00, 0x00, 0x00, // ret = 0
                 0x78, 0x56, 0x34, 0x12, 0xEF, 0xBE, 0xAD, 0xDE, // ino
                 0x00, 0x14, 0x00, 0x00, // 5120
-                0x00, 0x00, 0x00, 0x00, // reserved
+                0x02, 0x00, 0x00, 0x00, // pool = compressed, reserved
             ]
         );
     }
@@ -1389,6 +1631,104 @@ mod tests {
     }
 
     #[test]
+    fn route_note_round_trip() {
+        let note = RouteNote {
+            route: ROUTE_DIRECT,
+            seq: 7,
+        };
+        let enc = note.encode();
+        assert_eq!(enc.len(), RouteNote::LEN);
+        assert_eq!(enc[0..4], ROUTE_NOTE_MAGIC.to_le_bytes());
+        assert_eq!(RouteNote::decode(&enc), Some(note));
+        assert!(note.is_direct());
+        assert!(!RouteNote {
+            route: ROUTE_COMPOSITED,
+            seq: 1
+        }
+        .is_direct());
+
+        // Its magic is its own on a channel where every push shares the socket.
+        for other in [
+            SCANOUT_MAGIC,
+            FRAME_CAP_MAGIC,
+            FRAME_CAP_SUBSCRIBE_MAGIC,
+            FRAME_ACQUIRED_MAGIC,
+            PRESENT_MARK_MAGIC,
+            PRESENT_REQUEST_MAGIC,
+            BUFFER_RELEASED_MAGIC,
+            VSYNC_MAGIC,
+            LSFG_MAGIC,
+        ] {
+            assert_ne!(ROUTE_NOTE_MAGIC, other);
+        }
+
+        // seq 0 is refused, so a zeroed buffer is not "the composited route".
+        assert_eq!(RouteNote::decode(&[0u8; RouteNote::LEN]), None);
+        assert_eq!(RouteNote::decode(&[]), None);
+        let mut short = note.encode().to_vec();
+        short.truncate(RouteNote::LEN - 1);
+        assert_eq!(RouteNote::decode(&short), None);
+
+        // A route this build does not know decodes, and is not direct.
+        let unknown = RouteNote {
+            route: 9,
+            seq: 3,
+        };
+        assert_eq!(RouteNote::decode(&unknown.encode()), Some(unknown));
+        assert!(!unknown.is_direct());
+    }
+
+    #[test]
+    fn present_request_round_trip() {
+        let req = PresentRequest::new(0x1234_5678_9abc, 0xfeed, 41).with_fence();
+        let enc = req.encode();
+        assert_eq!(enc.len(), PresentRequest::LEN);
+        assert_eq!(enc[0..4], PRESENT_REQUEST_MAGIC.to_le_bytes());
+        assert_eq!(PresentRequest::decode(&enc), Some(req));
+        assert!(req.has_fence());
+        assert!(!PresentRequest::new(1, 2, 0).has_fence());
+
+        for other in [
+            SCANOUT_MAGIC,
+            FRAME_CAP_MAGIC,
+            FRAME_CAP_SUBSCRIBE_MAGIC,
+            FRAME_ACQUIRED_MAGIC,
+            PRESENT_MARK_MAGIC,
+            ROUTE_NOTE_MAGIC,
+            BUFFER_RELEASED_MAGIC,
+            VSYNC_MAGIC,
+            LSFG_MAGIC,
+        ] {
+            assert_ne!(PRESENT_REQUEST_MAGIC, other);
+        }
+
+        assert_eq!(PresentRequest::decode(&[0u8; PresentRequest::LEN]), None);
+        assert_eq!(PresentRequest::decode(&[]), None);
+        let mut short = req.encode().to_vec();
+        short.truncate(PresentRequest::LEN - 1);
+        assert_eq!(PresentRequest::decode(&short), None);
+
+        // No inode names nothing the pool can resolve; no ticket cannot be
+        // answered by a release note. Both are refused rather than served.
+        assert_eq!(
+            PresentRequest::decode(&PresentRequest::new(0, 5, 0).encode()),
+            None
+        );
+        assert_eq!(
+            PresentRequest::decode(&PresentRequest::new(5, 0, 0).encode()),
+            None
+        );
+
+        // It must fit the daemon's reader, or SEQPACKET truncates it silently.
+        // A const block, not a runtime assert: this is a property of the
+        // encoding and it should fail the build, not a test run.
+        const {
+            assert!(PresentRequest::LEN <= MAX_FRAME_LEN);
+            assert!(RouteNote::LEN <= MAX_FRAME_LEN);
+        }
+    }
+
+    #[test]
     fn buffer_released_round_trip() {
         let note = BufferReleased {
             ticket: 0xfeed,
@@ -1409,8 +1749,9 @@ mod tests {
             FRAME_CAP_MAGIC,
             FRAME_CAP_SUBSCRIBE_MAGIC,
             PRESENT_MARK_MAGIC,
-            PRESENT_DONE_MAGIC,
             VSYNC_MAGIC,
+            ROUTE_NOTE_MAGIC,
+            PRESENT_REQUEST_MAGIC,
         ] {
             assert_ne!(BUFFER_RELEASED_MAGIC, other);
         }

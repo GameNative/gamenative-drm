@@ -196,6 +196,12 @@ pub fn signal_stop(stop_fd: RawFd) {
 /// [`serve_render_listener`] uses it to pair each client's RPC and event
 /// connections: they are opened back to back by one process, so they share a
 /// pid and can be paired even if two clients' connects interleave.
+/// The peer's process id, public for the scan-out acceptor's connection log.
+#[must_use]
+pub fn peer_pid_of(fd: RawFd) -> i32 {
+    peer_pid(fd)
+}
+
 fn peer_pid(fd: RawFd) -> i32 {
     // SAFETY: getsockopt writes at most sizeof(ucred) into `cred`, whose length
     // is passed explicitly; a failure leaves the zeroed value (pid 0).
