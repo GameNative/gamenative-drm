@@ -548,6 +548,74 @@ fn dlerror_str() -> String {
     }
 }
 
+/// Runs a driver call that can tear down WSI, and puts SIGUSR2 back if it moved:
+/// a driver build that installs a thread-exit SIGUSR2 handler at instance
+/// teardown leaves it behind, and the host process (wine) owns that signal.
+pub(crate) fn keep_sigusr2<R>(f: impl FnOnce() -> R) -> R {
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    let saved = unsafe { libc::sigaction(libc::SIGUSR2, ptr::null(), &mut old) } == 0;
+    let r = f();
+    let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+    if saved
+        && unsafe { libc::sigaction(libc::SIGUSR2, ptr::null(), &mut now) } == 0
+        && (now.sa_sigaction != old.sa_sigaction || now.sa_flags != old.sa_flags)
+    {
+        unsafe { libc::sigaction(libc::SIGUSR2, &old, ptr::null_mut()) };
+        logf!("the driver replaced the SIGUSR2 handler; restored the process's own");
+    }
+    r
+}
+
+unsafe extern "C" fn driver_create_instance(
+    ci: *const vk::VkInstanceCreateInfo,
+    alloc: *const vk::VkAllocationCallbacks,
+    out: *mut VkInstance,
+) -> VkResult {
+    let real: Option<vk::PFN_vkCreateInstance> = unsafe {
+        std::mem::transmute(DRIVER.gipa.and_then(|g| g(ptr::null_mut(), c"vkCreateInstance".as_ptr())))
+    };
+    let Some(real) = real else {
+        return vk::VK_ERROR_INITIALIZATION_FAILED;
+    };
+    keep_sigusr2(|| unsafe { real(ci, alloc, out) })
+}
+
+unsafe extern "C" fn driver_destroy_instance(
+    instance: VkInstance,
+    alloc: *const vk::VkAllocationCallbacks,
+) {
+    let real: Option<vk::PFN_vkDestroyInstance> = unsafe {
+        std::mem::transmute(DRIVER.gipa.and_then(|g| g(instance, c"vkDestroyInstance".as_ptr())))
+    };
+    if let Some(real) = real {
+        keep_sigusr2(|| unsafe { real(instance, alloc) });
+    }
+}
+
+fn driver_instance_lifetime(name: &CStr) -> PFN_vkVoidFunction {
+    if name == c"vkCreateInstance" {
+        Some(unsafe {
+            std::mem::transmute(
+                driver_create_instance
+                    as unsafe extern "C" fn(
+                        *const vk::VkInstanceCreateInfo,
+                        *const vk::VkAllocationCallbacks,
+                        *mut VkInstance,
+                    ) -> VkResult,
+            )
+        })
+    } else if name == c"vkDestroyInstance" {
+        Some(unsafe {
+            std::mem::transmute(
+                driver_destroy_instance
+                    as unsafe extern "C" fn(VkInstance, *const vk::VkAllocationCallbacks),
+            )
+        })
+    } else {
+        None
+    }
+}
+
 fn init_once() {
     // Round-v diagnostic: install the chaining SIGSEGV/SIGBUS register dump
     // before any driver code runs, so it sits in front of wine's SEH handler.
@@ -686,6 +754,11 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
     let raw = unsafe { gipa(instance, pName) };
     proxy::note_instance_miss(name, raw.is_none());
     let out = proxy::serve_unlisted(name, raw, proxy::DispatchCtx::Instance);
+    if out.is_some() && !proxy_active() {
+        if let wrapped @ Some(_) = driver_instance_lifetime(name) {
+            return wrapped;
+        }
+    }
     if out.is_none() && name == c"vkCreateInstance" {
         note_null_create_instance(&format!(
             "{}",
@@ -759,5 +832,43 @@ mod wrapper_detect_tests {
         std::fs::write(&icd, b"").unwrap();
         assert_eq!(wrapper_icd_in(&dir), Some(icd));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod keep_sigusr2_tests {
+    use super::keep_sigusr2;
+    use std::ptr;
+
+    extern "C" fn host_handler(_: i32) {}
+    extern "C" fn driver_handler(_: i32) {}
+
+    fn set(handler: extern "C" fn(i32), flags: i32) -> libc::sigaction {
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = handler as usize;
+        sa.sa_flags = flags;
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(libc::SIGUSR2, &sa, &mut old) };
+        old
+    }
+
+    fn current() -> libc::sigaction {
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(libc::SIGUSR2, ptr::null(), &mut sa) };
+        sa
+    }
+
+    #[test]
+    fn a_handler_the_driver_installs_is_replaced_by_the_process_own() {
+        let original = set(host_handler, libc::SA_RESTART);
+        let r = keep_sigusr2(|| {
+            set(driver_handler, 0);
+            7
+        });
+        let now = current();
+        unsafe { libc::sigaction(libc::SIGUSR2, &original, ptr::null_mut()) };
+        assert_eq!(r, 7);
+        assert_eq!(now.sa_sigaction, host_handler as *const () as usize);
+        assert_eq!(now.sa_flags & libc::SA_RESTART, libc::SA_RESTART);
     }
 }
