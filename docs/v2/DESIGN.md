@@ -2684,6 +2684,73 @@ and `liftoff_log_scope` is constructed with the default `LOG_INFO` ceiling so `L
 never prints. Raising that scope is the cheapest next step, and it is a gamescope patch, which
 the two-PR rule makes its own round.
 
+### 9.15.1 Three devices, two compression rules, and one driver that refuses BGRA
+
+The usage sweep above was run on one device. Running it on three — Adreno 830 (Odin 3), Adreno 740
+(Retroid Pocket Nova), Mali-G720 (MT6899) — separates the vendor rules, and a companion probe of
+each Vulkan driver separates "gralloc compresses it" from "the guest can render into it".
+
+**M1: the usage bit that matters is different per vendor, and it is a family trait.**
+
+```text
+format 1 (R8G8B8A8), 1920x1080, allocation length vs tight:
+
+usage                              Adreno 830    Adreno 740    Mali-G720
+0xb03 CPU_READ|SAMP|COLOR|OVERLAY  COMPRESSED    COMPRESSED    LINEAR
+0xb02 CPU_READ_RARELY|SAMP|…       COMPRESSED    COMPRESSED    LINEAR   ← what ships
+0xb00 SAMP|COLOR|OVERLAY           COMPRESSED    COMPRESSED    COMPRESSED
+0x300 SAMP|COLOR                   LINEAR        LINEAR        COMPRESSED
+0x200 COLOR alone                  LINEAR        LINEAR        COMPRESSED
+0x100 SAMP alone                   LINEAR        LINEAR        LINEAR
+0x800 OVERLAY alone                COMPRESSED    COMPRESSED    LINEAR
+```
+
+* **Adreno: `COMPOSER_OVERLAY` is the enabler** — `0x800` alone compresses, `0xb00` and `0xb03` both
+  compress, and `0x200`/`0x300` (no overlay) are linear. Two SoCs two generations apart agree, so this
+  is the family's rule, not one device's quirk.
+* **Mali: `COMPOSER_OVERLAY` is irrelevant and any CPU-readable bit is fatal** — `0x800` is linear,
+  `0x200`/`0x300` compress, and adding `CPU_READ_*` to a compressing set turns it linear.
+* **`0xb00` compresses on all three.** That matters more than it looks: it means dropping the
+  `CPU_READ` bit (which exists only for the panel dump, and only when `GNDRM_DUMP_DIR` is set) is
+  safe on Adreno *and* enables compression on Mali. It is not a vendor-conditional change.
+* **Compression is also geometry-dependent.** `0xb00` at 1080×2400 (stride 1088) came back **LINEAR**
+  on both Adreno devices while the same set at 1920×1080 compressed. Whatever the alignment rule is,
+  a session's pool can legitimately be linear at one geometry and compressed at another — which is
+  why the plane must key on the *measured* verdict rather than on the usage set alone.
+
+**M2: what the guest's own driver will accept.** A probe that asks
+`vkGetPhysicalDeviceImageFormatProperties2` for a DMA-BUF image at a given modifier, with the pool's
+`samples|color` usage, on the Mali-G720:
+
+| format | advertised modifiers | ARM AFBC 32x8 | ARM AFBC 16x16 |
+|---|---|---|---|
+| `R8G8B8A8_UNORM` | 71 | **accepted** | **accepted** |
+| `A2B10G10R10_UNORM_PACK32` | 65 | **accepted** | **accepted** |
+| `B8G8R8A8_UNORM` | 7 | refused | refused |
+
+The BGRA row is the surprise, and it is decisive for this device: its seven modifiers are all
+`0x82…`, a family no DRM header names, and no AFBC word appears at all. **The Mali driver cannot put
+AFBC on a `B8G8R8A8` image**, so the `bgra` pool layout can never be compressed there — the `rgba`
+layout is not merely preferred on Mali, it is the only one with a compressed import path.
+
+That inverts the obvious candidate for E7's gate. The `rgba`+SDR arm is the one that fails to route
+on Adreno, and it is the only layout that refuses AFBC on Mali. The arm that satisfies everything at
+once is **Mali + HDR (format 43)**: it compresses at `0xb00` (`0x08…0072`, +2.3 %), the driver
+accepts both AFBC words for it, and HDR+direct is already proven on that device
+(`direct=14506/14519`).
+
+**Adreno's driver question is unresolved, and the probe that failed is instructive.** The platform
+Adreno blob (830 and 740, measured through the *system* loader) advertises
+`EXT_image_drm_format_modifier = 0` — but the guest does not use it: sessions run Turnip, whose
+device-extension list sets `.EXT_image_drm_format_modifier = true` unconditionally
+(`tu_device.cc:387`). Probing Turnip through `VK_ICD_FILENAMES` cannot work: that variable appears
+**zero** times in `/system/lib64/libvulkan.so` (Android's loader ignores it, which is why the app
+uses adrenotools), so the probe silently measured the blob again. The driver-side evidence for
+Adreno therefore rests on the source line plus the E7 arm's own result — 2 937 AHB slot imports over
+a compressed pool with a correct picture — and not on a direct query.
+
+---
+
 ### 9.16 A black screen is a dropped copy, not a broken render
 
 Ori on the MediaTek MT6899 / Mali-G720 with `hdrEnabled: false` renders — the guest's own counters
