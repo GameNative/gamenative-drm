@@ -12712,27 +12712,13 @@ unsafe extern "C" fn gn_vkGetDeviceQueue(
         unsafe { *out = ptr::null_mut() };
         return;
     }
-    let mut gq = Box::new(GnQueue {
-        scratch: [0; GN_HANDLE_SCRATCH],
-        real: ptr::null_mut(),
-        gd,
-        next: ptr::null_mut(),
-        family,
-    });
+    let mut real: VkQueue = ptr::null_mut();
     unsafe {
         if let Some(get_queue) = (*gd).f.get_queue {
-            get_queue((*gd).real, family, index, &mut gq.real);
+            get_queue((*gd).real, family, index, &mut real);
         }
+        *out = queue_wrapper(gd, family, real);
     }
-    let gq = Box::into_raw(gq);
-    {
-        let _g = G.lock().unwrap();
-        unsafe {
-            (*gq).next = (*gd).queues;
-            (*gd).queues = gq;
-        }
-    }
-    unsafe { *out = gq.cast::<c_void>() }
 }
 
 unsafe extern "C" fn gn_vkGetDeviceQueue2(
@@ -12761,25 +12747,36 @@ unsafe extern "C" fn gn_vkGetDeviceQueue2(
         unsafe { gn_vkGetDeviceQueue(device, (*info).queueFamilyIndex, (*info).queueIndex, out) };
         return;
     };
-    let mut gq = Box::new(GnQueue {
-        scratch: [0; GN_HANDLE_SCRATCH],
-        real: ptr::null_mut(),
-        gd,
-        next: ptr::null_mut(),
-        family: unsafe { (*info).queueFamilyIndex },
-    });
+    let mut real: VkQueue = ptr::null_mut();
     unsafe {
-        real_fn((*gd).real, info, &mut gq.real);
+        real_fn((*gd).real, info, &mut real);
+        *out = queue_wrapper(gd, (*info).queueFamilyIndex, real);
     }
-    let gq = Box::into_raw(gq);
-    {
-        let _g = G.lock().unwrap();
-        unsafe {
-            (*gq).next = (*gd).queues;
-            (*gd).queues = gq;
+}
+
+/// The one wrapper for `real`. A queue is retrieved, not created: a layer that
+/// maps the queues at device create (MangoHud) looks them up again by the
+/// handle the app presents on, so a fresh wrapper per call misses there.
+unsafe fn queue_wrapper(gd: *mut GnDevice, family: u32, real: VkQueue) -> VkQueue {
+    let _g = G.lock().unwrap();
+    unsafe {
+        let mut p = (*gd).queues;
+        while !real.is_null() && !p.is_null() {
+            if (*p).real == real {
+                return p.cast::<c_void>();
+            }
+            p = (*p).next;
         }
+        let gq = Box::into_raw(Box::new(GnQueue {
+            scratch: [0; GN_HANDLE_SCRATCH],
+            real,
+            gd,
+            next: (*gd).queues,
+            family,
+        }));
+        (*gd).queues = gq;
+        gq.cast::<c_void>()
     }
-    unsafe { *out = gq.cast::<c_void>() };
 }
 
 // ------------------------------------------------- swapchain + present
