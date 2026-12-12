@@ -214,6 +214,15 @@ fn gamescope_process_engages_the_proxy_on_an_ahb_only_driver() {
         err.contains("no dma-buf import, using AHardwareBuffer import"),
         "stderr:\n{err}"
     );
+    // And the modifier extension is advertised upward even though the driver has
+    // it not: gamescope sets `m_bSupportsModifiers` from the device extension list
+    // alone, and with that false it never offers a flippable image to the pool —
+    // it chains Mesa's private WSI structs instead, which this driver rejects
+    // (`Unknown struct ... 0x3b9acdea`, then `vkAllocateMemory -> -1`).
+    assert!(
+        err.contains("advertising the name upward so the compositor offers flippable"),
+        "stderr:\n{err}"
+    );
     assert!(err.contains("via WSI proxy"), "stderr:\n{err}");
     assert!(!err.contains("payload freedreno"), "stderr:\n{err}");
 }

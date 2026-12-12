@@ -10064,15 +10064,18 @@ const AHB_EXTS: [&CStr; 2] = [
 /// the list does not mean the driver lacks it.
 static EXTERNAL_MEMORY_CORE: AtomicBool = AtomicBool::new(false);
 
-/// Set when the driver imports dma-bufs but has no
-/// `VK_EXT_image_drm_format_modifier` — measured on a MediaTek MT6899 / Mali-G720
-/// after its Android 17 update, which ships a driver that dropped the extension.
+/// Set when the active driver imports buffers but cannot describe their layout —
+/// it has no `VK_EXT_image_drm_format_modifier`. Measured on a MediaTek MT6899 /
+/// Mali-G720 after its Android 17 update, and again on a Qualcomm `qcom-849`
+/// blob (Adreno 830) whose enumerated set omits it.
 ///
-/// Such a driver can still import a LINEAR buffer: the layout is implicit in
+/// Such a driver can still take a LINEAR buffer: the layout is implicit in
 /// `VK_IMAGE_TILING_LINEAR` plus the row pitch, which needs no extension. What it
 /// cannot do is honour a modifier, so the shim stops handing it one — the export
 /// and import creates take the LINEAR-tiling shape, and the extension the shim
-/// serves to gamescope reports `DRM_FORMAT_MOD_LINEAR` only.
+/// serves to the compositor reports `DRM_FORMAT_MOD_LINEAR` only. The name is
+/// still advertised upward, because gamescope decides from the extension list
+/// whether a flippable image is offered to the pool at all.
 ///
 /// Without this the prerequisite probe refused every driver on that device and
 /// `gamescope` aborted in `CVulkanDevice::BInit` (`vkCreateInstance` returned
@@ -10141,8 +10144,22 @@ fn import_mode(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<bool> {
         ImportMode::DmaBuf => Some(false),
         ImportMode::Ahb => {
             if !has(MODIFIER_EXT) {
+                // Same rule as the dma-buf case: the shim serves the name and the
+                // entry points behind it, so it is advertised upward and never
+                // forwarded down. It matters more here than it looks — gamescope
+                // sets `m_bSupportsModifiers` from the extension list alone, and
+                // with that false a flippable image skips the modifier path
+                // entirely, so it is never offered to the pool. It then chains
+                // Mesa's private `wsi_image_create_info` instead, which a
+                // non-Mesa driver rejects: measured on qcom-849 (`Adreno 830`,
+                // driverID 8) as `Unknown struct with type 0x3b9acdea` followed by
+                // `vkAllocateMemory -> -1` and an assert in
+                // `vulkan_create_flat_texture` before the first frame.
+                MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
                 crate::logi!(
-                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers"
+                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers, \
+                     and advertising the name upward so the compositor offers flippable \
+                     images to the pool (LINEAR only, never forwarded down)"
                 );
             }
             Some(true)
