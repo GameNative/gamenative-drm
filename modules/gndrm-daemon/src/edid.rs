@@ -16,6 +16,13 @@
 //!   (0 = unset), `v` = `round(32 * log2(nits / 50))`.
 //! * desired content min luminance: `max * (v/255)^2 / 100` cd/m² where `max`
 //!   is the *decoded* max above, `v` = `round(255 * sqrt(min * 100 / max))`.
+//!
+//! The base block's chromaticity coordinates carry the primaries, and they
+//! follow the session: BT.2020 in an HDR session, Rec.709 in an SDR one. The
+//! extension's Colorimetry Data Block and the coordinates are two halves of one
+//! answer — no reader takes the primaries from the block itself — so a 709
+//! coordinates table under a `bt2020_rgb` claim hands a client the wrong gamut
+//! to master in.
 
 use gndrm_uapi::mode::*;
 
@@ -28,6 +35,20 @@ const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
 /// BT.709 / sRGB primaries, the set gamescope assumes when the EDID carries
 /// none. Encoded 10-bit as `round(coord * 1024)`.
 const PRIMARIES_709: [(f32, f32); 3] = [(0.640, 0.330), (0.300, 0.600), (0.150, 0.060)];
+
+/// BT.2020 primaries, the container the CTA block advertises in an HDR session.
+///
+/// The chromaticity block and the CTA Colorimetry Data Block answer the same
+/// question and must not disagree. Every reader takes the coordinates from the
+/// chromaticity block — gamescope into `DisplayColorimetry`
+/// (`DRMBackend.cpp:2837-2852`), DXVK into `DXGI_OUTPUT_DESC1`'s primaries
+/// (`wsi_edid.cpp:57-62` → `dxgi_output.cpp:254-261`) — and none of them watch
+/// the Colorimetry Data Block for the primaries themselves. Writing 709 there
+/// while the extension claims `bt2020_rgb` told a client to master in 709 for a
+/// panel being driven in BT.2020/PQ, which on the direct present route has no
+/// conversion stage behind it to absorb the difference.
+const PRIMARIES_2020: [(f32, f32); 3] = [(0.708, 0.292), (0.170, 0.797), (0.131, 0.046)];
+
 const WHITE_D65: (f32, f32) = (0.3127, 0.3290);
 
 /// CTA-861 extended data-block tags.
@@ -56,7 +77,17 @@ pub fn build(cap: Option<HdrCapability>, mode: &DrmModeModeinfo, panel: &PanelDe
     base[20] = 0x80; // digital input, interface unspecified
     base[23] = 0x78; // gamma 2.20
     base[24] = 0x02; // first detailed timing is the preferred timing
-    write_chromaticity(&mut base, PRIMARIES_709, WHITE_D65);
+    // The primaries follow the session: an HDR connector is driven in BT.2020/PQ,
+    // so its coordinates must say so, and an SDR one stays 709.
+    write_chromaticity(
+        &mut base,
+        if cap.is_some() {
+            PRIMARIES_2020
+        } else {
+            PRIMARIES_709
+        },
+        WHITE_D65,
+    );
     // Standard timings: the "unused" code (0x01 0x01), not all-zero.
     for b in &mut base[38..54] {
         *b = 0x01;
@@ -361,6 +392,58 @@ mod tests {
             let v = encode_max_luminance(nits);
             let back = decode_max_luminance(v);
             assert!((back - nits).abs() / nits < 0.05, "{nits} -> {v} -> {back}");
+        }
+    }
+
+    /// Decode the chromaticity block back to coordinates, the way a reader does.
+    /// `u16` arithmetic: the 8-bit high part shifted left by 2 does not fit a `u8`.
+    fn decode_primaries(edid: &[u8]) -> [(f32, f32); 3] {
+        let dec = |hi: u8, lo_byte: u8, shift: u32| {
+            f32::from((u16::from(hi) << 2) | u16::from((lo_byte >> shift) & 3)) / 1024.0
+        };
+        [
+            (dec(edid[27], edid[25], 6), dec(edid[28], edid[25], 4)),
+            (dec(edid[29], edid[25], 2), dec(edid[30], edid[25], 0)),
+            (dec(edid[31], edid[26], 6), dec(edid[32], edid[26], 4)),
+        ]
+    }
+
+    /// The two halves of the answer have to agree. A 709 coordinates table under
+    /// a `bt2020_rgb` claim is what told a title to master in the wrong gamut for
+    /// a panel being driven in BT.2020/PQ, with no conversion behind the direct
+    /// route to absorb it.
+    #[test]
+    fn an_hdr_connector_declares_the_primaries_it_is_driven_in() {
+        let cap = HdrCapability {
+            max_nits: 420.0,
+            fall_nits: 420.0,
+            min_nits: 0.323,
+        };
+        let edid = build(Some(cap), &mode(), &PanelDesc::default());
+        let got = decode_primaries(&edid);
+        for (i, want) in PRIMARIES_2020.iter().enumerate() {
+            assert!(
+                (got[i].0 - want.0).abs() < 0.001 && (got[i].1 - want.1).abs() < 0.001,
+                "primary {i}: got {:?} want {want:?}",
+                got[i]
+            );
+        }
+        // And the extension still claims the matching container.
+        assert_eq!(edid[128 + 6], 0x80, "bt2020_rgb");
+    }
+
+    /// The SDR arm is unchanged: nothing there is driven in BT.2020, so nothing
+    /// there may claim its primaries.
+    #[test]
+    fn an_sdr_connector_still_declares_rec_709() {
+        let edid = build(None, &mode(), &PanelDesc::default());
+        let got = decode_primaries(&edid);
+        for (i, want) in PRIMARIES_709.iter().enumerate() {
+            assert!(
+                (got[i].0 - want.0).abs() < 0.001 && (got[i].1 - want.1).abs() < 0.001,
+                "primary {i}: got {:?} want {want:?}",
+                got[i]
+            );
         }
     }
 }

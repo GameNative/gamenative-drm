@@ -5190,7 +5190,7 @@ fn build_show(
                 static ONCE: core::sync::atomic::AtomicBool =
                     core::sync::atomic::AtomicBool::new(false);
                 if !ONCE.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                    asc_log!(
+                    log_always!(
                         "{}",
                         format_args!("gndrm-daemon: asc hdr metadata cta861_3={} smpte2086={} cap={}",
                             api.st_set_hdr_metadata_cta861_3.is_some(),
