@@ -5071,6 +5071,20 @@ unsafe extern "C" fn gn_vkCreateImage(
     if let Some(r) = unsafe { crate::export::try_create_import_image(gd, ci, alloc, out) } {
         return r;
     }
+    // Mesa's `wsi_image_create_info` is a hint to Mesa's allocator that this
+    // image is for scan-out. A driver that is not Mesa does not know the sType
+    // and may reject the whole create, so the node is cut for the duration of
+    // the call and put back afterwards (see `mesa_wsi_must_be_cut`).
+    let _cut = if mesa_wsi_must_be_cut() {
+        unsafe {
+            cut_pnext(
+                &mut (*(ci as *mut VkImageCreateInfo)).pNext,
+                MESA_WSI_IMAGE_CREATE_INFO,
+            )
+        }
+    } else {
+        None
+    };
     let res = unsafe { (*gd).f.create_image.unwrap()((*gd).real, ci, alloc, out) };
     // Gate first: when GNDRM_LOG_VKSHIM is off (the default) this is one flag
     // load and a branch — no lock, no map insert, no formatting. The detector
@@ -7141,6 +7155,26 @@ static SHIM_HANDLERS: &[(&CStr, HandlerScope, PFN_vkVoidFunction)] = &[
         },
     ),
     (
+        c"vkGetPhysicalDeviceFormatProperties2",
+        HandlerScope::ProxyOnly,
+        unsafe {
+            std::mem::transmute(
+                crate::export::gn_vkGetPhysicalDeviceFormatProperties2
+                    as unsafe extern "C" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2),
+            )
+        },
+    ),
+    (
+        c"vkGetPhysicalDeviceFormatProperties2KHR",
+        HandlerScope::ProxyOnly,
+        unsafe {
+            std::mem::transmute(
+                crate::export::gn_vkGetPhysicalDeviceFormatProperties2
+                    as unsafe extern "C" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2),
+            )
+        },
+    ),
+    (
         c"vkGetImageSubresourceLayout",
         HandlerScope::Always,
         unsafe {
@@ -7216,8 +7250,10 @@ static SHIM_HANDLERS: &[(&CStr, HandlerScope, PFN_vkVoidFunction)] = &[
     ),
 ];
 
-const EXPORT_EMU_NAMES: [&CStr; 7] = [
+const EXPORT_EMU_NAMES: [&CStr; 9] = [
     c"vkDestroyImage",
+    c"vkGetPhysicalDeviceFormatProperties2",
+    c"vkGetPhysicalDeviceFormatProperties2KHR",
     c"vkUpdateDescriptorSets",
     c"vkGetPhysicalDeviceImageFormatProperties2",
     c"vkGetPhysicalDeviceImageFormatProperties2KHR",
@@ -7252,6 +7288,15 @@ fn export_emu_gated(name: &CStr) -> bool {
         || name == c"vkGetPhysicalDeviceProperties2"
         || name == c"vkGetPhysicalDeviceProperties2KHR"
     {
+        return false;
+    }
+    // `vkAllocateMemory` stays intercepted whenever the driver cannot read
+    // Mesa's private WSI structures, even with the export emulation off: the
+    // cut that removes them (see `proxy::mesa_wsi_must_be_cut`) is the only
+    // thing between gamescope and a device that refuses the allocation. It
+    // does not need the emulation — the handler forwards straight to the
+    // driver once its chain is clean.
+    if name == c"vkAllocateMemory" && crate::proxy::mesa_wsi_must_be_cut() {
         return false;
     }
     (!crate::export::enabled() && EXPORT_EMU_NAMES.contains(&name))
@@ -8108,6 +8153,78 @@ mod tests {
     }
 
     #[test]
+    fn a_mesa_wsi_node_is_cut_for_the_driver_call_and_put_back_after() {
+        // gamescope chains Mesa's private Android WSI structures on every
+        // flippable image. A driver that is not Mesa does not know the sType:
+        // on qcom-849 `vkCreateImage` logged "Unknown struct with type
+        // 0x3b9acdea", the allocation that followed returned -1, and gamescope
+        // aborted in `vulkan_create_flat_texture` before the first frame. The
+        // node is cut for the call only, because the chain belongs to the
+        // caller and it may hold on to it.
+        let mut tail = VkBaseOutStructure {
+            sType: 0x1234,
+            pNext: ptr::null_mut(),
+        };
+        let mut middle = VkBaseOutStructure {
+            sType: MESA_WSI_IMAGE_CREATE_INFO,
+            pNext: &mut tail,
+        };
+        let mut head = VkBaseOutStructure {
+            sType: 0x5678,
+            pNext: &mut middle,
+        };
+        let mut chain: *const c_void = &mut head as *mut VkBaseOutStructure as *const c_void;
+        {
+            let cut = unsafe { cut_pnext(&mut chain, MESA_WSI_IMAGE_CREATE_INFO) };
+            assert!(cut.is_some(), "the Mesa node is found");
+            let h = chain as *mut VkBaseOutStructure;
+            assert_eq!(
+                unsafe { (*(*h).pNext).sType },
+                0x1234,
+                "the cut spliced the chain past the node"
+            );
+        }
+        let h = chain as *mut VkBaseOutStructure;
+        let m = unsafe { (*h).pNext };
+        assert_eq!(
+            unsafe { (*m).sType },
+            MESA_WSI_IMAGE_CREATE_INFO,
+            "dropping the guard restored the chain"
+        );
+        assert_eq!(
+            unsafe { (*(*m).pNext).sType },
+            0x1234,
+            "the rest of the chain is untouched"
+        );
+    }
+
+    #[test]
+    fn a_chain_without_a_mesa_node_is_left_alone() {
+        let mut tail = VkBaseOutStructure {
+            sType: 0x1234,
+            pNext: ptr::null_mut(),
+        };
+        let mut chain: *const c_void = &mut tail as *mut VkBaseOutStructure as *const c_void;
+        assert!(unsafe { cut_pnext(&mut chain, MESA_WSI_IMAGE_CREATE_INFO) }.is_none());
+        let h = chain as *mut VkBaseOutStructure;
+        assert_eq!(unsafe { (*h).sType }, 0x1234, "the head is unchanged");
+        assert!(unsafe { (*h).pNext }.is_null(), "nothing was spliced in");
+    }
+
+    #[test]
+    fn only_a_known_non_mesa_driver_has_its_wsi_structs_cut() {
+        // 0 is "the probe never read an ID", not "not Mesa": cutting on an
+        // unknown driver would take the scan-out hint away from the payload's
+        // own Turnip, which is the driver every other session runs on.
+        DRIVER_ID.store(0, Ordering::Relaxed);
+        assert!(!mesa_wsi_must_be_cut(), "unknown driver passes the chain through");
+        DRIVER_ID.store(18, Ordering::Relaxed); // MESA_TURNIP
+        assert!(!mesa_wsi_must_be_cut(), "Turnip keeps its scan-out hint");
+        DRIVER_ID.store(8, Ordering::Relaxed); // QUALCOMM_PROPRIETARY, measured
+        assert!(mesa_wsi_must_be_cut(), "the Qualcomm blob gets a clean chain");
+    }
+
+    #[test]
     fn a_driver_without_the_modifier_extension_is_still_usable() {
         let full: [&CStr; 5] = [
             c"VK_KHR_external_memory",
@@ -8144,6 +8261,31 @@ mod tests {
         let bare_has = has_in(&bare);
         assert_eq!(decide_import(&bare_has, false), None);
         assert_eq!(decide_import(&bare_has, true), None);
+
+        // A packaged Android vendor blob (Qualcomm `qcom-849`, Vulkan 1.4.304) reports
+        // `VK_ANDROID_external_memory_android_hardware_buffer` and no dma-buf extension at
+        // all. The design's transport is the `AHardwareBuffer`, so that driver is usable —
+        // for gamescope too, whose export emulation imports the pool buffer by handle.
+        let qcom: [&CStr; 2] = [
+            c"VK_KHR_external_memory",
+            c"VK_ANDROID_external_memory_android_hardware_buffer",
+        ];
+        let qcom_has = has_in(&qcom);
+        assert_eq!(decide_import(&qcom_has, true), Some(ImportMode::Ahb));
+        // Xwayland is the one process left out: it never imports a pool buffer.
+        assert_eq!(decide_import(&qcom_has, false), None);
+
+        // Either route on a driver without the modifier extension means nothing may
+        // describe its layout as a modifier -- the flag that has the shim serve those
+        // entry points and advertise the name upward, so gamescope asks for modifier
+        // tiling and the pool is reached. Leaving it unset on the AHB route cost the
+        // first frame: `Cannot import FB to DRM: format 0x0`.
+        assert!(layout_indescribable(ImportMode::Ahb, false));
+        assert!(layout_indescribable(ImportMode::DmaBufLinearOnly, false));
+        assert!(!layout_indescribable(ImportMode::DmaBuf, true));
+        // A driver that has the extension keeps it, whatever route it takes.
+        assert!(!layout_indescribable(ImportMode::Ahb, true));
+        assert!(!layout_indescribable(ImportMode::DmaBufLinearOnly, true));
     }
 
     /// Only the scan-out pool's layout is accepted by default, so a guest cannot
@@ -8362,6 +8504,35 @@ mod tests {
         assert_eq!(copy_size(1, &copy), (960, 540));
         assert_eq!(copy_size(0, &copy), (0, 0));
         assert_eq!(copy_size(1, std::ptr::null()), (0, 0));
+    }
+
+    /// The KHR spelling is offered upward only where the driver offers neither
+    /// spelling, and only when the opt-in is set.
+    ///
+    /// This is the shape that makes `GN_VKSHIM_FORCE_GPL` safe to leave in the
+    /// tree: a driver that lists the name (Turnip) or the EXT name (which already
+    /// gets the alias) is untouched, so only a configuration that cannot run DXVK
+    /// 2.x at all today changes behaviour.
+    #[test]
+    fn gpl_khr_is_offered_only_where_the_driver_offers_neither_spelling() {
+        assert!(gpl_khr_should_advertise(false, false, true));
+        assert!(!gpl_khr_should_advertise(false, false, false));
+        assert!(!gpl_khr_should_advertise(true, false, true));
+        assert!(!gpl_khr_should_advertise(true, true, true));
+        assert!(!gpl_khr_should_advertise(false, true, true));
+    }
+
+    /// The KHR spelling never reaches a driver that does not list it.
+    ///
+    /// `vkCreateDevice` fails the whole call with `VK_ERROR_EXTENSION_NOT_PRESENT`
+    /// when asked for a name the driver does not export, and gamescope enables every
+    /// name it enumerates — so a missing strip here takes the session down before
+    /// the first frame rather than misbehaving quietly.
+    #[test]
+    fn gpl_khr_is_withheld_from_a_driver_that_does_not_list_it() {
+        assert!(gpl_khr_should_strip(true, false));
+        assert!(!gpl_khr_should_strip(true, true));
+        assert!(!gpl_khr_should_strip(false, false));
     }
 }
 
@@ -9956,9 +10127,11 @@ const AHB_EXTS: [&CStr; 2] = [
 /// the list does not mean the driver lacks it.
 static EXTERNAL_MEMORY_CORE: AtomicBool = AtomicBool::new(false);
 
-/// Set when the driver imports dma-bufs but has no
-/// `VK_EXT_image_drm_format_modifier` — measured on a MediaTek MT6899 / Mali-G720
-/// after its Android 17 update, which ships a driver that dropped the extension.
+/// Set when the driver has no `VK_EXT_image_drm_format_modifier`, whatever route
+/// its images take — measured on a MediaTek MT6899 / Mali-G720 after its Android 17
+/// update, which ships a driver that dropped the extension, and again on a Qualcomm
+/// blob (`qcom-849`, Adreno 830) that never had it and imports by
+/// `AHardwareBuffer` instead of by dma-buf.
 ///
 /// Such a driver can still import a LINEAR buffer: the layout is implicit in
 /// `VK_IMAGE_TILING_LINEAR` plus the row pitch, which needs no extension. What it
@@ -9982,6 +10155,47 @@ pub fn modifier_ext_absent() -> bool {
 /// printed, so a per-device query does not repeat it.
 static MOD_EXT_FAKED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the KHR spelling of the graphics-pipeline-library extension has been
+/// advertised upward on a driver that lists only the EXT spelling.
+static GPL_KHR_ALIASED: AtomicBool = AtomicBool::new(false);
+
+/// Set once the driver's two pipeline-library names have been reported, so the
+/// diagnostic costs one branch after the first query.
+static GPL_LISTED: AtomicBool = AtomicBool::new(false);
+
+/// Set once the KHR spelling of the pipeline-library extension has been
+/// advertised upward on a driver that lists neither spelling, under
+/// `GN_VKSHIM_FORCE_GPL`.
+static GPL_KHR_FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `GN_VKSHIM_FORCE_GPL=1` asks the shim to offer the KHR spelling to a
+/// driver that lists neither spelling. Read once: the extension list is queried
+/// per physical device.
+fn gpl_khr_forced() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("GN_VKSHIM_FORCE_GPL").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether the KHR pipeline-library name should be offered upward beyond what the
+/// driver lists.
+///
+/// Only a driver that lists *neither* spelling is touched: one that lists the EXT
+/// name already gets the alias, and one that lists the KHR name needs nothing. So
+/// no driver that can serve the name today changes behaviour.
+fn gpl_khr_should_advertise(has_khr: bool, has_ext: bool, forced: bool) -> bool {
+    !has_khr && !has_ext && forced
+}
+
+/// Whether the KHR pipeline-library name must be kept away from the driver.
+///
+/// An unreadable extension list (`list_readable` false) keeps the old behaviour, as
+/// everywhere else here: nothing is stripped on a guess.
+fn gpl_khr_should_strip(list_readable: bool, driver_lists_khr: bool) -> bool {
+    list_readable && !driver_lists_khr
+}
+
 /// How slots reach the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImportMode {
@@ -9993,6 +10207,15 @@ enum ImportMode {
     Ahb,
 }
 
+/// Whether entering `mode` means nothing may describe this driver's layout as a
+/// modifier: it does not have `VK_EXT_image_drm_format_modifier`, and neither route
+/// needs one (the dma-buf route takes LINEAR tiling, the `AHardwareBuffer` route a
+/// plain image). A driver that *does* list the extension keeps it, whatever route
+/// it takes.
+fn layout_indescribable(mode: ImportMode, has_modifier: bool) -> bool {
+    !has_modifier && matches!(mode, ImportMode::Ahb | ImportMode::DmaBufLinearOnly)
+}
+
 /// [`import_mode`]'s decision, without the side effects.
 fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportMode> {
     let ahb = allow_ahb && AHB_EXTS.iter().all(|e| has(e));
@@ -10000,11 +10223,8 @@ fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportM
         if has(MODIFIER_EXT) {
             return Some(ImportMode::DmaBuf);
         }
-        // dma-buf import is available, a modifier is not. A guest prefers the
-        // route its own device has proven — the `AHardwareBuffer` import needs no
-        // extension and is what an Adreno system driver takes anyway — while a
-        // process that can only import dma-bufs (gamescope, which imports the
-        // clients' buffers) continues in LINEAR-only mode rather than not starting.
+        // dma-buf import is available, a modifier is not. A driver without the
+        // modifier extension can still take a LINEAR image, so it is a mode.
         return Some(if ahb {
             ImportMode::Ahb
         } else {
@@ -10024,18 +10244,28 @@ fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportM
 fn import_mode(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<bool> {
     let core = EXTERNAL_MEMORY_CORE.load(Ordering::Relaxed);
     let has = |e: &CStr| has(e) || (core && e == c"VK_KHR_external_memory");
-    match decide_import(&has, allow_ahb)? {
+    let mode = decide_import(&has, allow_ahb)?;
+    // The flag is what makes the shim serve the modifier entry points itself and
+    // advertise the name upward, which is how gamescope is told it may ask for
+    // modifier tiling at all. Setting it only on the dma-buf route left the AHB
+    // route without it: gamescope then read the device as modifier-less, never
+    // created a modifier-tiled scan-out image, and the pool went unused -- the
+    // first frame never reached the panel (`Cannot import FB to DRM: format 0x0`).
+    if layout_indescribable(mode, has(MODIFIER_EXT)) {
+        MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
+    }
+    match mode {
         ImportMode::DmaBuf => Some(false),
         ImportMode::Ahb => {
             if !has(MODIFIER_EXT) {
                 crate::logi!(
-                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers"
+                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers, \
+                     and the shim describes their layout itself"
                 );
             }
             Some(true)
         }
         ImportMode::DmaBufLinearOnly => {
-            MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
             crate::logi!(
                 "proxy prereq: no {MODIFIER_EXT:?}; dma-buf import is LINEAR-only, \
                  so nothing may describe this driver's layout as a modifier"
@@ -10086,8 +10316,11 @@ fn dev_exts_satisfied(
     }
 }
 
-/// `allow_ahb` admits a driver that can import only `AHardwareBuffer`s. Only a
-/// guest process may take that: gamescope itself imports client dma-bufs.
+/// `allow_ahb` admits a driver that can import only `AHardwareBuffer`s. Any process
+/// on the route may take that: the pool buffer is an `AHardwareBuffer` and
+/// `export.rs` imports it as one whenever a dma-buf create is refused, gamescope
+/// included. Xwayland is the one process left out, and only because it never
+/// imports a pool buffer at all.
 pub fn device_prereqs(gipa: GipaFn, allow_ahb: bool) -> bool {
     log_real_instance_surface(gipa);
     let create_inst: Option<PFN_vkCreateInstance> =
@@ -10156,6 +10389,7 @@ fn probe_instance(
                     let device_api = get_props.map_or(0, |f| unsafe {
                         let mut p: VkPhysicalDeviceProperties = std::mem::zeroed();
                         f(pd, &mut p);
+                        DRIVER_ID.store(read_driver_id(gipa, inst, pd), Ordering::Relaxed);
                         crate::logi!("proxy prereq: device '{}' api {} vendor {:#x} device {:#x} driver {:#x} ({n} physical devices)",
                             CStr::from_ptr(p.deviceName.as_ptr()).to_string_lossy(),
                             api_str(p.apiVersion),
@@ -10190,6 +10424,152 @@ fn probe_instance(
 }
 
 // ------------------------------------------- the real loader's instance surface
+
+/// The driver's own `driverID`, captured by the prerequisite probe. 0 until a
+/// probe has read it, which is what "unknown" means below.
+static DRIVER_ID: AtomicU32 = AtomicU32::new(0);
+
+/// `VkPhysicalDeviceProperties2`, whose `properties` member the shim reads by
+/// offset elsewhere (`placed.rs`); only the head matters here.
+#[repr(C)]
+struct Props2Head {
+    s_type: VkStructureType,
+    p_next: *mut c_void,
+    properties: VkPhysicalDeviceProperties,
+}
+
+/// `VkPhysicalDeviceDriverProperties`: the only home of `driverID`.
+#[repr(C)]
+struct DriverProps {
+    s_type: VkStructureType,
+    p_next: *mut c_void,
+    driver_id: u32,
+    driver_name: [c_char; 256],
+    driver_info: [c_char; 256],
+    conformance: [u8; 4],
+}
+
+const STYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1000059001;
+const STYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: VkStructureType = 1000196000;
+
+/// Ask the driver which implementation it is, for `VK_DRIVER_ID_*`.
+///
+/// `driverID` is not in `VkPhysicalDeviceProperties`; it lives in the
+/// `VK_KHR_driver_properties` struct, reached through
+/// `vkGetPhysicalDeviceProperties2`. Returns 0 when the driver has neither,
+/// which callers must read as "not known", not as "not Mesa".
+unsafe fn read_driver_id(gipa: GipaFn, inst: VkInstance, pd: VkPhysicalDevice) -> u32 {
+    type Pfn = unsafe extern "C" fn(VkPhysicalDevice, *mut Props2Head);
+    let sym = unsafe { gipa(inst, c"vkGetPhysicalDeviceProperties2".as_ptr()) }
+        .or_else(|| unsafe { gipa(inst, c"vkGetPhysicalDeviceProperties2KHR".as_ptr()) });
+    let Some(get2) = (unsafe { std::mem::transmute::<PFN_vkVoidFunction, Option<Pfn>>(sym) })
+    else {
+        return 0;
+    };
+    let mut dp = DriverProps {
+        s_type: STYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+        p_next: ptr::null_mut(),
+        driver_id: 0,
+        driver_name: [0; 256],
+        driver_info: [0; 256],
+        conformance: [0; 4],
+    };
+    let mut p2 = Props2Head {
+        s_type: STYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        p_next: &mut dp as *mut DriverProps as *mut c_void,
+        properties: unsafe { std::mem::zeroed() },
+    };
+    unsafe { get2(pd, &mut p2) };
+    dp.driver_id
+}
+
+/// Whether the driver behind the shim is Mesa.
+///
+/// The IDs are the registry's `VK_DRIVER_ID_*_MESA_*` values, taken from
+/// `vk.xml`. A vendor blob answers its own (Qualcomm is 8), and the distinction
+/// matters for exactly one thing: the private Android WSI structures Mesa
+/// defines below. Unknown (0) counts as *not* Mesa only when a probe has
+/// actually read an ID; before that every chain is passed through unchanged.
+fn driver_is_mesa() -> bool {
+    matches!(
+        DRIVER_ID.load(Ordering::Relaxed),
+        // RADV, INTEL_OPEN_SOURCE_MESA, LLVMPIPE, TURNIP, PANVK, VENUS, DOZEN,
+        // NVK, IMAGINATION_OPEN_SOURCE_MESA, AGXV.
+        3 | 6 | 13 | 18 | 20 | 22 | 23 | 24 | 25 | 26
+    )
+}
+
+/// `wsi_image_create_info`, Mesa's private Android structure: `.scanout = VK_TRUE`
+/// asks the driver for memory it can scan out. gamescope chains it on every
+/// flippable image.
+const MESA_WSI_IMAGE_CREATE_INFO: VkStructureType = 1000001002;
+
+/// `wsi_memory_allocate_info`, the counterpart that carries the same request
+/// through `vkAllocateMemory`.
+pub(crate) const MESA_WSI_MEMORY_ALLOCATE_INFO: VkStructureType = 1000001003;
+
+/// Whether a chain headed for this driver has to lose Mesa's private WSI nodes.
+///
+/// Neither structure has an extension name to gate on -- Mesa keys them by the
+/// numeric `sType` alone -- so a driver that is not Mesa cannot know what they
+/// mean. Two of them reject the chain outright instead of ignoring it: on a
+/// Qualcomm blob (qcom-849, Adreno 830) `vkCreateImage` logged
+///
+/// ```text
+/// Unknown struct with type 0x3b9acdea provided to vkCreateImage
+/// ```
+///
+/// and the following `vkAllocateMemory` returned -1, which aborted gamescope in
+/// `vulkan_create_flat_texture` before the first frame. The structures are only
+/// a hint to Mesa's allocator about scan-out; the shim exports the pool buffer
+/// itself, so a driver without that allocator loses nothing when they are cut.
+pub(crate) fn mesa_wsi_must_be_cut() -> bool {
+    DRIVER_ID.load(Ordering::Relaxed) != 0 && !driver_is_mesa()
+}
+
+/// A node cut out of a caller's `pNext` chain, put back when this is dropped.
+///
+/// The nodes belong to the caller, so a cut is only ever held for the duration
+/// of one driver call: `slot` points at whatever held the node -- the chain's
+/// head pointer or the previous node's `pNext` -- and writing the node's
+/// address back restores the chain exactly, since a cut never modifies the node
+/// itself.
+pub(crate) struct PnextCut {
+    slot: *mut *const c_void,
+    node: *mut VkBaseOutStructure,
+}
+
+impl Drop for PnextCut {
+    fn drop(&mut self) {
+        unsafe { *self.slot = self.node as *const c_void }
+    }
+}
+
+/// Cut the first node with `stype` out of the chain rooted at `head`.
+///
+/// Returns `None` when the chain has no such node, so a caller pays nothing for
+/// the common case.
+///
+/// # Safety
+/// `head` must point at a live chain whose nodes outlive the returned guard.
+pub(crate) unsafe fn cut_pnext(
+    head: *mut *const c_void,
+    stype: VkStructureType,
+) -> Option<PnextCut> {
+    let mut slot = head;
+    let mut p = unsafe { *head as *mut VkBaseOutStructure };
+    while !p.is_null() {
+        let next = unsafe { (*p).pNext };
+        if unsafe { (*p).sType } == stype {
+            unsafe { *slot = next as *const c_void };
+            crate::logf!("proxy: cut Mesa WSI struct {:#x} from the chain", stype);
+            return Some(PnextCut { slot, node: p });
+        }
+        slot = unsafe { &mut (*p).pNext as *mut *mut VkBaseOutStructure as *mut *const c_void };
+        p = next;
+    }
+    None
+}
 
 fn api_str(v: u32) -> String {
     format!("{}.{}.{}", (v >> 22) & 0x7F, (v >> 12) & 0x3FF, v & 0xFFF)
@@ -10676,7 +11056,7 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
                 extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
                 specVersion: 0,
             };
-            n as usize + 5 + shim_wsi.len()
+            n as usize + 8 + shim_wsi.len()
         ];
         let mut got = n;
         let res = real(pd, layer, &mut got, buf.as_mut_ptr());
@@ -10688,6 +11068,8 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
         let mut has_robustness2 = false;
         let mut has_placed = false;
         let mut has_modifier_ext = false;
+        let mut has_gpl_ext = false;
+        let mut has_gpl_khr = false;
         let mut has_divisor_ext = false;
         let mut has_divisor_khr = false;
         for i in 0..got as usize {
@@ -10713,6 +11095,12 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             if name == MODIFIER_EXT {
                 has_modifier_ext = true;
             }
+            if name == c"VK_EXT_graphics_pipeline_library" {
+                has_gpl_ext = true;
+            }
+            if name == c"VK_KHR_pipeline_library" {
+                has_gpl_khr = true;
+            }
             if name == crate::divisor::EXT_NAME {
                 has_divisor_ext = true;
             }
@@ -10721,6 +11109,81 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             }
             buf[kept] = buf[i];
             kept += 1;
+        }
+        // `VK_KHR_pipeline_library` is the older name of
+        // `VK_EXT_graphics_pipeline_library`, and the registry makes the KHR
+        // name an alias the EXT one inherits. A driver may therefore list only
+        // the EXT name and still implement both -- but DXVK v2.7 refuses the
+        // adapter on the *KHR* name alone:
+        //
+        //   Found device: Adreno (TM) 830 (Qualcomm Technologies Inc. ...)
+        //   Skipping: Device does not support required feature
+        //   'khrPipelineLibrary' (extension: VK_KHR_pipeline_library)
+        //
+        // which is what a Qualcomm blob (qcom-849, Adreno 830) gets. The alias
+        // is advertised only when the driver really lists the EXT name: it is
+        // the same functionality under the other spelling, so nothing is being
+        // claimed that the driver cannot honour. A driver that lists neither is
+        // left alone -- DXVK's refusal is then the truth.
+        if !has_gpl_khr && has_gpl_ext && kept < buf.len() {
+            let mut prop = VkExtensionProperties {
+                extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                specVersion: 1,
+            };
+            for (j, b) in c"VK_KHR_pipeline_library".to_bytes().iter().enumerate() {
+                prop.extensionName[j] = *b as std::os::raw::c_char;
+            }
+            buf[kept] = prop;
+            kept += 1;
+            if !GPL_KHR_ALIASED.swap(true, Ordering::Relaxed) {
+                crate::logf!(
+                    "proxy: advertised VK_KHR_pipeline_library as the alias of \
+                     VK_EXT_graphics_pipeline_library (the driver lists only the EXT name)"
+                );
+            }
+        }
+        // `GN_VKSHIM_FORCE_GPL=1`: a driver that lists *neither* spelling — a
+        // Qualcomm blob enumerates neither, though both strings are in the binary —
+        // is offered the KHR name anyway. DXVK v2.7 requires that name at
+        // adapter-selection time (`ENABLE_EXT(khrPipelineLibrary, true)` in its
+        // `dxvk_device_info.cpp`) and refuses its only adapter without it, while it
+        // only *uses* pipeline libraries when the EXT feature is present — which it
+        // is not on such a driver, so the name is never exercised: DXVK logs
+        // "Graphics pipeline libraries not supported" and builds monolithic
+        // pipelines, the same path 2.6 and 3.x already take there.
+        //
+        // Opt-in, and the app sets it only for a qcom wrapper driver. The name is
+        // stripped again at `vkCreateDevice`: a driver that does not export a name
+        // fails the whole create with `VK_ERROR_EXTENSION_NOT_PRESENT`, and
+        // gamescope enables every name it sees.
+        if gpl_khr_should_advertise(has_gpl_khr, has_gpl_ext, gpl_khr_forced())
+            && kept < buf.len()
+        {
+            let mut prop = VkExtensionProperties {
+                extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                specVersion: 1,
+            };
+            for (j, b) in c"VK_KHR_pipeline_library".to_bytes().iter().enumerate() {
+                prop.extensionName[j] = *b as std::os::raw::c_char;
+            }
+            buf[kept] = prop;
+            kept += 1;
+            if !GPL_KHR_FORCED.swap(true, Ordering::Relaxed) {
+                crate::logf!(
+                    "proxy: advertised VK_KHR_pipeline_library for GN_VKSHIM_FORCE_GPL \
+                     (the driver lists neither pipeline-library name; DXVK 2.x refuses \
+                     the adapter without it, and it is answered by nobody: the driver \
+                     never receives it)"
+                );
+            }
+        }
+        if !GPL_LISTED.swap(true, Ordering::Relaxed) {
+            crate::logi!(
+                "proxy: driver pipeline-library names: VK_EXT_graphics_pipeline_library={} \
+                 VK_KHR_pipeline_library={}",
+                has_gpl_ext,
+                has_gpl_khr
+            );
         }
         if !has_hdr_metadata {
             // The proxy answers `vkSetHdrMetadataEXT` itself, so the extension
@@ -12210,6 +12673,16 @@ unsafe extern "C" fn gn_vkCreateDevice(
     }
     let strip_robustness2 = ROBUSTNESS2_FAKED.load(Ordering::Relaxed);
     let have = unsafe { driver_device_exts(gi, pd) };
+    // `VK_KHR_pipeline_library` is offered upward to a driver that does not list it
+    // (see `gn_vkEnumerateDeviceExtensionProperties`) and must never be forwarded:
+    // a driver that does not export a name fails the whole create with
+    // `VK_ERROR_EXTENSION_NOT_PRESENT`, and gamescope enables every name it sees.
+    // Decided against the driver's own list, so a driver that ships the name
+    // (Turnip) still receives it.
+    let strip_gpl_khr = gpl_khr_should_strip(
+        !have.is_empty(),
+        have.iter().any(|h| h.as_c_str() == c"VK_KHR_pipeline_library"),
+    );
     // An unreadable extension list keeps the dma-buf path, as before.
     let import_ahb = !have.is_empty()
         && import_mode(&|e: &CStr| have.iter().any(|h| h.as_c_str() == e), AHB_IMPORT_ALLOWED.load(Ordering::Relaxed))
@@ -12282,6 +12755,7 @@ unsafe extern "C" fn gn_vkCreateDevice(
             // gamescope's device create, which enables every extension it sees).
             // The shim answers those entry points itself.
             || (modifier_ext_absent() && n_ == MODIFIER_EXT)
+            || (strip_gpl_khr && n_ == c"VK_KHR_pipeline_library")
         {
             crate::logf!("proxy device: masking {}",
                 n_.to_string_lossy());
@@ -13853,3 +14327,4 @@ unsafe fn slot_make_buffer(sc: *mut GnSwapchain, s: *mut GnSlot) -> *mut wl_prox
         buf
     }
 }
+

@@ -144,6 +144,9 @@ type IcdGipaFn = Option<unsafe extern "C" fn(VkInstance, *const c_char) -> PFN_v
 /// constant that never advanced, so every rebuild reported the same date.
 pub const SHIM_BUILD: &str = env!("GN_SHIM_BUILD");
 
+/// The modifier extension the shim serves itself when a driver has none.
+const MODIFIER_EXT_NAME: &str = "VK_EXT_image_drm_format_modifier";
+
 /// The commit the shim was built from (`-dirty` with uncommitted changes).
 pub const SHIM_GIT: &str = env!("GN_SHIM_GIT");
 
@@ -350,9 +353,19 @@ fn negotiate_icd(h: *mut c_void) {
 
 fn try_system_driver() {
     let wrapper = wrapper_icd();
-    // A guest may import its swapchain slots as AHardwareBuffers when the driver
-    // has no dma-buf import (Adreno's system driver); gamescope may not.
-    let allow_ahb = !is_gamescope_binary() && !is_xwayland_binary();
+    // The design's transport is an `AHardwareBuffer`: the daemon hands the shim the handle
+    // with every pool buffer and `export.rs` imports it (`STYPE_IMPORT_AHB`), falling back to
+    // that path whenever a dma-buf create is refused. dma-buf import is therefore an
+    // optimisation, not a prerequisite — and an Android vendor blob is entitled to skip it
+    // (Qualcomm ships `VK_ANDROID_external_memory_android_hardware_buffer` and no
+    // `VK_EXT_external_memory_dma_buf`).
+    //
+    // Gamescope was excluded here on the assumption that a process which only imports its
+    // clients' buffers cannot take an AHB. Measured false: on a Mali-G720 under Android 17
+    // its export emulation logged `dma-buf import failed (-1000158000), importing pool buffer
+    // as AHardwareBuffer` and the route then carried 4540 of 4545 frames. Xwayland stays out
+    // because it never imports a pool buffer at all.
+    let allow_ahb = !is_xwayland_binary();
     let mut opened: Option<(*mut c_void, GipaFn, bool)> = None;
     if let Some(w) = wrapper.as_deref() {
         let h = unsafe { libc::dlopen(w.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -500,23 +513,31 @@ fn try_adrenotools() {
         unsafe { DRIVER.handle = h };
         return;
     }
-    // No wayland WSI (the whole adrenotools turnip family): present through
-    // the WSI proxy (proxy.rs) on top of VK_EXT_headless_surface instead.
-    if !has_headless || std::env::var_os("GN_VKSHIM_NO_PROXY").is_some() {
-        logf!("adrenotools driver {label} lacks VK_KHR_wayland_surface{} — not usable in GameScope mode",
-            if has_headless {
-                " (GN_VKSHIM_NO_PROXY set)"
-            } else {
-                " and VK_EXT_headless_surface"
-            });
+    // The proxy owns every surface it hands out — `gn_vkCreateWaylandSurfaceKHR` builds a
+    // `GnSurface` and the shim's own libwayland presents it — so the *driver's* surface WSI
+    // is not a prerequisite. An Android Qualcomm blob exposes only `VK_KHR_android_surface`
+    // (which `wsi_policy::HIDDEN` hides from clients anyway) and no headless surface, yet it
+    // exports dma-bufs, which is the only thing the proxy actually needs from the driver.
+    // Measured: a packaged `qcom-849` blob (`vulkan.adreno.so`, Vulkan 1.4.304) was refused
+    // here and every process of the session — gamescope, Xwayland, explorer.exe, the game —
+    // silently fell back to the payload's freedreno, so the container's driver choice did
+    // nothing at all. The memory prerequisite is `device_prereqs` below, and it is the gate.
+    logf!("adrenotools driver {label}: wayland={has_wayland} headless={has_headless} (proxy presents)");
+    if std::env::var_os("GN_VKSHIM_NO_PROXY").is_some() {
+        logf!("adrenotools driver {label} — GN_VKSHIM_NO_PROXY set, not usable in GameScope mode");
         return;
     }
+
     let Some(gipa) = (unsafe { resolve_gipa(h) }) else {
         logf!("adrenotools driver {label} fails the proxy's prerequisite probe (see 'proxy prereq' above) — not usable in GameScope mode");
         return;
     };
     let gipa_fn: GipaFn = gipa;
-    if !proxy::device_prereqs(gipa_fn, false) {
+    // Same rule as `try_system_driver`: a packaged driver (this is the `qcom-849` path) may
+    // import the pool buffer as an `AHardwareBuffer` instead of a dma-buf, and gamescope —
+    // which does exactly that in its export emulation — is allowed to as well. Xwayland is
+    // the only process excluded, and only because it never imports a pool buffer.
+    if !proxy::device_prereqs(gipa_fn, !is_xwayland_binary()) {
         logf!("adrenotools driver {label} fails the proxy's prerequisite probe (see 'proxy prereq' above) — not usable in GameScope mode");
         return;
     }
@@ -525,6 +546,21 @@ fn try_adrenotools() {
     unsafe {
         DRIVER.proxy_active = true;
         DRIVER.handle = h;
+    }
+    // `try_system_driver` turns the export emulation on for gamescope; this path never
+    // did, and on a device with `/dev/kgsl-3d0` it is the path every session takes —
+    // `qcom-849` included. With the emulation off the shim forwards the modifier query
+    // raw, a driver without `VK_EXT_image_drm_format_modifier` refuses it, gamescope
+    // never creates a modifier-tiled scan-out image, and the pool is unreachable: the
+    // session came up, compiled 144 pipelines and imported no frame
+    // (`Cannot import FB to DRM: format 0x0`). It is enabled only for a driver in that
+    // state, so a driver that lists the extension — the payload's Turnip — keeps exactly
+    // the behaviour it has today.
+    if is_gamescope_binary() && proxy::modifier_ext_absent() {
+        proxy::set_fake_robustness2(true);
+        proxy::set_hide_device_drm(true);
+        export::set_enabled(true);
+        logf!("adrenotools driver {label}: no {MODIFIER_EXT_NAME}; export emulation on so the pool is reachable");
     }
     logf!("using adrenotools driver {label} via WSI proxy (headless surface + dma-buf export) [shim {}]",
         SHIM_BUILD);

@@ -194,6 +194,30 @@ fn gamescope_process_takes_the_guest_route() {
     assert!(!err.contains("payload freedreno"), "stderr:\n{err}");
 }
 
+/// A driver shaped like a packaged Android vendor blob: `AHardwareBuffer` import, no dma-buf
+/// extension at all. gamescope's export emulation imports the pool buffer by handle, so it
+/// must engage the proxy rather than fall back — this is the `qcom-849` case.
+#[test]
+fn gamescope_process_engages_the_proxy_on_an_ahb_only_driver() {
+    let dir = target_dir();
+    let mut env = adrenotools_env(&dir);
+    env.push((
+        "MOCK_DEVICE_EXTS",
+        "VK_KHR_external_memory,VK_ANDROID_external_memory_android_hardware_buffer".into(),
+    ));
+    let (code, out, err) = run_probe(&Scenario {
+        comm: Some("gamescope"),
+        env,
+    });
+    assert_ok(code, &out, &err);
+    assert!(
+        err.contains("no dma-buf import, using AHardwareBuffer import"),
+        "stderr:\n{err}"
+    );
+    assert!(err.contains("via WSI proxy"), "stderr:\n{err}");
+    assert!(!err.contains("payload freedreno"), "stderr:\n{err}");
+}
+
 #[test]
 fn gamescope_process_without_env_falls_back_to_freedreno() {
     let (code, out, err) = run_probe(&Scenario {
@@ -273,16 +297,37 @@ fn no_proxy_escape_hatch_falls_back() {
 }
 
 #[test]
-fn driver_refusing_instances_falls_back() {
+fn a_driver_without_surface_wsi_engages_the_proxy() {
     let dir = target_dir();
     let mut env = adrenotools_env(&dir);
     env.push(("MOCK_INSTANCE_EXTS", "".into())); // neither wayland nor headless
     let (code, out, err) = run_probe(&Scenario { comm: None, env });
     assert_ok(code, &out, &err);
+    // The proxy owns its surfaces, so a driver with no surface WSI of its own is not a
+    // refusal. Measured on a packaged Qualcomm blob (`qcom-849`): it exposes only
+    // `VK_KHR_android_surface`, and treating that as fatal silently dropped the whole
+    // session back to the payload's freedreno.
     assert!(
-        err.contains("lacks VK_KHR_wayland_surface and VK_EXT_headless_surface"),
+        err.contains("wayland=false headless=false (proxy presents)"),
         "stderr:\n{err}"
     );
+    assert!(err.contains("via WSI proxy"), "stderr:\n{err}");
+    assert!(
+        !err.contains("falling back to payload freedreno"),
+        "stderr:\n{err}"
+    );
+}
+
+#[test]
+fn a_driver_without_dmabuf_prereqs_falls_back() {
+    let dir = target_dir();
+    let mut env = adrenotools_env(&dir);
+    env.push(("MOCK_DEVICE_EXTS", "VK_KHR_external_memory".into()));
+    let (code, out, err) = run_probe(&Scenario { comm: None, env });
+    assert_ok(code, &out, &err);
+    // The memory prerequisite is the real gate: without dma-buf import the proxy cannot
+    // hand a slot to gamescope, so the session must fall back rather than half-start.
+    assert!(err.contains("proxy prereq: FAILED"), "stderr:\n{err}");
     assert!(
         err.contains("falling back to payload freedreno loaded"),
         "stderr:\n{err}"

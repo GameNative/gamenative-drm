@@ -45,6 +45,9 @@ static LOGGED_QUERY: AtomicBool = AtomicBool::new(false);
 /// the images take the AHardwareBuffer route from the first one.
 static LINEAR_MODIFIER_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the notice about the synthesised modifier list has been printed.
+static MODLIST_FAKED: AtomicBool = AtomicBool::new(false);
+
 /// One notice for the driver that imports dma-bufs but cannot describe a layout
 /// (`VK_EXT_image_drm_format_modifier` absent). See `proxy::modifier_ext_absent`.
 static MOD_EXT_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -444,6 +447,99 @@ unsafe fn real_dev<T>(device: VkDevice, name: &CStr) -> Option<(VkDevice, T)> {
     }))
 }
 
+/// `vkGetPhysicalDeviceFormatProperties2`: the *list* of modifiers a format has.
+///
+/// A driver without `VK_EXT_image_drm_format_modifier` cannot answer it, so the
+/// list comes back empty — and gamescope builds `DRMModifierProps` from exactly
+/// that list, then asserts when a modifier it holds is not in the map:
+///
+/// ```text
+/// assertion "DRMModifierProps[ m_format ].count( dmabuf.modifier ) > 0" failed
+/// ```
+///
+/// This is the companion of the per-modifier query below: the shim serves LINEAR
+/// itself, so the list has to name it. Only a driver that enumerates nothing is
+/// answered this way, and only while the export emulation is on.
+pub unsafe extern "C" fn gn_vkGetPhysicalDeviceFormatProperties2(
+    pd: VkPhysicalDevice,
+    format: VkFormat,
+    props: *mut VkFormatProperties2,
+) {
+    type Pfn = unsafe extern "C" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2);
+    let gi = unsafe { find_instance_by_pd(pd) };
+    if gi.is_null() || props.is_null() {
+        return;
+    }
+    let raw = unsafe {
+        gn_real_inst_proc((*gi).real, c"vkGetPhysicalDeviceFormatProperties2").or_else(|| {
+            gn_real_inst_proc((*gi).real, c"vkGetPhysicalDeviceFormatProperties2KHR")
+        })
+    };
+    let Some(raw) = raw else {
+        return;
+    };
+    let real: Pfn = unsafe { std::mem::transmute(raw) };
+    unsafe { real(pd, format, props) };
+    if !enabled() {
+        return;
+    }
+    let list = unsafe {
+        find_in(
+            (*props).pNext,
+            VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+        )
+    } as *mut VkDrmFormatModifierPropertiesListEXT;
+    if list.is_null() || !four_bpp(format) {
+        return;
+    }
+    let driver_count = unsafe { (*list).drmFormatModifierCount };
+    if unsafe { (*list).pDrmFormatModifierProperties }.is_null() {
+        // The count query. One entry, because that is all this shim serves.
+        unsafe { (*list).drmFormatModifierCount = 1 };
+        return;
+    }
+    // The fill. The answer is replaced rather than extended: an image the shim
+    // creates for this caller is described as `DRM_FORMAT_MOD_LINEAR` by
+    // `gn_vkGetImageDrmFormatModifierPropertiesEXT`, so a list naming anything
+    // else is a promise the shim does not keep -- and gamescope asserts on the
+    // mismatch (`DRMModifierProps[ m_format ].count( dmabuf.modifier ) > 0`)
+    // before the first frame. A Qualcomm blob does enumerate a modifier of its
+    // own, which is exactly how that assert came about.
+    // The features a LINEAR image of this format has are the driver's own LINEAR
+    // tiling features -- `VkFormatProperties.linearTilingFeatures`, the first
+    // member of the `VkFormatProperties2` the driver just filled. Guessing them
+    // is what a fixed mask got wrong: gamescope asks for
+    // `STORAGE_IMAGE | TRANSFER_SRC` (compositing into the scan-out image) and
+    // fell back to `TRANSFER_DST | BLIT_DST` (copying through a shadow), and a
+    // mask that named neither made the plane look like it supported no 8888
+    // format at all -- `Primary plane doesn't support any formats >= 8888`,
+    // with the plane gone and the session with it.
+    let linear_features = unsafe {
+        // `formatProperties` is `{ linearTilingFeatures, optimalTilingFeatures,
+        // bufferFeatures }`, three 32-bit masks in that order.
+        u32::from_le_bytes([
+            (*props).formatProperties[0],
+            (*props).formatProperties[1],
+            (*props).formatProperties[2],
+            (*props).formatProperties[3],
+        ])
+    };
+    let entry = VkDrmFormatModifierPropertiesEXT {
+        drmFormatModifier: MOD_LINEAR,
+        drmFormatModifierPlaneCount: 1,
+        drmFormatModifierTilingFeatures: linear_features,
+    };
+    unsafe {
+        *(*list).pDrmFormatModifierProperties = entry;
+        (*list).drmFormatModifierCount = 1;
+    }
+    if !MODLIST_FAKED.swap(true, Ordering::Relaxed) {
+        crate::logf!(
+            "export-emu: the modifier list is DRM_FORMAT_MOD_LINEAR for fmt={format} (the driver enumerated {driver_count}; the shim describes every image it creates as LINEAR)"
+        );
+    }
+}
+
 /// `vkGetPhysicalDeviceImageFormatProperties2`: a LINEAR DRM-modifier dma-buf
 /// query the driver refuses (or answers as not exportable) is answered from
 /// the plain LINEAR query instead, as exportable.
@@ -481,11 +577,25 @@ pub unsafe extern "C" fn gn_vkGetPhysicalDeviceImageFormatProperties2(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
         )
     } as *const PhysicalDeviceExternalImageFormatInfo;
+    // `extinfo` is optional: a caller asking whether a modifier is usable *at all*
+    // chains only the modifier struct. gamescope's `is_image_format_modifier_supported`
+    // does exactly that and branches on `VK_SUCCESS` alone, so requiring the
+    // external-memory node left that query with the driver's raw
+    // `VK_ERROR_FORMAT_NOT_SUPPORTED` (-11). No format then reached
+    // `sampledDRMFormats`, and wlroots built the linux-dmabuf feedback from an
+    // empty set:
+    //
+    // ```text
+    // types/wlr_linux_dmabuf_v1.c:531: assertion "table_len > 0" failed
+    // ```
+    //
+    // which is the whole session, since a guest cannot hand the compositor a
+    // buffer once that global is gone.
     if modinfo.is_null()
         || unsafe { (*modinfo).drmFormatModifier } != MOD_LINEAR
-        || extinfo.is_null()
-        || unsafe { (*extinfo).handleType } != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
         || !four_bpp(unsafe { (*info).format })
+        || (!extinfo.is_null()
+            && unsafe { (*extinfo).handleType } != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
     {
         return res;
     }
@@ -1381,6 +1491,22 @@ pub unsafe extern "C" fn gn_vkAllocateMemory(
         (unsafe { real_dev::<PFN_vkAllocateMemory>(device, c"vkAllocateMemory") })
     else {
         return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    // Mesa's `wsi_memory_allocate_info` carries a scan-out request to Mesa's
+    // allocator. A driver that is not Mesa cannot read the sType and, measured
+    // on a Qualcomm blob, fails the allocation instead of ignoring it: the cut
+    // is held for the whole body so every early return restores the chain. It
+    // sits above the `enabled()` gate because that gate may be off while the
+    // driver is still the one being handed the chain.
+    let _cut = if crate::proxy::mesa_wsi_must_be_cut() {
+        unsafe {
+            crate::proxy::cut_pnext(
+                &mut (*(ai as *mut VkMemoryAllocateInfo)).pNext,
+                crate::proxy::MESA_WSI_MEMORY_ALLOCATE_INFO,
+            )
+        }
+    } else {
+        None
     };
     if !enabled() {
         return unsafe { real(dev, ai, alloc, out) };
