@@ -8505,6 +8505,35 @@ mod tests {
         assert_eq!(copy_size(0, &copy), (0, 0));
         assert_eq!(copy_size(1, std::ptr::null()), (0, 0));
     }
+
+    /// The KHR spelling is offered upward only where the driver offers neither
+    /// spelling, and only when the opt-in is set.
+    ///
+    /// This is the shape that makes `GN_VKSHIM_FORCE_GPL` safe to leave in the
+    /// tree: a driver that lists the name (Turnip) or the EXT name (which already
+    /// gets the alias) is untouched, so only a configuration that cannot run DXVK
+    /// 2.x at all today changes behaviour.
+    #[test]
+    fn gpl_khr_is_offered_only_where_the_driver_offers_neither_spelling() {
+        assert!(gpl_khr_should_advertise(false, false, true));
+        assert!(!gpl_khr_should_advertise(false, false, false));
+        assert!(!gpl_khr_should_advertise(true, false, true));
+        assert!(!gpl_khr_should_advertise(true, true, true));
+        assert!(!gpl_khr_should_advertise(false, true, true));
+    }
+
+    /// The KHR spelling never reaches a driver that does not list it.
+    ///
+    /// `vkCreateDevice` fails the whole call with `VK_ERROR_EXTENSION_NOT_PRESENT`
+    /// when asked for a name the driver does not export, and gamescope enables every
+    /// name it enumerates — so a missing strip here takes the session down before
+    /// the first frame rather than misbehaving quietly.
+    #[test]
+    fn gpl_khr_is_withheld_from_a_driver_that_does_not_list_it() {
+        assert!(gpl_khr_should_strip(true, false));
+        assert!(!gpl_khr_should_strip(true, true));
+        assert!(!gpl_khr_should_strip(false, false));
+    }
 }
 
 // ---- reconstructed from HEAD (items missing after the damaged edit) ----
@@ -10134,6 +10163,39 @@ static GPL_KHR_ALIASED: AtomicBool = AtomicBool::new(false);
 /// diagnostic costs one branch after the first query.
 static GPL_LISTED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the KHR spelling of the pipeline-library extension has been
+/// advertised upward on a driver that lists neither spelling, under
+/// `GN_VKSHIM_FORCE_GPL`.
+static GPL_KHR_FORCED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `GN_VKSHIM_FORCE_GPL=1` asks the shim to offer the KHR spelling to a
+/// driver that lists neither spelling. Read once: the extension list is queried
+/// per physical device.
+fn gpl_khr_forced() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("GN_VKSHIM_FORCE_GPL").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether the KHR pipeline-library name should be offered upward beyond what the
+/// driver lists.
+///
+/// Only a driver that lists *neither* spelling is touched: one that lists the EXT
+/// name already gets the alias, and one that lists the KHR name needs nothing. So
+/// no driver that can serve the name today changes behaviour.
+fn gpl_khr_should_advertise(has_khr: bool, has_ext: bool, forced: bool) -> bool {
+    !has_khr && !has_ext && forced
+}
+
+/// Whether the KHR pipeline-library name must be kept away from the driver.
+///
+/// An unreadable extension list (`list_readable` false) keeps the old behaviour, as
+/// everywhere else here: nothing is stripped on a guess.
+fn gpl_khr_should_strip(list_readable: bool, driver_lists_khr: bool) -> bool {
+    list_readable && !driver_lists_khr
+}
+
 /// How slots reach the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImportMode {
@@ -11077,6 +11139,41 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
                 crate::logf!(
                     "proxy: advertised VK_KHR_pipeline_library as the alias of \
                      VK_EXT_graphics_pipeline_library (the driver lists only the EXT name)"
+                );
+            }
+        }
+        // `GN_VKSHIM_FORCE_GPL=1`: a driver that lists *neither* spelling — a
+        // Qualcomm blob enumerates neither, though both strings are in the binary —
+        // is offered the KHR name anyway. DXVK v2.7 requires that name at
+        // adapter-selection time (`ENABLE_EXT(khrPipelineLibrary, true)` in its
+        // `dxvk_device_info.cpp`) and refuses its only adapter without it, while it
+        // only *uses* pipeline libraries when the EXT feature is present — which it
+        // is not on such a driver, so the name is never exercised: DXVK logs
+        // "Graphics pipeline libraries not supported" and builds monolithic
+        // pipelines, the same path 2.6 and 3.x already take there.
+        //
+        // Opt-in, and the app sets it only for a qcom wrapper driver. The name is
+        // stripped again at `vkCreateDevice`: a driver that does not export a name
+        // fails the whole create with `VK_ERROR_EXTENSION_NOT_PRESENT`, and
+        // gamescope enables every name it sees.
+        if gpl_khr_should_advertise(has_gpl_khr, has_gpl_ext, gpl_khr_forced())
+            && kept < buf.len()
+        {
+            let mut prop = VkExtensionProperties {
+                extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                specVersion: 1,
+            };
+            for (j, b) in c"VK_KHR_pipeline_library".to_bytes().iter().enumerate() {
+                prop.extensionName[j] = *b as std::os::raw::c_char;
+            }
+            buf[kept] = prop;
+            kept += 1;
+            if !GPL_KHR_FORCED.swap(true, Ordering::Relaxed) {
+                crate::logf!(
+                    "proxy: advertised VK_KHR_pipeline_library for GN_VKSHIM_FORCE_GPL \
+                     (the driver lists neither pipeline-library name; DXVK 2.x refuses \
+                     the adapter without it, and it is answered by nobody: the driver \
+                     never receives it)"
                 );
             }
         }
@@ -12576,6 +12673,16 @@ unsafe extern "C" fn gn_vkCreateDevice(
     }
     let strip_robustness2 = ROBUSTNESS2_FAKED.load(Ordering::Relaxed);
     let have = unsafe { driver_device_exts(gi, pd) };
+    // `VK_KHR_pipeline_library` is offered upward to a driver that does not list it
+    // (see `gn_vkEnumerateDeviceExtensionProperties`) and must never be forwarded:
+    // a driver that does not export a name fails the whole create with
+    // `VK_ERROR_EXTENSION_NOT_PRESENT`, and gamescope enables every name it sees.
+    // Decided against the driver's own list, so a driver that ships the name
+    // (Turnip) still receives it.
+    let strip_gpl_khr = gpl_khr_should_strip(
+        !have.is_empty(),
+        have.iter().any(|h| h.as_c_str() == c"VK_KHR_pipeline_library"),
+    );
     // An unreadable extension list keeps the dma-buf path, as before.
     let import_ahb = !have.is_empty()
         && import_mode(&|e: &CStr| have.iter().any(|h| h.as_c_str() == e), AHB_IMPORT_ALLOWED.load(Ordering::Relaxed))
@@ -12648,6 +12755,7 @@ unsafe extern "C" fn gn_vkCreateDevice(
             // gamescope's device create, which enables every extension it sees).
             // The shim answers those entry points itself.
             || (modifier_ext_absent() && n_ == MODIFIER_EXT)
+            || (strip_gpl_khr && n_ == c"VK_KHR_pipeline_library")
         {
             crate::logf!("proxy device: masking {}",
                 n_.to_string_lossy());
@@ -14219,3 +14327,4 @@ unsafe fn slot_make_buffer(sc: *mut GnSwapchain, s: *mut GnSlot) -> *mut wl_prox
         buf
     }
 }
+
