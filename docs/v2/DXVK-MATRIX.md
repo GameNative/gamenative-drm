@@ -1,32 +1,35 @@
-# DXVK version matrix on Nidhogg — qcom-849
+# DXVK version matrix on qcom-849 — Nidhogg and Super Animal Royale
 
-**The answer: qcom-849 runs Nidhogg with 11 of the 13 DXVK builds this app can install.
-The two that fail are the DXVK 2.7.x builds, and they fail in DXVK's own `dxgi.dll`, not in
-the driver, the shim, or gamescope.** Nothing in the DXVK set changes the compositor's
-behaviour: the same compositor path, the same AHB pool imports and the same daemon commits
-serve every version that gets as far as drawing.
+**The answer: qcom-849 runs both titles with 11 of the 13 DXVK builds this app can install.
+The two that fail are the DXVK 2.7.x builds, in both games.** Nothing in the DXVK set changes
+the compositor's behaviour: the same compositor path, the same AHB pool imports and the same
+daemon commits serve every version that gets as far as drawing.
 
-Measured 2026-12-12 on Odin 3 (`3a59aa7b`), container `STEAM_94400`, payload
-`20261212.13`, `graphicsDriver: Wrapper` → `version=qcom-849`, 13 DXVK builds, 24 launches.
+Measured 2026-12-12 on Odin 3 (`3a59aa7b`), payload `20261212.13`, `graphicsDriver: Wrapper`
+→ `version=qcom-849`, 13 DXVK builds per title.
 
 ## 1. Method
 
-`dxvk_sweep.py` (`/home/joshua/.hermes/cache/scratch/usage/`) rewrites only two fields of
-`.container` per run:
+`dxvk_sweep.py` (Nidhogg) and `sar_sweep.py` (Super Animal Royale), both under
+`/home/joshua/.hermes/cache/scratch/usage/`, rewrite only the DXVK fields of `.container`
+per run:
 
 ```
 dxwrapperConfig: version=<v>,framerate=0,maxDeviceMemory=0,...   (the rest untouched)
 extraData.dxwrapper: dxvk-<v>
 ```
 
-then `am force-stop` → `logcat -c` → `gamenative://run?appid=94400&gamesource=STEAM` →
-observe for up to 70 s → screenshot. **A run counts as working only if all three hold at
-t+60 s: `Nidhogg.exe` is in `ps`, `present mode … acquires` is in the thousands, and no
-`Unhandled exception` or `Fatal signal` appeared.** A verdict is never taken from a counter
-alone; every verdict below was checked against the picture (§2).
+then `am force-stop` → `logcat -c` → `gamenative://run?appid=<id>&gamesource=STEAM` → observe
+→ screenshot. The `graphicsDriverConfig` is pinned to `version=qcom-849` for every run; it is
+the driver under test.
 
-The DXVK build actually installed is named by the app itself, so the version in the table is
-the version that ran, not the one requested:
+**A run counts as working only if all of these hold: the game's own `.exe` is in `ps`, the
+`present mode … acquires` counter is in the thousands, and the screenshot shows the game's
+title screen.** A verdict is never taken from a counter alone — twice a counter read fine
+while the panel showed a black screen, and those runs were re-run and discarded (§2, §3).
+
+The DXVK build actually installed is named by the app itself, so the version in a table is the
+version that ran, not the one requested:
 
 ```
 I/XServerScreenKt: Extracting DXVK/D8VK DLLs for dxwrapper: dxvk-1.10.3
@@ -34,9 +37,15 @@ I/XServerScreenKt: Extracting DXVK/D8VK DLLs for dxwrapper: dxvk-1.10.3
 
 Available builds come from two places, both read from the device: the ten bundled assets
 (`assets/dxwrapper/dxvk-*.tzst` in the installed APK, listed in `dxwrapper_download.json`)
-and four user content profiles already extracted under `files/contents/DXVK/`.
+and the user content profiles already extracted under `files/contents/DXVK/`
+(`2.6.2-1-gplasync`, `2.7.1-1-gplasync`, `3.1.1-0` and one non-stock build that is excluded
+here). Super Animal Royale's container needed `GNDRM_LOG_VKSHIM=1` and `GNDRM_LOG_SHIM=1`
+added, because it had neither and the counter line is the oracle; that is logging only and
+was removed again afterwards.
 
-## 2. The matrix
+## 2. DXVK matrix — Nidhogg (`STEAM_94400`)
+
+13 builds, 24 launches, 1280x720 game into a 1920x1080 output.
 
 | DXVK | build | runs | verdict | `acquires` at t+60 s |
 |---|---|---|---|---|
@@ -54,9 +63,9 @@ and four user content profiles already extracted under `files/contents/DXVK/`.
 | **2.7.1-1-gplasync** | profile | 2 | **fails** | — |
 | 3.1.1-0 | profile | 3 | **works** | 3449 |
 
-Every "works" row was confirmed on the panel: the Nidhogg title screen with the yellow
-logo, both fencers and the "press A" prompt, at 60 fps. Montages for all fourteen:
-`dxvk_shots/montage_a.png` and `dxvk_shots/montage_b.png`.
+Every "works" row was confirmed on the panel: the Nidhogg title screen with the yellow logo,
+both fencers and the "press A" prompt, at 60 fps. Montages: `dxvk_shots/montage_a.png` and
+`dxvk_shots/montage_b.png`.
 
 A working run looks like this throughout:
 
@@ -67,9 +76,50 @@ gndrm-daemon: atomic: ADDFB2 #24 fb=4098 1280x720 format=0x34325241 flags=0x2 mo
 gn-vkshim: present mode: declared=fifo route=gamescope cap=60 acquires=4049 commits=4044 direct=3 fallback=0
 ```
 
-## 3. DXVK 2.7.x is the whole exclusion
+## 3. DXVK matrix — Super Animal Royale (`STEAM_843380`)
 
-Both 2.7.x builds die 1.3 s after `d3d11.dll` is loaded, before the game window exists:
+The same 13 builds, 22 launches recorded by the harness plus the control runs in §4, 1280x720
+into the container's own output setting (`gamescopeOutputResolution: off`).
+
+| DXVK | build | runs | verdict | `acquires` at t+110 s |
+|---|---|---|---|---|
+| 1.9.2 | bundled | 2 | **works** | 5638 |
+| 1.10.1 | bundled | 2 | **works** | 5642 |
+| 1.10.3 | bundled | 2 | **works** | 5641 |
+| async-1.10.3 | bundled | 1 | **works** | 5645 |
+| 1.10.9-sarek | bundled | 2 | **works** | 5644 |
+| 1.11.1-sarek | bundled | 2 | **works** | 4478 |
+| 2.4.1 | bundled | 1 | **works** | 5636 |
+| 2.4.1-gplasync | bundled | 1 | **works** | 5632 |
+| 2.6.1-gplasync | bundled | 3 | **works** | 5658 |
+| 2.6.2-1-gplasync | profile | 1 | **works** | 5657 |
+| **2.7.1** | bundled | 2 | **fails** | — |
+| **2.7.1-1-gplasync** | profile | 2 | **fails** | — |
+| 3.1.1-0 | profile | 1 | **works** | 5647 |
+
+Every "works" row was confirmed on the panel: the Super Animal Royale title screen — the map
+backdrop, the fox on the emu, the "開始遊戲" button — at 60 fps. Montages:
+`sar_shots/montage_a.png` and `sar_shots/montage_b.png`.
+
+A working run:
+
+```
+gn-vkshim: using adrenotools driver vulkan.adreno.so via WSI proxy (headless surface + dma-buf export) [shim 202612120604]
+[gamescope] vulkan: pipeline precompile done: 144 ok, 0 failed
+gndrm-daemon: atomic: ADDFB2 #10 fb=… 1280x720 format=0x34325241 flags=0x2 mods=0x0 ino=…
+gn-vkshim: present mode: … acquires=5647 commits=… direct=… fallback=0
+gndrm-daemon: direct: published 1200, 452 in the lead window (37.7%); … show avg=150us max=334us
+```
+
+Two runs read `alive=true` with a healthy process but showed a **black panel** (1.10.1 and
+1.10.3, first attempt each); both re-ran to the title screen and only the re-runs are counted.
+The reverse also happened: 2.6.1-gplasync died twice in gamescope's precompile before it
+produced a working session (§5).
+
+## 4. DXVK 2.7.x fails in both titles
+
+**Nidhogg.** Both 2.7.x builds die 1.3 s after `d3d11.dll` is loaded, before the game window
+exists:
 
 ```
 trace:loaddll:build_module Loaded L"C:\windows\system32\dxgi.dll" at 0000005FFBA10000: native
@@ -83,13 +133,12 @@ The faulting PC is inside **DXVK's `dxgi.dll`** — `0x5ffbdb5f78 − 0x5ffba100
 address every time for a given build (2.7.1: `0x5ffbdb5f78`, 3/3; 2.7.1-1-gplasync:
 `0x5ffbe4e230`, 2/2), so it is a deterministic path, not a race. `Nidhogg.exe` never starts.
 
-**It is not a DXVK 2.7 bug.** The same build on the payload Turnip renders the title screen
-first try (`dxvk_shots/dxvk_2.7.1_turnip.png`), and the fault does not occur. What differs
-between the two drivers is a device extension: qcom-849 does not enumerate
-`VK_KHR_pipeline_library` (the string is present in the blob; it is not in
-`vkEnumerateDeviceExtensionProperties`), while Turnip does. DXVK 2.7's d3d11 backend requires
-it, which is exactly what it says on a title that gets far enough to report it — Hades II,
-DXVK 2.7.1, same device:
+**It is not a Nidhogg-specific fault.** The same build on the payload Turnip renders the
+title screen first try (`dxvk_shots/dxvk_2.7.1_turnip.png`). What differs between the two
+drivers is a device extension: qcom-849 does not enumerate `VK_KHR_pipeline_library` (the
+string is present in the blob; it is not in `vkEnumerateDeviceExtensionProperties`), while
+Turnip does. DXVK 2.7's d3d11 backend requires it, which is what it says on a title that gets
+far enough to report it — Hades II, DXVK 2.7.1, same device:
 
 ```
 info: Found device: Adreno (TM) 830 (Qualcomm Technologies Inc. Adreno Vulkan Driver 0.800.72)
@@ -97,19 +146,31 @@ info:   Skipping: Device does not support required feature 'khrPipelineLibrary' 
 err:  Failed to initialize DXVK.
 ```
 
-DXVK 3.x makes the same extension optional — that is why 3.1.1-0 passes on the
-same blob that 2.7.1 cannot initialise on. Nidhogg is a D3D11 title under DXVK (`dxgi.dll`
-and `d3d11.dll` both come from the DXVK component), so it takes the same init path Hades does;
-it simply faults on a null instead of printing the skip line, and because the app pins
-`DXVK_LOG_LEVEL=none` (`DXVKHelper.setEnvVars`) there is no DXVK text to read on Nidhogg
-either way.
+DXVK 3.x makes the same extension optional, which is why 3.1.1-0 passes on the blob that 2.7.1
+cannot initialise on.
 
-## 4. A second failure mode that has nothing to do with DXVK
+**Super Animal Royale.** The same two builds fail, but earlier and with a different signature:
+the game never launches, the panel stays on GameNative's "Logging in to Steam…" splash, and
+the guest raises a fail-fast about 13 s after the DXVK DLLs are staged:
 
-6 of the 24 launches died before any of this — gamescope aborted during its own pipeline
-precompile, with every DXVK version equally exposed (1.10.3, 1.10.1, 1.11.1-sarek,
-2.4.1-gplasync, 2.6.1-gplasync and 2.7.1 each hit it once; each of the five that had a
-working build passed on the next run):
+```
+XServerScreenKt: Extracting DXVK/D8VK DLLs for dxwrapper: dxvk-2.7.1
+0150:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1 addr 0x7b699a42
+```
+
+`addfb2` stops at 7 and no `present mode` line is ever emitted. **For SAR the same build also
+failed on the payload Turnip in the one control run made** (gamescope reported
+`driver pipeline-library names: VK_EXT_graphics_pipeline_library=true VK_KHR_pipeline_library=true`,
+then `failed to read Wayland events: Broken pipe` 20 s in), so **on this title the 2.7.x
+failure is not proven to be the missing extension** — only that 2.7.x is the excluded range on
+both drivers tested. One run is not a verdict; this is recorded as an open question, not a
+conclusion.
+
+## 5. A second failure mode that has nothing to do with DXVK
+
+Some launches die before any of this — gamescope aborts during its own pipeline precompile,
+with every DXVK version equally exposed. Nidhogg: 6 of 24 launches. Super Animal Royale: 5 of
+22 (1.9.2, 1.10.9-sarek, 1.11.1-sarek once each, 2.6.1-gplasync twice):
 
 ```
 I/scudo (25306): Scudo ERROR: corrupted chunk header at address 0x2000078624a7190
@@ -123,37 +184,34 @@ F/DEBUG (25352): #08 pc 000000000103d658  /vendor/lib64/libllvm-qgl.so
 
 `gamescope-shdr` is the thread at `src/rendervulkan.cpp:1690` that precompiles all 144
 compositor pipelines; the free that trips Scudo is inside the **vendor** `libllvm-qgl.so`,
-not our shim and not the packaged blob's compiler. It is a one-in-five startup race in the
-Qualcomm compiler, it kills the session before a guest frame exists, and it is independent of
-which DXVK is installed. **A single crashed run therefore proves nothing** — each verdict in
-§2 is the result of re-running every failure.
+not our shim and not the packaged blob's compiler. It kills the session before a guest frame
+exists and it is independent of which DXVK is installed. **A single crashed run therefore
+proves nothing** — every failure in §2 and §3 was re-run.
 
-## 5. What this does not establish
+## 6. What this does not establish
 
-- **No performance number.** Nothing here is a measurement of qcom-849 *against* Turnip on
-  Nidhogg; the only thing established is that the session runs and draws. The fps in these
-  screenshots is the 60 fps cap.
-- **The direct route is not what carries Nidhogg.** It engages for three frames and then
-  disengages by design:
-  `direct: shim switched (first direct present ino=62533)` →
-  `direct: disengaged after 2 consecutive foreign commits … the compositor has its own pixels); one-way for the session`.
-  The composited path carries the remaining 4044 commits with `fallback=0`. So Nidhogg
-  exercises the compositor path on qcom-849, which is a different claim from Hades II's
-  pooled-buffer present.
-- **The 2.7.x mechanism is inferred, not printed.** The app pins `DXVK_LOG_LEVEL=none`
-  (`DXVKHelper.setEnvVars`), so Nidhogg never prints DXVK's own diagnosis; the conclusion
-  rests on the faulting module, the Turnip control, and the identical refusal captured on
-  Hades II.
-- **Cosmetic artifacts are unexamined.** Several screencaps show white streaks or a
-  shifted floor under the title logo. They appear across versions, including the Turnip
-  control, and were not investigated; `screencap` against a composited DRM plane can also
-  produce tearing, so this is not attributed to anything yet.
+- **No performance number.** Nothing here measures qcom-849 *against* Turnip. The only claim
+  is that a session starts, draws and exits; the fps in these screenshots is the 60 fps cap.
+- **The direct route is not what carries either title.** On Nidhogg it engages for three
+  frames and then disengages by design (`direct: disengaged after 2 consecutive foreign
+  commits … the compositor has its own pixels`), and the composited path carries the remaining
+  4044 commits with `fallback=0`. On SAR the daemon reports `direct: published … (37.7 %)`,
+  but the same caveat applies: what is proven on this driver is a session that draws, not a
+  pooled-buffer present on every frame.
+- **The 2.7.x mechanism is inferred for Nidhogg, open for SAR.** The app pins
+  `DXVK_LOG_LEVEL=none` (`DXVKHelper.setEnvVars`), so neither title prints DXVK's own
+  diagnosis; the Nidhogg conclusion rests on the faulting module, the Turnip control and the
+  identical refusal captured on Hades II. SAR's single Turnip control run failed too, so its
+  exclusion is empirical.
+- **Cosmetic artifacts are unexamined.** Several Nidhogg screencaps show white streaks or a
+  shifted floor under the title logo, across versions including the Turnip control;
+  `screencap` against a composited DRM plane can also tear. Not attributed to anything yet.
 
-## 6. Recommendation
+## 7. Recommendation
 
-For qcom-849, a container's DXVK should be pinned **away from 2.7.x** and that is sufficient:
-the 1.9–1.11 range, 2.4.1, 2.6.x and every 3.x build all carry the title. If a title must run
-DXVK 2.7, it needs `VK_KHR_pipeline_library` advertised, which means either a shim that
-aliases it upward the way `46dad65` does for `VK_KHR_pipeline_library` — that commit is in
-the payload and unreachable for the guest because the guest loads the prebuilt wrapper ICD,
-not our shim — or a bump past 3.0, where the extension stops being required.
+For qcom-849, a container's DXVK should be pinned **away from 2.7.x**, and that is sufficient
+for both titles: the 1.9–1.11 range, 2.4.1, 2.6.x and every 3.x build all carry them. A title
+that must run DXVK 2.7 needs `VK_KHR_pipeline_library` to survive, which means either a shim
+that aliases it upward — `46dad65` does exactly that, but the guest loads the prebuilt wrapper
+ICD rather than the shim, so it only reaches gamescope — or a bump past 3.0, where the
+extension stops being required.
