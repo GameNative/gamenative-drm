@@ -7155,6 +7155,26 @@ static SHIM_HANDLERS: &[(&CStr, HandlerScope, PFN_vkVoidFunction)] = &[
         },
     ),
     (
+        c"vkGetPhysicalDeviceFormatProperties2",
+        HandlerScope::ProxyOnly,
+        unsafe {
+            std::mem::transmute(
+                crate::export::gn_vkGetPhysicalDeviceFormatProperties2
+                    as unsafe extern "C" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2),
+            )
+        },
+    ),
+    (
+        c"vkGetPhysicalDeviceFormatProperties2KHR",
+        HandlerScope::ProxyOnly,
+        unsafe {
+            std::mem::transmute(
+                crate::export::gn_vkGetPhysicalDeviceFormatProperties2
+                    as unsafe extern "C" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2),
+            )
+        },
+    ),
+    (
         c"vkGetImageSubresourceLayout",
         HandlerScope::Always,
         unsafe {
@@ -7230,8 +7250,10 @@ static SHIM_HANDLERS: &[(&CStr, HandlerScope, PFN_vkVoidFunction)] = &[
     ),
 ];
 
-const EXPORT_EMU_NAMES: [&CStr; 7] = [
+const EXPORT_EMU_NAMES: [&CStr; 9] = [
     c"vkDestroyImage",
+    c"vkGetPhysicalDeviceFormatProperties2",
+    c"vkGetPhysicalDeviceFormatProperties2KHR",
     c"vkUpdateDescriptorSets",
     c"vkGetPhysicalDeviceImageFormatProperties2",
     c"vkGetPhysicalDeviceImageFormatProperties2KHR",

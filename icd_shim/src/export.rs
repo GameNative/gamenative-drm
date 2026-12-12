@@ -45,6 +45,9 @@ static LOGGED_QUERY: AtomicBool = AtomicBool::new(false);
 /// the images take the AHardwareBuffer route from the first one.
 static LINEAR_MODIFIER_REFUSED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the notice about the synthesised modifier list has been printed.
+static MODLIST_FAKED: AtomicBool = AtomicBool::new(false);
+
 /// One notice for the driver that imports dma-bufs but cannot describe a layout
 /// (`VK_EXT_image_drm_format_modifier` absent). See `proxy::modifier_ext_absent`.
 static MOD_EXT_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -442,6 +445,73 @@ unsafe fn real_dev<T>(device: VkDevice, name: &CStr) -> Option<(VkDevice, T)> {
     Some((unsafe { (*gd).real }, unsafe {
         std::mem::transmute_copy(&f)
     }))
+}
+
+/// `vkGetPhysicalDeviceFormatProperties2`: the *list* of modifiers a format has.
+///
+/// A driver without `VK_EXT_image_drm_format_modifier` cannot answer it, so the
+/// list comes back empty — and gamescope builds `DRMModifierProps` from exactly
+/// that list, then asserts when a modifier it holds is not in the map:
+///
+/// ```text
+/// assertion "DRMModifierProps[ m_format ].count( dmabuf.modifier ) > 0" failed
+/// ```
+///
+/// This is the companion of the per-modifier query below: the shim serves LINEAR
+/// itself, so the list has to name it. Only a driver that enumerates nothing is
+/// answered this way, and only while the export emulation is on.
+pub unsafe extern "C" fn gn_vkGetPhysicalDeviceFormatProperties2(
+    pd: VkPhysicalDevice,
+    format: VkFormat,
+    props: *mut VkFormatProperties2,
+) {
+    type Pfn = unsafe extern "C" fn(VkPhysicalDevice, VkFormat, *mut VkFormatProperties2);
+    let gi = unsafe { find_instance_by_pd(pd) };
+    if gi.is_null() || props.is_null() {
+        return;
+    }
+    let raw = unsafe {
+        gn_real_inst_proc((*gi).real, c"vkGetPhysicalDeviceFormatProperties2").or_else(|| {
+            gn_real_inst_proc((*gi).real, c"vkGetPhysicalDeviceFormatProperties2KHR")
+        })
+    };
+    let Some(raw) = raw else {
+        return;
+    };
+    let real: Pfn = unsafe { std::mem::transmute(raw) };
+    unsafe { real(pd, format, props) };
+    if !enabled() {
+        return;
+    }
+    let list = unsafe {
+        find_in(
+            (*props).pNext,
+            VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+        )
+    } as *mut VkDrmFormatModifierPropertiesListEXT;
+    if list.is_null() || unsafe { (*list).drmFormatModifierCount } > 0 {
+        return;
+    }
+    if unsafe { (*list).pDrmFormatModifierProperties }.is_null() {
+        unsafe { (*list).drmFormatModifierCount = 1 };
+        return;
+    }
+    // SAMPLED_IMAGE | COLOR_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST: what a
+    // scan-out image is used for. The per-modifier query decides support.
+    let entry = VkDrmFormatModifierPropertiesEXT {
+        drmFormatModifier: MOD_LINEAR,
+        drmFormatModifierPlaneCount: 1,
+        drmFormatModifierTilingFeatures: 0x1 | 0x10 | 0x400 | 0x800,
+    };
+    unsafe {
+        *(*list).pDrmFormatModifierProperties = entry;
+        (*list).drmFormatModifierCount = 1;
+    }
+    if !MODLIST_FAKED.swap(true, Ordering::Relaxed) {
+        crate::logf!(
+            "export-emu: advertised DRM_FORMAT_MOD_LINEAR for fmt={format} (the driver enumerates no modifier)"
+        );
+    }
 }
 
 /// `vkGetPhysicalDeviceImageFormatProperties2`: a LINEAR DRM-modifier dma-buf
