@@ -350,9 +350,19 @@ fn negotiate_icd(h: *mut c_void) {
 
 fn try_system_driver() {
     let wrapper = wrapper_icd();
-    // A guest may import its swapchain slots as AHardwareBuffers when the driver
-    // has no dma-buf import (Adreno's system driver); gamescope may not.
-    let allow_ahb = !is_gamescope_binary() && !is_xwayland_binary();
+    // The design's transport is an `AHardwareBuffer`: the daemon hands the shim the handle
+    // with every pool buffer and `export.rs` imports it (`STYPE_IMPORT_AHB`), falling back to
+    // that path whenever a dma-buf create is refused. dma-buf import is therefore an
+    // optimisation, not a prerequisite — and an Android vendor blob is entitled to skip it
+    // (Qualcomm ships `VK_ANDROID_external_memory_android_hardware_buffer` and no
+    // `VK_EXT_external_memory_dma_buf`).
+    //
+    // Gamescope was excluded here on the assumption that a process which only imports its
+    // clients' buffers cannot take an AHB. Measured false: on a Mali-G720 under Android 17
+    // its export emulation logged `dma-buf import failed (-1000158000), importing pool buffer
+    // as AHardwareBuffer` and the route then carried 4540 of 4545 frames. Xwayland stays out
+    // because it never imports a pool buffer at all.
+    let allow_ahb = !is_xwayland_binary();
     let mut opened: Option<(*mut c_void, GipaFn, bool)> = None;
     if let Some(w) = wrapper.as_deref() {
         let h = unsafe { libc::dlopen(w.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -520,7 +530,11 @@ fn try_adrenotools() {
         return;
     };
     let gipa_fn: GipaFn = gipa;
-    if !proxy::device_prereqs(gipa_fn, false) {
+    // Same rule as `try_system_driver`: a packaged driver (this is the `qcom-849` path) may
+    // import the pool buffer as an `AHardwareBuffer` instead of a dma-buf, and gamescope —
+    // which does exactly that in its export emulation — is allowed to as well. Xwayland is
+    // the only process excluded, and only because it never imports a pool buffer.
+    if !proxy::device_prereqs(gipa_fn, !is_xwayland_binary()) {
         logf!("adrenotools driver {label} fails the proxy's prerequisite probe (see 'proxy prereq' above) — not usable in GameScope mode");
         return;
     }

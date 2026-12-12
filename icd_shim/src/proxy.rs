@@ -8144,6 +8144,19 @@ mod tests {
         let bare_has = has_in(&bare);
         assert_eq!(decide_import(&bare_has, false), None);
         assert_eq!(decide_import(&bare_has, true), None);
+
+        // A packaged Android vendor blob (Qualcomm `qcom-849`, Vulkan 1.4.304) reports
+        // `VK_ANDROID_external_memory_android_hardware_buffer` and no dma-buf extension at
+        // all. The design's transport is the `AHardwareBuffer`, so that driver is usable —
+        // for gamescope too, whose export emulation imports the pool buffer by handle.
+        let qcom: [&CStr; 2] = [
+            c"VK_KHR_external_memory",
+            c"VK_ANDROID_external_memory_android_hardware_buffer",
+        ];
+        let qcom_has = has_in(&qcom);
+        assert_eq!(decide_import(&qcom_has, true), Some(ImportMode::Ahb));
+        // Xwayland is the one process left out: it never imports a pool buffer.
+        assert_eq!(decide_import(&qcom_has, false), None);
     }
 
     /// Only the scan-out pool's layout is accepted by default, so a guest cannot
@@ -10000,11 +10013,8 @@ fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportM
         if has(MODIFIER_EXT) {
             return Some(ImportMode::DmaBuf);
         }
-        // dma-buf import is available, a modifier is not. A guest prefers the
-        // route its own device has proven — the `AHardwareBuffer` import needs no
-        // extension and is what an Adreno system driver takes anyway — while a
-        // process that can only import dma-bufs (gamescope, which imports the
-        // clients' buffers) continues in LINEAR-only mode rather than not starting.
+        // dma-buf import is available, a modifier is not. A driver without the
+        // modifier extension can still take a LINEAR image, so it is a mode.
         return Some(if ahb {
             ImportMode::Ahb
         } else {
