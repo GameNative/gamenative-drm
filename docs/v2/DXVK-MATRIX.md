@@ -59,13 +59,21 @@ was removed again afterwards.
 | 2.4.1-gplasync | bundled | 2 | **works** | 3446 |
 | 2.6.1-gplasync | bundled | 2 | **works** | 3310 |
 | 2.6.2-1-gplasync | profile | 1 | **works** | 3448 |
-| **2.7.1** | bundled | 4 | **fails** | — |
-| **2.7.1-1-gplasync** | profile | 2 | **fails** | — |
+| 2.7.1 | bundled | 8 | **works** | 5223 |
+| 2.7.1-1-gplasync | profile | 11 | **works** | 4026 |
 | 3.1.1-0 | profile | 3 | **works** | 3449 |
 
 Every "works" row was confirmed on the panel: the Nidhogg title screen with the yellow logo,
 both fencers and the "press A" prompt, at 60 fps. Montages: `dxvk_shots/montage_a.png` and
 `dxvk_shots/montage_b.png`.
+
+**The two 2.7.x rows changed verdict, and the reason is a fix, not a flaky measurement.** They
+failed in the earlier sweep because the driver enumerates neither pipeline-library name and
+DXVK 2.7 refuses its only adapter without the KHR spelling; a shim opt-in now offers that name
+upward and strips it before `vkCreateDevice` (`GN_VKSHIM_FORCE_GPL`, set by the app for a qcom
+wrapper driver). Their launches also collided with the compositor's start-up abort counted in
+§5, which gamescope A58 bounds and serialises. Both fixes were in place for the runs counted
+above; the pre-fix failures are why the run count is high. §4 is superseded.
 
 A working run looks like this throughout:
 
@@ -93,13 +101,19 @@ into the container's own output setting (`gamescopeOutputResolution: off`).
 | 2.4.1-gplasync | bundled | 1 | **works** | 5632 |
 | 2.6.1-gplasync | bundled | 3 | **works** | 5658 |
 | 2.6.2-1-gplasync | profile | 1 | **works** | 5657 |
-| **2.7.1** | bundled | 2 | **fails** | — |
-| **2.7.1-1-gplasync** | profile | 2 | **fails** | — |
+| 2.7.1 | bundled | 4 | **works** | 2665 |
+| 2.7.1-1-gplasync | profile | 5 | **works** | 3855 |
 | 3.1.1-0 | profile | 1 | **works** | 5647 |
 
 Every "works" row was confirmed on the panel: the Super Animal Royale title screen — the map
 backdrop, the fox on the emu, the "開始遊戲" button — at 60 fps. Montages:
 `sar_shots/montage_a.png` and `sar_shots/montage_b.png`.
+
+**The two 2.7.x rows changed verdict for the same reason as Nidhogg's**, and they now run with
+the same shim opt-in and gamescope A58. Their run counts include one launch that stopped at a
+black panel with the guest alive — a `RtlpWaitForCriticalSection` heap deadlock in the guest,
+not a DXVK or shim failure — and that launch was retried, as with the two black-panel first
+attempts already noted below. §4 is superseded.
 
 A working run:
 
