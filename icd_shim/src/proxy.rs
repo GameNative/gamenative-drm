@@ -10090,6 +10090,14 @@ pub fn modifier_ext_absent() -> bool {
 /// printed, so a per-device query does not repeat it.
 static MOD_EXT_FAKED: AtomicBool = AtomicBool::new(false);
 
+/// Set once the KHR spelling of the graphics-pipeline-library extension has been
+/// advertised upward on a driver that lists only the EXT spelling.
+static GPL_KHR_ALIASED: AtomicBool = AtomicBool::new(false);
+
+/// Set once the driver's two pipeline-library names have been reported, so the
+/// diagnostic costs one branch after the first query.
+static GPL_LISTED: AtomicBool = AtomicBool::new(false);
+
 /// How slots reach the driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImportMode {
@@ -10931,7 +10939,7 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
                 extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
                 specVersion: 0,
             };
-            n as usize + 5 + shim_wsi.len()
+            n as usize + 8 + shim_wsi.len()
         ];
         let mut got = n;
         let res = real(pd, layer, &mut got, buf.as_mut_ptr());
@@ -10943,6 +10951,8 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
         let mut has_robustness2 = false;
         let mut has_placed = false;
         let mut has_modifier_ext = false;
+        let mut has_gpl_ext = false;
+        let mut has_gpl_khr = false;
         let mut has_divisor_ext = false;
         let mut has_divisor_khr = false;
         for i in 0..got as usize {
@@ -10968,6 +10978,12 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             if name == MODIFIER_EXT {
                 has_modifier_ext = true;
             }
+            if name == c"VK_EXT_graphics_pipeline_library" {
+                has_gpl_ext = true;
+            }
+            if name == c"VK_KHR_pipeline_library" {
+                has_gpl_khr = true;
+            }
             if name == crate::divisor::EXT_NAME {
                 has_divisor_ext = true;
             }
@@ -10976,6 +10992,46 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             }
             buf[kept] = buf[i];
             kept += 1;
+        }
+        // `VK_KHR_pipeline_library` is the older name of
+        // `VK_EXT_graphics_pipeline_library`, and the registry makes the KHR
+        // name an alias the EXT one inherits. A driver may therefore list only
+        // the EXT name and still implement both -- but DXVK v2.7 refuses the
+        // adapter on the *KHR* name alone:
+        //
+        //   Found device: Adreno (TM) 830 (Qualcomm Technologies Inc. ...)
+        //   Skipping: Device does not support required feature
+        //   'khrPipelineLibrary' (extension: VK_KHR_pipeline_library)
+        //
+        // which is what a Qualcomm blob (qcom-849, Adreno 830) gets. The alias
+        // is advertised only when the driver really lists the EXT name: it is
+        // the same functionality under the other spelling, so nothing is being
+        // claimed that the driver cannot honour. A driver that lists neither is
+        // left alone -- DXVK's refusal is then the truth.
+        if !has_gpl_khr && has_gpl_ext && kept < buf.len() {
+            let mut prop = VkExtensionProperties {
+                extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
+                specVersion: 1,
+            };
+            for (j, b) in c"VK_KHR_pipeline_library".to_bytes().iter().enumerate() {
+                prop.extensionName[j] = *b as std::os::raw::c_char;
+            }
+            buf[kept] = prop;
+            kept += 1;
+            if !GPL_KHR_ALIASED.swap(true, Ordering::Relaxed) {
+                crate::logf!(
+                    "proxy: advertised VK_KHR_pipeline_library as the alias of \
+                     VK_EXT_graphics_pipeline_library (the driver lists only the EXT name)"
+                );
+            }
+        }
+        if !GPL_LISTED.swap(true, Ordering::Relaxed) {
+            crate::logi!(
+                "proxy: driver pipeline-library names: VK_EXT_graphics_pipeline_library={} \
+                 VK_KHR_pipeline_library={}",
+                has_gpl_ext,
+                has_gpl_khr
+            );
         }
         if !has_hdr_metadata {
             // The proxy answers `vkSetHdrMetadataEXT` itself, so the extension
