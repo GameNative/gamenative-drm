@@ -5071,6 +5071,20 @@ unsafe extern "C" fn gn_vkCreateImage(
     if let Some(r) = unsafe { crate::export::try_create_import_image(gd, ci, alloc, out) } {
         return r;
     }
+    // Mesa's `wsi_image_create_info` is a hint to Mesa's allocator that this
+    // image is for scan-out. A driver that is not Mesa does not know the sType
+    // and may reject the whole create, so the node is cut for the duration of
+    // the call and put back afterwards (see `mesa_wsi_must_be_cut`).
+    let _cut = if mesa_wsi_must_be_cut() {
+        unsafe {
+            cut_pnext(
+                &mut (*(ci as *mut VkImageCreateInfo)).pNext,
+                MESA_WSI_IMAGE_CREATE_INFO,
+            )
+        }
+    } else {
+        None
+    };
     let res = unsafe { (*gd).f.create_image.unwrap()((*gd).real, ci, alloc, out) };
     // Gate first: when GNDRM_LOG_VKSHIM is off (the default) this is one flag
     // load and a branch — no lock, no map insert, no formatting. The detector
@@ -8108,6 +8122,78 @@ mod tests {
     }
 
     #[test]
+    fn a_mesa_wsi_node_is_cut_for_the_driver_call_and_put_back_after() {
+        // gamescope chains Mesa's private Android WSI structures on every
+        // flippable image. A driver that is not Mesa does not know the sType:
+        // on qcom-849 `vkCreateImage` logged "Unknown struct with type
+        // 0x3b9acdea", the allocation that followed returned -1, and gamescope
+        // aborted in `vulkan_create_flat_texture` before the first frame. The
+        // node is cut for the call only, because the chain belongs to the
+        // caller and it may hold on to it.
+        let mut tail = VkBaseOutStructure {
+            sType: 0x1234,
+            pNext: ptr::null_mut(),
+        };
+        let mut middle = VkBaseOutStructure {
+            sType: MESA_WSI_IMAGE_CREATE_INFO,
+            pNext: &mut tail,
+        };
+        let mut head = VkBaseOutStructure {
+            sType: 0x5678,
+            pNext: &mut middle,
+        };
+        let mut chain: *const c_void = &mut head as *mut VkBaseOutStructure as *const c_void;
+        {
+            let cut = unsafe { cut_pnext(&mut chain, MESA_WSI_IMAGE_CREATE_INFO) };
+            assert!(cut.is_some(), "the Mesa node is found");
+            let h = chain as *mut VkBaseOutStructure;
+            assert_eq!(
+                unsafe { (*(*h).pNext).sType },
+                0x1234,
+                "the cut spliced the chain past the node"
+            );
+        }
+        let h = chain as *mut VkBaseOutStructure;
+        let m = unsafe { (*h).pNext };
+        assert_eq!(
+            unsafe { (*m).sType },
+            MESA_WSI_IMAGE_CREATE_INFO,
+            "dropping the guard restored the chain"
+        );
+        assert_eq!(
+            unsafe { (*(*m).pNext).sType },
+            0x1234,
+            "the rest of the chain is untouched"
+        );
+    }
+
+    #[test]
+    fn a_chain_without_a_mesa_node_is_left_alone() {
+        let mut tail = VkBaseOutStructure {
+            sType: 0x1234,
+            pNext: ptr::null_mut(),
+        };
+        let mut chain: *const c_void = &mut tail as *mut VkBaseOutStructure as *const c_void;
+        assert!(unsafe { cut_pnext(&mut chain, MESA_WSI_IMAGE_CREATE_INFO) }.is_none());
+        let h = chain as *mut VkBaseOutStructure;
+        assert_eq!(unsafe { (*h).sType }, 0x1234, "the head is unchanged");
+        assert!(unsafe { (*h).pNext }.is_null(), "nothing was spliced in");
+    }
+
+    #[test]
+    fn only_a_known_non_mesa_driver_has_its_wsi_structs_cut() {
+        // 0 is "the probe never read an ID", not "not Mesa": cutting on an
+        // unknown driver would take the scan-out hint away from the payload's
+        // own Turnip, which is the driver every other session runs on.
+        DRIVER_ID.store(0, Ordering::Relaxed);
+        assert!(!mesa_wsi_must_be_cut(), "unknown driver passes the chain through");
+        DRIVER_ID.store(18, Ordering::Relaxed); // MESA_TURNIP
+        assert!(!mesa_wsi_must_be_cut(), "Turnip keeps its scan-out hint");
+        DRIVER_ID.store(8, Ordering::Relaxed); // QUALCOMM_PROPRIETARY, measured
+        assert!(mesa_wsi_must_be_cut(), "the Qualcomm blob gets a clean chain");
+    }
+
+    #[test]
     fn a_driver_without_the_modifier_extension_is_still_usable() {
         let full: [&CStr; 5] = [
             c"VK_KHR_external_memory",
@@ -10096,8 +10182,11 @@ fn dev_exts_satisfied(
     }
 }
 
-/// `allow_ahb` admits a driver that can import only `AHardwareBuffer`s. Only a
-/// guest process may take that: gamescope itself imports client dma-bufs.
+/// `allow_ahb` admits a driver that can import only `AHardwareBuffer`s. Any process
+/// on the route may take that: the pool buffer is an `AHardwareBuffer` and
+/// `export.rs` imports it as one whenever a dma-buf create is refused, gamescope
+/// included. Xwayland is the one process left out, and only because it never
+/// imports a pool buffer at all.
 pub fn device_prereqs(gipa: GipaFn, allow_ahb: bool) -> bool {
     log_real_instance_surface(gipa);
     let create_inst: Option<PFN_vkCreateInstance> =
@@ -10166,6 +10255,7 @@ fn probe_instance(
                     let device_api = get_props.map_or(0, |f| unsafe {
                         let mut p: VkPhysicalDeviceProperties = std::mem::zeroed();
                         f(pd, &mut p);
+                        DRIVER_ID.store(read_driver_id(gipa, inst, pd), Ordering::Relaxed);
                         crate::logi!("proxy prereq: device '{}' api {} vendor {:#x} device {:#x} driver {:#x} ({n} physical devices)",
                             CStr::from_ptr(p.deviceName.as_ptr()).to_string_lossy(),
                             api_str(p.apiVersion),
@@ -10200,6 +10290,152 @@ fn probe_instance(
 }
 
 // ------------------------------------------- the real loader's instance surface
+
+/// The driver's own `driverID`, captured by the prerequisite probe. 0 until a
+/// probe has read it, which is what "unknown" means below.
+static DRIVER_ID: AtomicU32 = AtomicU32::new(0);
+
+/// `VkPhysicalDeviceProperties2`, whose `properties` member the shim reads by
+/// offset elsewhere (`placed.rs`); only the head matters here.
+#[repr(C)]
+struct Props2Head {
+    s_type: VkStructureType,
+    p_next: *mut c_void,
+    properties: VkPhysicalDeviceProperties,
+}
+
+/// `VkPhysicalDeviceDriverProperties`: the only home of `driverID`.
+#[repr(C)]
+struct DriverProps {
+    s_type: VkStructureType,
+    p_next: *mut c_void,
+    driver_id: u32,
+    driver_name: [c_char; 256],
+    driver_info: [c_char; 256],
+    conformance: [u8; 4],
+}
+
+const STYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1000059001;
+const STYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: VkStructureType = 1000196000;
+
+/// Ask the driver which implementation it is, for `VK_DRIVER_ID_*`.
+///
+/// `driverID` is not in `VkPhysicalDeviceProperties`; it lives in the
+/// `VK_KHR_driver_properties` struct, reached through
+/// `vkGetPhysicalDeviceProperties2`. Returns 0 when the driver has neither,
+/// which callers must read as "not known", not as "not Mesa".
+unsafe fn read_driver_id(gipa: GipaFn, inst: VkInstance, pd: VkPhysicalDevice) -> u32 {
+    type Pfn = unsafe extern "C" fn(VkPhysicalDevice, *mut Props2Head);
+    let sym = unsafe { gipa(inst, c"vkGetPhysicalDeviceProperties2".as_ptr()) }
+        .or_else(|| unsafe { gipa(inst, c"vkGetPhysicalDeviceProperties2KHR".as_ptr()) });
+    let Some(get2) = (unsafe { std::mem::transmute::<PFN_vkVoidFunction, Option<Pfn>>(sym) })
+    else {
+        return 0;
+    };
+    let mut dp = DriverProps {
+        s_type: STYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+        p_next: ptr::null_mut(),
+        driver_id: 0,
+        driver_name: [0; 256],
+        driver_info: [0; 256],
+        conformance: [0; 4],
+    };
+    let mut p2 = Props2Head {
+        s_type: STYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        p_next: &mut dp as *mut DriverProps as *mut c_void,
+        properties: unsafe { std::mem::zeroed() },
+    };
+    unsafe { get2(pd, &mut p2) };
+    dp.driver_id
+}
+
+/// Whether the driver behind the shim is Mesa.
+///
+/// The IDs are the registry's `VK_DRIVER_ID_*_MESA_*` values, taken from
+/// `vk.xml`. A vendor blob answers its own (Qualcomm is 8), and the distinction
+/// matters for exactly one thing: the private Android WSI structures Mesa
+/// defines below. Unknown (0) counts as *not* Mesa only when a probe has
+/// actually read an ID; before that every chain is passed through unchanged.
+fn driver_is_mesa() -> bool {
+    matches!(
+        DRIVER_ID.load(Ordering::Relaxed),
+        // RADV, INTEL_OPEN_SOURCE_MESA, LLVMPIPE, TURNIP, PANVK, VENUS, DOZEN,
+        // NVK, IMAGINATION_OPEN_SOURCE_MESA, AGXV.
+        3 | 6 | 13 | 18 | 20 | 22 | 23 | 24 | 25 | 26
+    )
+}
+
+/// `wsi_image_create_info`, Mesa's private Android structure: `.scanout = VK_TRUE`
+/// asks the driver for memory it can scan out. gamescope chains it on every
+/// flippable image.
+const MESA_WSI_IMAGE_CREATE_INFO: VkStructureType = 1000001002;
+
+/// `wsi_memory_allocate_info`, the counterpart that carries the same request
+/// through `vkAllocateMemory`.
+pub(crate) const MESA_WSI_MEMORY_ALLOCATE_INFO: VkStructureType = 1000001003;
+
+/// Whether a chain headed for this driver has to lose Mesa's private WSI nodes.
+///
+/// Neither structure has an extension name to gate on -- Mesa keys them by the
+/// numeric `sType` alone -- so a driver that is not Mesa cannot know what they
+/// mean. Two of them reject the chain outright instead of ignoring it: on a
+/// Qualcomm blob (qcom-849, Adreno 830) `vkCreateImage` logged
+///
+/// ```text
+/// Unknown struct with type 0x3b9acdea provided to vkCreateImage
+/// ```
+///
+/// and the following `vkAllocateMemory` returned -1, which aborted gamescope in
+/// `vulkan_create_flat_texture` before the first frame. The structures are only
+/// a hint to Mesa's allocator about scan-out; the shim exports the pool buffer
+/// itself, so a driver without that allocator loses nothing when they are cut.
+pub(crate) fn mesa_wsi_must_be_cut() -> bool {
+    DRIVER_ID.load(Ordering::Relaxed) != 0 && !driver_is_mesa()
+}
+
+/// A node cut out of a caller's `pNext` chain, put back when this is dropped.
+///
+/// The nodes belong to the caller, so a cut is only ever held for the duration
+/// of one driver call: `slot` points at whatever held the node -- the chain's
+/// head pointer or the previous node's `pNext` -- and writing the node's
+/// address back restores the chain exactly, since a cut never modifies the node
+/// itself.
+pub(crate) struct PnextCut {
+    slot: *mut *const c_void,
+    node: *mut VkBaseOutStructure,
+}
+
+impl Drop for PnextCut {
+    fn drop(&mut self) {
+        unsafe { *self.slot = self.node as *const c_void }
+    }
+}
+
+/// Cut the first node with `stype` out of the chain rooted at `head`.
+///
+/// Returns `None` when the chain has no such node, so a caller pays nothing for
+/// the common case.
+///
+/// # Safety
+/// `head` must point at a live chain whose nodes outlive the returned guard.
+pub(crate) unsafe fn cut_pnext(
+    head: *mut *const c_void,
+    stype: VkStructureType,
+) -> Option<PnextCut> {
+    let mut slot = head;
+    let mut p = unsafe { *head as *mut VkBaseOutStructure };
+    while !p.is_null() {
+        let next = unsafe { (*p).pNext };
+        if unsafe { (*p).sType } == stype {
+            unsafe { *slot = next as *const c_void };
+            crate::logf!("proxy: cut Mesa WSI struct {:#x} from the chain", stype);
+            return Some(PnextCut { slot, node: p });
+        }
+        slot = unsafe { &mut (*p).pNext as *mut *mut VkBaseOutStructure as *mut *const c_void };
+        p = next;
+    }
+    None
+}
 
 fn api_str(v: u32) -> String {
     format!("{}.{}.{}", (v >> 22) & 0x7F, (v >> 12) & 0x3FF, v & 0xFFF)

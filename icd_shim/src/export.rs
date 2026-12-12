@@ -1382,6 +1382,22 @@ pub unsafe extern "C" fn gn_vkAllocateMemory(
     else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
+    // Mesa's `wsi_memory_allocate_info` carries a scan-out request to Mesa's
+    // allocator. A driver that is not Mesa cannot read the sType and, measured
+    // on a Qualcomm blob, fails the allocation instead of ignoring it: the cut
+    // is held for the whole body so every early return restores the chain. It
+    // sits above the `enabled()` gate because that gate may be off while the
+    // driver is still the one being handed the chain.
+    let _cut = if crate::proxy::mesa_wsi_must_be_cut() {
+        unsafe {
+            crate::proxy::cut_pnext(
+                &mut (*(ai as *mut VkMemoryAllocateInfo)).pNext,
+                crate::proxy::MESA_WSI_MEMORY_ALLOCATE_INFO,
+            )
+        }
+    } else {
+        None
+    };
     if !enabled() {
         return unsafe { real(dev, ai, alloc, out) };
     }
