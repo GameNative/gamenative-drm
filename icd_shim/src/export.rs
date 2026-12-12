@@ -577,11 +577,25 @@ pub unsafe extern "C" fn gn_vkGetPhysicalDeviceImageFormatProperties2(
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
         )
     } as *const PhysicalDeviceExternalImageFormatInfo;
+    // `extinfo` is optional: a caller asking whether a modifier is usable *at all*
+    // chains only the modifier struct. gamescope's `is_image_format_modifier_supported`
+    // does exactly that and branches on `VK_SUCCESS` alone, so requiring the
+    // external-memory node left that query with the driver's raw
+    // `VK_ERROR_FORMAT_NOT_SUPPORTED` (-11). No format then reached
+    // `sampledDRMFormats`, and wlroots built the linux-dmabuf feedback from an
+    // empty set:
+    //
+    // ```text
+    // types/wlr_linux_dmabuf_v1.c:531: assertion "table_len > 0" failed
+    // ```
+    //
+    // which is the whole session, since a guest cannot hand the compositor a
+    // buffer once that global is gone.
     if modinfo.is_null()
         || unsafe { (*modinfo).drmFormatModifier } != MOD_LINEAR
-        || extinfo.is_null()
-        || unsafe { (*extinfo).handleType } != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
         || !four_bpp(unsafe { (*info).format })
+        || (!extinfo.is_null()
+            && unsafe { (*extinfo).handleType } != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
     {
         return res;
     }
