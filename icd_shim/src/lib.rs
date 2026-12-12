@@ -144,6 +144,9 @@ type IcdGipaFn = Option<unsafe extern "C" fn(VkInstance, *const c_char) -> PFN_v
 /// constant that never advanced, so every rebuild reported the same date.
 pub const SHIM_BUILD: &str = env!("GN_SHIM_BUILD");
 
+/// The modifier extension the shim serves itself when a driver has none.
+const MODIFIER_EXT_NAME: &str = "VK_EXT_image_drm_format_modifier";
+
 /// The commit the shim was built from (`-dirty` with uncommitted changes).
 pub const SHIM_GIT: &str = env!("GN_SHIM_GIT");
 
@@ -543,6 +546,21 @@ fn try_adrenotools() {
     unsafe {
         DRIVER.proxy_active = true;
         DRIVER.handle = h;
+    }
+    // `try_system_driver` turns the export emulation on for gamescope; this path never
+    // did, and on a device with `/dev/kgsl-3d0` it is the path every session takes —
+    // `qcom-849` included. With the emulation off the shim forwards the modifier query
+    // raw, a driver without `VK_EXT_image_drm_format_modifier` refuses it, gamescope
+    // never creates a modifier-tiled scan-out image, and the pool is unreachable: the
+    // session came up, compiled 144 pipelines and imported no frame
+    // (`Cannot import FB to DRM: format 0x0`). It is enabled only for a driver in that
+    // state, so a driver that lists the extension — the payload's Turnip — keeps exactly
+    // the behaviour it has today.
+    if is_gamescope_binary() && proxy::modifier_ext_absent() {
+        proxy::set_fake_robustness2(true);
+        proxy::set_hide_device_drm(true);
+        export::set_enabled(true);
+        logf!("adrenotools driver {label}: no {MODIFIER_EXT_NAME}; export emulation on so the pool is reachable");
     }
     logf!("using adrenotools driver {label} via WSI proxy (headless surface + dma-buf export) [shim {}]",
         SHIM_BUILD);
