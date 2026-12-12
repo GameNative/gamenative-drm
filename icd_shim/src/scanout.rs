@@ -899,12 +899,21 @@ pub(crate) fn send_present_mark(ino: u64, id: u64, ticket: u64) {
 /// present worker, and a send that waited for the daemon to make room would put
 /// the daemon's read rate into the frame time.
 #[must_use]
-pub(crate) fn send_present_request(ino: u64, ticket: u64, id: u64, fence: Option<RawFd>) -> bool {
+pub(crate) fn send_present_request(
+    ino: u64,
+    ticket: u64,
+    id: u64,
+    fence: Option<RawFd>,
+    guest_pq: bool,
+) -> bool {
     let ch = CHAN.lock().unwrap_or_else(|e| e.into_inner());
     if *ch < 0 {
         return false;
     }
     let mut req = PresentRequest::new(ino, ticket, id);
+    if guest_pq {
+        req = req.with_guest_pq();
+    }
     let mut fd_out = -1;
     if let Some(fd) = fence {
         req = req.with_fence();

@@ -2707,7 +2707,18 @@ unsafe fn commit_real(sc: *mut GnSwapchain, idx: i32, fence_ms: u128) {
         // frame, which is the per-frame fallback the route depends on: a dead
         // channel costs one composited frame, never a dropped one.
         if committed_ticket != 0 && crate::scanout::route_is_direct() {
-            if crate::scanout::send_present_request((*s).ino, committed_ticket, presented_id, None) {
+            // The dataspace the daemon will tag this buffer with comes from the
+            // swapchain's own colour space, not the session's: a title with its
+            // HDR switch off in an HDR container renders 10-bit sRGB, and
+            // publishing that as PQ is what washed it out.
+            let guest_pq = (*sc).color_space == crate::vk::VK_COLOR_SPACE_HDR10_ST2084_EXT;
+            if crate::scanout::send_present_request(
+                (*s).ino,
+                committed_ticket,
+                presented_id,
+                None,
+                guest_pq,
+            ) {
                 // Nothing on this frame reaches the wl surface, so the feedback
                 // request its wait registered can never be armed by a commit;
                 // cancelled here rather than left to the bound.
@@ -3017,6 +3028,7 @@ unsafe extern "C" fn gn_vkCreateSwapchainKHR(
         extent: ci.imageExtent,
         fourcc,
         present_mode: mode,
+        color_space: ci.imageColorSpace,
                 // The slot image carries the usage the guest asked for, plus TRANSFER_SRC:
         // the engine copies the presented frame out of it, and generation can be
         // turned on after the swapchain exists.
@@ -8973,6 +8985,11 @@ pub struct GnSwapchain {
     /// modes ([`guest_present_mode`]). Read by `present_dispatch` on every
     /// present.
     pub present_mode: VkPresentModeKHR,
+    /// The colour space the guest asked for at create. The direct route's
+    /// dataspace tag follows it: a 10-bit swapchain with
+    /// `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR` is SDR content in an HDR-sized pool,
+    /// and tagging it PQ lifted its blacks and halved its saturation.
+    pub color_space: VkColorSpaceKHR,
     /// Every slot the shim owns: the guest's first (`guest_slots` of them), then
     /// the guest's own images, then one ring behind them shared by a strict
     /// game's hidden copies and generation's destinations (`dest_ring`). The
