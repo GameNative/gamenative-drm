@@ -500,17 +500,21 @@ fn try_adrenotools() {
         unsafe { DRIVER.handle = h };
         return;
     }
-    // No wayland WSI (the whole adrenotools turnip family): present through
-    // the WSI proxy (proxy.rs) on top of VK_EXT_headless_surface instead.
-    if !has_headless || std::env::var_os("GN_VKSHIM_NO_PROXY").is_some() {
-        logf!("adrenotools driver {label} lacks VK_KHR_wayland_surface{} — not usable in GameScope mode",
-            if has_headless {
-                " (GN_VKSHIM_NO_PROXY set)"
-            } else {
-                " and VK_EXT_headless_surface"
-            });
+    // The proxy owns every surface it hands out — `gn_vkCreateWaylandSurfaceKHR` builds a
+    // `GnSurface` and the shim's own libwayland presents it — so the *driver's* surface WSI
+    // is not a prerequisite. An Android Qualcomm blob exposes only `VK_KHR_android_surface`
+    // (which `wsi_policy::HIDDEN` hides from clients anyway) and no headless surface, yet it
+    // exports dma-bufs, which is the only thing the proxy actually needs from the driver.
+    // Measured: a packaged `qcom-849` blob (`vulkan.adreno.so`, Vulkan 1.4.304) was refused
+    // here and every process of the session — gamescope, Xwayland, explorer.exe, the game —
+    // silently fell back to the payload's freedreno, so the container's driver choice did
+    // nothing at all. The memory prerequisite is `device_prereqs` below, and it is the gate.
+    logf!("adrenotools driver {label}: wayland={has_wayland} headless={has_headless} (proxy presents)");
+    if std::env::var_os("GN_VKSHIM_NO_PROXY").is_some() {
+        logf!("adrenotools driver {label} — GN_VKSHIM_NO_PROXY set, not usable in GameScope mode");
         return;
     }
+
     let Some(gipa) = (unsafe { resolve_gipa(h) }) else {
         logf!("adrenotools driver {label} fails the proxy's prerequisite probe (see 'proxy prereq' above) — not usable in GameScope mode");
         return;
