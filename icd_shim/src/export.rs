@@ -489,19 +489,45 @@ pub unsafe extern "C" fn gn_vkGetPhysicalDeviceFormatProperties2(
             VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
         )
     } as *mut VkDrmFormatModifierPropertiesListEXT;
-    if list.is_null() || unsafe { (*list).drmFormatModifierCount } > 0 {
+    if list.is_null() || !four_bpp(format) {
         return;
     }
+    let driver_count = unsafe { (*list).drmFormatModifierCount };
     if unsafe { (*list).pDrmFormatModifierProperties }.is_null() {
+        // The count query. One entry, because that is all this shim serves.
         unsafe { (*list).drmFormatModifierCount = 1 };
         return;
     }
-    // SAMPLED_IMAGE | COLOR_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST: what a
-    // scan-out image is used for. The per-modifier query decides support.
+    // The fill. The answer is replaced rather than extended: an image the shim
+    // creates for this caller is described as `DRM_FORMAT_MOD_LINEAR` by
+    // `gn_vkGetImageDrmFormatModifierPropertiesEXT`, so a list naming anything
+    // else is a promise the shim does not keep -- and gamescope asserts on the
+    // mismatch (`DRMModifierProps[ m_format ].count( dmabuf.modifier ) > 0`)
+    // before the first frame. A Qualcomm blob does enumerate a modifier of its
+    // own, which is exactly how that assert came about.
+    // The features a LINEAR image of this format has are the driver's own LINEAR
+    // tiling features -- `VkFormatProperties.linearTilingFeatures`, the first
+    // member of the `VkFormatProperties2` the driver just filled. Guessing them
+    // is what a fixed mask got wrong: gamescope asks for
+    // `STORAGE_IMAGE | TRANSFER_SRC` (compositing into the scan-out image) and
+    // fell back to `TRANSFER_DST | BLIT_DST` (copying through a shadow), and a
+    // mask that named neither made the plane look like it supported no 8888
+    // format at all -- `Primary plane doesn't support any formats >= 8888`,
+    // with the plane gone and the session with it.
+    let linear_features = unsafe {
+        // `formatProperties` is `{ linearTilingFeatures, optimalTilingFeatures,
+        // bufferFeatures }`, three 32-bit masks in that order.
+        u32::from_le_bytes([
+            (*props).formatProperties[0],
+            (*props).formatProperties[1],
+            (*props).formatProperties[2],
+            (*props).formatProperties[3],
+        ])
+    };
     let entry = VkDrmFormatModifierPropertiesEXT {
         drmFormatModifier: MOD_LINEAR,
         drmFormatModifierPlaneCount: 1,
-        drmFormatModifierTilingFeatures: 0x1 | 0x10 | 0x400 | 0x800,
+        drmFormatModifierTilingFeatures: linear_features,
     };
     unsafe {
         *(*list).pDrmFormatModifierProperties = entry;
@@ -509,7 +535,7 @@ pub unsafe extern "C" fn gn_vkGetPhysicalDeviceFormatProperties2(
     }
     if !MODLIST_FAKED.swap(true, Ordering::Relaxed) {
         crate::logf!(
-            "export-emu: advertised DRM_FORMAT_MOD_LINEAR for fmt={format} (the driver enumerates no modifier)"
+            "export-emu: the modifier list is DRM_FORMAT_MOD_LINEAR for fmt={format} (the driver enumerated {driver_count}; the shim describes every image it creates as LINEAR)"
         );
     }
 }
