@@ -132,7 +132,7 @@ pub mod x11;
 
 use std::ffi::{c_char, c_void, CStr, CString, OsStr};
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Once;
 use vk::{GipaFn, PFN_vkVoidFunction, VkExtensionProperties, VkInstance, VkResult, VK_SUCCESS};
 
@@ -348,7 +348,13 @@ fn negotiate_icd(h: *mut c_void) {
     logf!("wrapper icd: negotiated interface {v} ({r})");
 }
 
-fn try_system_driver() {
+/// Set when the container's adrenotools driver opened but has no surface
+/// extension the shim can present on (an Android vendor driver).
+static ADRENOTOOLS_NO_SURFACE: AtomicBool = AtomicBool::new(false);
+
+/// `system_loader` false drives the container's wrapper ICD or nothing: the
+/// container named a driver, and the system loader would be a different one.
+fn try_system_driver(system_loader: bool) {
     let wrapper = wrapper_icd();
     // A guest may import its swapchain slots as AHardwareBuffers when the driver
     // has no dma-buf import (Adreno's system driver); gamescope may not.
@@ -367,12 +373,12 @@ fn try_system_driver() {
                 Some(gipa) if proxy::device_prereqs(gipa, allow_ahb) => {
                     opened = Some((h, gipa, true));
                 }
-                Some(_) => logf!("wrapper icd fails the proxy's prerequisite probe (see 'proxy prereq' above) — opening the system vulkan loader directly"),
-                None => logf!("wrapper icd exports no vkGetInstanceProcAddr — opening the system vulkan loader directly"),
+                Some(_) => logi!("wrapper icd fails the proxy's prerequisite probe (see 'proxy prereq' above)"),
+                None => logi!("wrapper icd exports no vkGetInstanceProcAddr"),
             }
         }
     }
-    if opened.is_none() {
+    if opened.is_none() && system_loader {
         let h = unsafe { libc::dlopen(SYSTEM_LOADER.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if h.is_null() {
             log_reason!("dlopen system vulkan loader failed: {}",
@@ -410,6 +416,10 @@ fn try_system_driver() {
     }
     if gamescope {
         logi!("gamescope process: using system vulkan driver via WSI proxy [shim {}]",
+            SHIM_BUILD);
+    } else if !system_loader {
+        logi!("guest process: using adrenotools driver {} through the wrapper icd via WSI proxy [shim {}]",
+            std::env::var("ADRENOTOOLS_DRIVER_NAME").unwrap_or_default(),
             SHIM_BUILD);
     } else {
         logi!("guest process: using system vulkan driver via WSI proxy [shim {}]",
@@ -503,7 +513,8 @@ fn try_adrenotools() {
     // No wayland WSI (the whole adrenotools turnip family): present through
     // the WSI proxy (proxy.rs) on top of VK_EXT_headless_surface instead.
     if !has_headless || std::env::var_os("GN_VKSHIM_NO_PROXY").is_some() {
-        logf!("adrenotools driver {label} lacks VK_KHR_wayland_surface{} — not usable in GameScope mode",
+        ADRENOTOOLS_NO_SURFACE.store(!has_headless, Ordering::Relaxed);
+        logi!("adrenotools driver {label} lacks VK_KHR_wayland_surface{} — not usable in GameScope mode",
             if has_headless {
                 " (GN_VKSHIM_NO_PROXY set)"
             } else {
@@ -560,7 +571,7 @@ fn init_once() {
         } else {
             logi!("no /dev/kgsl-3d0: using the system vulkan loader");
         }
-        try_system_driver();
+        try_system_driver(true);
     }
     if kgsl && unsafe { DRIVER.handle }.is_null() {
         if std::env::var_os("GN_VKSHIM_NO_ADRENOTOOLS").is_none() {
@@ -568,19 +579,25 @@ fn init_once() {
         }
         // A wrapper container with no adrenotools driver is on the system
         // driver: present through it (AHardwareBuffer import) before
-        // settling for the payload's own driver.
+        // settling for the payload's own driver. One whose adrenotools driver
+        // has no surface to present on reaches that driver through the
+        // wrapper icd, which opens it itself.
+        let no_adrenotools =
+            std::env::var_os("ADRENOTOOLS_DRIVER_PATH").is_none_or(|p| p.is_empty());
         if unsafe { DRIVER.handle }.is_null()
             && !system_driver_forced()
             && !is_gamescope_binary()
             && !is_xwayland_binary()
-            && std::env::var_os("ADRENOTOOLS_DRIVER_PATH").is_none_or(|p| p.is_empty())
+            && (no_adrenotools || ADRENOTOOLS_NO_SURFACE.load(Ordering::Relaxed))
             && std::env::var_os("GNDRM_DRIVER_TYPE")
                 .as_deref()
                 .and_then(is_wrapper_driver)
                 .unwrap_or(false)
         {
-            logf!("wrapper driver without adrenotools: trying the system vulkan driver");
-            try_system_driver();
+            if no_adrenotools {
+                logf!("wrapper driver without adrenotools: trying the system vulkan driver");
+            }
+            try_system_driver(no_adrenotools);
         }
         if unsafe { DRIVER.handle }.is_null() {
             let h = unsafe {
@@ -589,7 +606,7 @@ fn init_once() {
                     libc::RTLD_NOW | libc::RTLD_LOCAL,
                 )
             };
-            logf!("falling back to payload freedreno {}",
+            logi!("falling back to payload freedreno {}",
                 if h.is_null() {
                     dlerror_str()
                 } else {
