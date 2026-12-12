@@ -409,7 +409,12 @@ fn try_system_driver(system_loader: bool) {
         placed::set_enabled(true);
     }
     proxy::set_real_gipa(gipa);
-    proxy::set_real_handle(h);
+    // The wrapper ICD exports only its vk_icd* entry points. A by-name lookup
+    // on its handle can land in another Vulkan loader in the process, which
+    // rejects the wrapper's instance.
+    if !via_wrapper {
+        proxy::set_real_handle(h);
+    }
     unsafe {
         DRIVER.proxy_active = true;
         DRIVER.handle = h;
