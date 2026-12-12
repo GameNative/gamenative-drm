@@ -10115,8 +10115,18 @@ pub fn device_prereqs(gipa: GipaFn, allow_ahb: bool) -> bool {
         enabledExtensionCount: 0,
         ppEnabledExtensionNames: ptr::null(),
     };
+    crate::keep_sigusr2(|| probe_instance(gipa, create_inst, &ci, allow_ahb))
+}
+
+fn probe_instance(
+    gipa: GipaFn,
+    create_inst: PFN_vkCreateInstance,
+    ci: &VkInstanceCreateInfo,
+    allow_ahb: bool,
+) -> bool {
+    let app = unsafe { &*ci.pApplicationInfo };
     let mut inst: VkInstance = ptr::null_mut();
-    let res = unsafe { create_inst(&ci, ptr::null(), &mut inst) };
+    let res = unsafe { create_inst(ci, ptr::null(), &mut inst) };
     crate::logi!("proxy prereq: probe vkCreateInstance api={} layers=[] exts=[] -> {res}",
         api_str(app.apiVersion));
     if res != VK_SUCCESS {
@@ -10452,7 +10462,7 @@ unsafe extern "C" fn gn_vkCreateInstance(
             p = (*p).pNext;
         }
     }
-    let res = unsafe { real_create(&ci2, alloc, out) };
+    let res = crate::keep_sigusr2(|| unsafe { real_create(&ci2, alloc, out) });
     crate::logi!("proxy instance create: system loader returned {res}");
     if res != VK_SUCCESS {
         return res;
@@ -10482,7 +10492,9 @@ unsafe extern "C" fn gn_vkCreateInstance(
     unsafe {
         if let Some(enum_pds) = (*gi).f.enum_pds {
             let mut cnt: u32 = 0;
-            if enum_pds(*out, &mut cnt, ptr::null_mut()) == VK_SUCCESS && cnt > 0 {
+            if crate::keep_sigusr2(|| enum_pds(*out, &mut cnt, ptr::null_mut())) == VK_SUCCESS
+                && cnt > 0
+            {
                 if cnt > 8 {
                     cnt = 8;
                 }
@@ -10533,7 +10545,7 @@ unsafe extern "C" fn gn_vkDestroyInstance(
     }
     unsafe {
         if let Some(destroy) = (*gi).f.destroy_instance {
-            destroy(instance, alloc);
+            crate::keep_sigusr2(|| destroy(instance, alloc));
         }
         drop(Box::from_raw(gi));
     }
