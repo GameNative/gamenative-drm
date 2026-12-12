@@ -7268,6 +7268,15 @@ fn export_emu_gated(name: &CStr) -> bool {
     {
         return false;
     }
+    // `vkAllocateMemory` stays intercepted whenever the driver cannot read
+    // Mesa's private WSI structures, even with the export emulation off: the
+    // cut that removes them (see `proxy::mesa_wsi_must_be_cut`) is the only
+    // thing between gamescope and a device that refuses the allocation. It
+    // does not need the emulation — the handler forwards straight to the
+    // driver once its chain is clean.
+    if name == c"vkAllocateMemory" && crate::proxy::mesa_wsi_must_be_cut() {
+        return false;
+    }
     (!crate::export::enabled() && EXPORT_EMU_NAMES.contains(&name))
         || (!crate::placed::enabled()
             && PLACED_NAMES.contains(&name)
