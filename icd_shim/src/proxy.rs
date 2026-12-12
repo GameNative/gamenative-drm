@@ -8252,6 +8252,18 @@ mod tests {
         assert_eq!(decide_import(&qcom_has, true), Some(ImportMode::Ahb));
         // Xwayland is the one process left out: it never imports a pool buffer.
         assert_eq!(decide_import(&qcom_has, false), None);
+
+        // Either route on a driver without the modifier extension means nothing may
+        // describe its layout as a modifier -- the flag that has the shim serve those
+        // entry points and advertise the name upward, so gamescope asks for modifier
+        // tiling and the pool is reached. Leaving it unset on the AHB route cost the
+        // first frame: `Cannot import FB to DRM: format 0x0`.
+        assert!(layout_indescribable(ImportMode::Ahb, false));
+        assert!(layout_indescribable(ImportMode::DmaBufLinearOnly, false));
+        assert!(!layout_indescribable(ImportMode::DmaBuf, true));
+        // A driver that has the extension keeps it, whatever route it takes.
+        assert!(!layout_indescribable(ImportMode::Ahb, true));
+        assert!(!layout_indescribable(ImportMode::DmaBufLinearOnly, true));
     }
 
     /// Only the scan-out pool's layout is accepted by default, so a guest cannot
@@ -10064,9 +10076,11 @@ const AHB_EXTS: [&CStr; 2] = [
 /// the list does not mean the driver lacks it.
 static EXTERNAL_MEMORY_CORE: AtomicBool = AtomicBool::new(false);
 
-/// Set when the driver imports dma-bufs but has no
-/// `VK_EXT_image_drm_format_modifier` — measured on a MediaTek MT6899 / Mali-G720
-/// after its Android 17 update, which ships a driver that dropped the extension.
+/// Set when the driver has no `VK_EXT_image_drm_format_modifier`, whatever route
+/// its images take — measured on a MediaTek MT6899 / Mali-G720 after its Android 17
+/// update, which ships a driver that dropped the extension, and again on a Qualcomm
+/// blob (`qcom-849`, Adreno 830) that never had it and imports by
+/// `AHardwareBuffer` instead of by dma-buf.
 ///
 /// Such a driver can still import a LINEAR buffer: the layout is implicit in
 /// `VK_IMAGE_TILING_LINEAR` plus the row pitch, which needs no extension. What it
@@ -10109,6 +10123,15 @@ enum ImportMode {
     Ahb,
 }
 
+/// Whether entering `mode` means nothing may describe this driver's layout as a
+/// modifier: it does not have `VK_EXT_image_drm_format_modifier`, and neither route
+/// needs one (the dma-buf route takes LINEAR tiling, the `AHardwareBuffer` route a
+/// plain image). A driver that *does* list the extension keeps it, whatever route
+/// it takes.
+fn layout_indescribable(mode: ImportMode, has_modifier: bool) -> bool {
+    !has_modifier && matches!(mode, ImportMode::Ahb | ImportMode::DmaBufLinearOnly)
+}
+
 /// [`import_mode`]'s decision, without the side effects.
 fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportMode> {
     let ahb = allow_ahb && AHB_EXTS.iter().all(|e| has(e));
@@ -10137,18 +10160,28 @@ fn decide_import(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<ImportM
 fn import_mode(has: &dyn Fn(&CStr) -> bool, allow_ahb: bool) -> Option<bool> {
     let core = EXTERNAL_MEMORY_CORE.load(Ordering::Relaxed);
     let has = |e: &CStr| has(e) || (core && e == c"VK_KHR_external_memory");
-    match decide_import(&has, allow_ahb)? {
+    let mode = decide_import(&has, allow_ahb)?;
+    // The flag is what makes the shim serve the modifier entry points itself and
+    // advertise the name upward, which is how gamescope is told it may ask for
+    // modifier tiling at all. Setting it only on the dma-buf route left the AHB
+    // route without it: gamescope then read the device as modifier-less, never
+    // created a modifier-tiled scan-out image, and the pool went unused -- the
+    // first frame never reached the panel (`Cannot import FB to DRM: format 0x0`).
+    if layout_indescribable(mode, has(MODIFIER_EXT)) {
+        MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
+    }
+    match mode {
         ImportMode::DmaBuf => Some(false),
         ImportMode::Ahb => {
             if !has(MODIFIER_EXT) {
                 crate::logi!(
-                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers"
+                    "proxy prereq: no {MODIFIER_EXT:?}; importing slots as AHardwareBuffers, \
+                     and the shim describes their layout itself"
                 );
             }
             Some(true)
         }
         ImportMode::DmaBufLinearOnly => {
-            MODIFIER_EXT_ABSENT.store(true, Ordering::Relaxed);
             crate::logi!(
                 "proxy prereq: no {MODIFIER_EXT:?}; dma-buf import is LINEAR-only, \
                  so nothing may describe this driver's layout as a modifier"
