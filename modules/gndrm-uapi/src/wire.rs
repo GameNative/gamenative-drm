@@ -890,6 +890,20 @@ pub const PRESENT_REQUEST_MAGIC: u32 = 0x474E_5052;
 /// `PresentRequest.flags`: one acquire-fence descriptor is attached.
 pub const PRESENT_REQ_HAS_FENCE: u32 = 1 << 0;
 
+/// The frame's pixels are BT.2020 / PQ (SMPTE ST 2084): the guest's swapchain was
+/// created with `VK_COLOR_SPACE_HDR10_ST2084_EXT`.
+///
+/// The direct route publishes the guest's own buffer, so the encoding it is
+/// tagged with has to be the guest's, not the session's. Those two are not the
+/// same question: the pool is 10-bit whenever the container asked for HDR, but a
+/// title can render 10-bit **sRGB** into it — a game with its own HDR switch off
+/// in an HDR container does exactly that, and it flips between the two live. The
+/// tag used to be derived from the pool's bit depth and the connector state, so
+/// every SDR frame of such a title went out as PQ and the panel showed it lifted
+/// and desaturated (measured: p5 20.6 → 106.5 of 255, mean saturation 0.462 →
+/// 0.153). This flag carries the missing half.
+pub const PRESENT_REQ_GUEST_PQ: u32 = 1 << 1;
+
 /// Publish this buffer, shim -> daemon.
 ///
 /// Encoded little-endian, 32 bytes:
@@ -939,6 +953,23 @@ impl PresentRequest {
     #[must_use]
     pub fn has_fence(self) -> bool {
         self.flags & PRESENT_REQ_HAS_FENCE != 0
+    }
+
+    /// The same request, declaring the pixels are BT.2020 / PQ.
+    #[must_use]
+    pub fn with_guest_pq(self) -> Self {
+        Self {
+            flags: self.flags | PRESENT_REQ_GUEST_PQ,
+            ..self
+        }
+    }
+
+    /// Whether the frame's pixels are BT.2020 / PQ
+    /// ([`PRESENT_REQ_GUEST_PQ`]). A shim that predates the flag sends none, and
+    /// the frame is then published as SDR rather than mislabelled as HDR.
+    #[must_use]
+    pub fn guest_pq(self) -> bool {
+        self.flags & PRESENT_REQ_GUEST_PQ != 0
     }
 
     #[must_use]

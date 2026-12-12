@@ -2166,6 +2166,7 @@ impl AscState {
         ticket: u64,
         id: u64,
         fence: Option<RawFd>,
+        guest_pq: bool,
     ) -> gndrm_daemon::DirectPresent {
         use gndrm_daemon::pace::{Admit, DirectFrame};
         use gndrm_daemon::DirectPresent;
@@ -2233,7 +2234,7 @@ impl AscState {
                 // failure path inside closes it. Closing it here as well would
                 // close a descriptor SF now owns — and, once SF has closed it,
                 // whatever fd reused the number.
-                if self.show_direct(&frame, fence) {
+                if self.show_direct(&frame, fence, guest_pq) {
                     // The instant the transaction reached SurfaceFlinger, not the
                     // instant the request was admitted: `show_direct` resolves a
                     // pool buffer and applies a transaction, and a gate that
@@ -2305,7 +2306,7 @@ impl AscState {
     /// *next* publish's completion, which reports the fence of the buffer that
     /// transaction replaced — so what this function owes is the mailbox the
     /// callback will be asked about, named before the apply.
-    fn show_direct(&mut self, frame: &DirectFrame, fence: Option<RawFd>) -> bool {
+    fn show_direct(&mut self, frame: &DirectFrame, fence: Option<RawFd>, guest_pq: bool) -> bool {
         let Some(api) = self.api else {
             close_fence(fence);
             return false;
@@ -2331,7 +2332,7 @@ impl AscState {
             close_fence(fence);
             return false;
         };
-        let rect = self.direct_rects(buf.ahb);
+        let rect = self.direct_rects(buf.ahb, guest_pq);
         if !self.direct_extent_matches(rect.src.right as u32, rect.src.bottom as u32) {
             // The guest changed its swapchain extent. The frozen destination box
             // would stretch it, so the route leaves rather than distort the
@@ -2394,7 +2395,7 @@ impl AscState {
     /// the CRTC rect the engaging commit carried — not the mode — fitted into the
     /// window by the same `layer_rect` the composited publish uses, so a guest
     /// rendering 720p into an 800p mode lands in the box gamescope had put it in.
-    fn direct_rects(&self, ahb: *mut ffi::AHardwareBuffer) -> ShowRect {
+    fn direct_rects(&self, ahb: *mut ffi::AHardwareBuffer, guest_pq: bool) -> ShowRect {
         let mut desc = ffi::AHardwareBufferDesc::default();
         // SAFETY: `ahb` is the pool's live reference on this buffer.
         unsafe { ffi::AHardwareBuffer_describe(ahb, &mut desc) };
@@ -2417,7 +2418,7 @@ impl AscState {
                 right,
                 bottom,
             },
-            dataspace: self.dataspace_for(),
+            dataspace: self.dataspace_for(guest_pq),
         }
     }
 
@@ -2451,16 +2452,24 @@ impl AscState {
 
     /// The dataspace a direct publish carries.
     ///
-    /// The same two inputs the composited publish decides it from — the pool's
-    /// own buffer format and gamescope's connector state — because the pixels are
-    /// the guest's either way. A route that engages cannot be an HDR session (HDR
-    /// makes gamescope composite), so this reads `UNKNOWN` in practice; it is
-    /// computed rather than assumed because the pool's format is a session
-    /// setting, not a consequence of the route.
-    fn dataspace_for(&self) -> c_int {
+    /// The pixels are the guest's own, so the question is what *the guest* wrote,
+    /// not whether the session could do HDR. Two conditions, both necessary:
+    /// the pool buffer is 10-bit (a PQ tag on an 8-bit allocation describes
+    /// pixels that cannot exist), and the guest's swapchain asked for
+    /// `VK_COLOR_SPACE_HDR10_ST2084_EXT` (`guest_pq`, carried in the present
+    /// request).
+    ///
+    /// The connector state — [`gndrm_daemon::hdr_output_active`] — is deliberately
+    /// **not** an input. It reports what gamescope drove its own KMS connector
+    /// with, and on this route gamescope's connector shows nothing: the guest's
+    /// buffer does. Using it meant a title with its HDR switch off in an HDR
+    /// container had every 10-bit sRGB frame published as BT.2020/PQ — measured
+    /// lift of the black floor from 20.6 to 106.5 of 255 and mean saturation
+    /// 0.462 → 0.153, i.e. the whole screen washed out.
+    fn dataspace_for(&self, guest_pq: bool) -> c_int {
         let ten_bit = served_ahb_format(session_format())
             == ffi::AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM;
-        if ten_bit && gndrm_daemon::hdr_output_active() {
+        if gndrm_daemon::direct_dataspace_is_pq(ten_bit, guest_pq) {
             ffi::ADATASPACE_BT2020_PQ
         } else {
             ffi::ADATASPACE_UNKNOWN
@@ -3825,8 +3834,9 @@ impl Presenter for AscPresenter {
         ticket: u64,
         id: u64,
         fence: Option<RawFd>,
+        guest_pq: bool,
     ) -> gndrm_daemon::DirectPresent {
-        self.lock().publish_direct(ino, ticket, id, fence)
+        self.lock().publish_direct(ino, ticket, id, fence, guest_pq)
     }
 }
 
@@ -4164,7 +4174,7 @@ pub fn serve_scanout(
             let out = asc
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .publish_direct(req.ino, req.ticket, req.id, fd_in.take());
+                .publish_direct(req.ino, req.ticket, req.id, fd_in.take(), req.guest_pq());
             if out == gndrm_daemon::DirectPresent::Refused && !DIRECT_REFUSED_SEEN.swap(true, Ordering::Relaxed) {
                 log_always!(
                     "{}",
@@ -5180,7 +5190,7 @@ fn build_show(
                 static ONCE: core::sync::atomic::AtomicBool =
                     core::sync::atomic::AtomicBool::new(false);
                 if !ONCE.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                    asc_log!(
+                    log_always!(
                         "{}",
                         format_args!("gndrm-daemon: asc hdr metadata cta861_3={} smpte2086={} cap={}",
                             api.st_set_hdr_metadata_cta861_3.is_some(),
@@ -5608,7 +5618,7 @@ pub(crate) fn drain_retired(fd: RawFd, asc: &Arc<Mutex<AscState>>) -> bool {
         let out = asc
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .publish_direct(req.ino, req.ticket, req.id, None);
+            .publish_direct(req.ino, req.ticket, req.id, None, req.guest_pq());
         if out == gndrm_daemon::DirectPresent::Refused {
             static REFUSED_SEEN: AtomicBool = AtomicBool::new(false);
             if !REFUSED_SEEN.swap(true, Ordering::Relaxed) {

@@ -584,11 +584,23 @@ pub trait Presenter: Send {
     /// ownership transfers: the implementation must close it or hand it to the
     /// composer, never drop it.
     ///
+    /// `guest_pq` says whether the *guest* wrote BT.2020/PQ pixels — its
+    /// swapchain's colour space, carried in the present request. It is the only
+    /// input that may decide the dataspace tag on this route, because the pixels
+    /// are the guest's; see [`direct_dataspace_is_pq`].
+    ///
     /// The default does the only safe thing a presenter without the tile can do —
     /// closes the fence and presents nothing — which is also how a presenter
     /// refuses.
-    fn publish_direct(&mut self, ino: u64, ticket: u64, id: u64, fence: Option<RawFd>) -> DirectPresent {
-        let _ = (ino, ticket, id);
+    fn publish_direct(
+        &mut self,
+        ino: u64,
+        ticket: u64,
+        id: u64,
+        fence: Option<RawFd>,
+        guest_pq: bool,
+    ) -> DirectPresent {
+        let _ = (ino, ticket, id, guest_pq);
         if let Some(fd) = fence {
             close_fd(fd);
         }
@@ -676,6 +688,33 @@ type ClockFn = Box<dyn Fn() -> (u32, u32) + Send + Sync>;
 /// frame — a scaling filter, tone mapping — shows one unfiltered frame and then
 /// leaves, as it did before.
 pub const FOREIGN_COMMITS_TO_DISENGAGE: u32 = 2;
+
+/// Whether a direct publish must be tagged BT.2020 / PQ.
+///
+/// Two independent facts, both necessary:
+///
+/// * `ten_bit` — the pool buffer has 10 bits per channel. A PQ tag on an 8-bit
+///   allocation would describe pixels the buffer cannot hold.
+/// * `guest_pq` — the guest's swapchain was created with
+///   `VK_COLOR_SPACE_HDR10_ST2084_EXT`, i.e. the guest says it wrote PQ.
+///
+/// The session's own HDR capability is **not** an input, and using it was the
+/// defect this replaces. The direct route publishes the guest's buffer, so the
+/// encoding is the guest's; the container's HDR flag only decides how the pool is
+/// allocated. A title with its own HDR output off in an HDR container therefore
+/// renders 10-bit sRGB into a 10-bit pool, and tagging that slice as PQ lifted
+/// the black floor from 20.6 to 106.5 of 255 and dropped mean saturation from
+/// 0.462 to 0.153 — the whole screen washed out, at full frame rate, with every
+/// counter healthy.
+///
+/// The *composited* path is not covered by this and does not want to be: there
+/// the pixels are gamescope's composite output, whose encoding gamescope chose,
+/// and its SDR→PQ conversion means a PQ tag is the correct description of an SDR
+/// title's frame.
+#[must_use]
+pub fn direct_dataspace_is_pq(ten_bit: bool, guest_pq: bool) -> bool {
+    ten_bit && guest_pq
+}
 
 /// The counter behind [`FOREIGN_COMMITS_TO_DISENGAGE`].
 ///
@@ -4381,6 +4420,27 @@ mod route_tests {
         // And it keeps saying so, so a disengage that failed for another reason
         // is retried rather than silently abandoned.
         assert!(streak.observe(false));
+    }
+
+    /// **The tag follows the guest, not the session.** A 10-bit pool is what an
+    /// HDR container allocates, and a title with its own HDR output off renders
+    /// 10-bit sRGB into it. Tagging that PQ is what washed the panel out; the
+    /// guest's own colour space is the only thing that may say otherwise.
+    #[test]
+    fn a_direct_publish_is_pq_only_when_the_guest_wrote_pq() {
+        assert!(direct_dataspace_is_pq(true, true), "10-bit PQ is PQ");
+        assert!(
+            !direct_dataspace_is_pq(true, false),
+            "an SDR guest in a 10-bit pool is still SDR"
+        );
+        assert!(
+            !direct_dataspace_is_pq(false, false),
+            "an 8-bit pool is SDR whatever the guest asked for"
+        );
+        assert!(
+            !direct_dataspace_is_pq(false, true),
+            "a PQ claim cannot make an 8-bit allocation hold PQ pixels"
+        );
     }
 
     /// **The rule that keeps an alternating session direct.** Gamescope on
