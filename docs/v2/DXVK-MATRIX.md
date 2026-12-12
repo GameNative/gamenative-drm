@@ -116,55 +116,92 @@ Two runs read `alive=true` with a healthy process but showed a **black panel** (
 The reverse also happened: 2.6.1-gplasync died twice in gamescope's precompile before it
 produced a working session (§5).
 
-## 4. DXVK 2.7.x fails in both titles
+## 4. Why DXVK 2.7.x cannot run on qcom-849
 
-**Nidhogg.** Both 2.7.x builds die 1.3 s after `d3d11.dll` is loaded, before the game window
-exists:
-
-```
-trace:loaddll:build_module Loaded L"C:\windows\system32\dxgi.dll" at 0000005FFBA10000: native
-trace:loaddll:build_module Loaded L"C:\windows\system32\d3d11.dll" at 0000005FFBE40000: native
-Unhandled exception: page fault on read access to 0x0000000000000020 in 64-bit code (0x00005ffbdb5f78).
-launch: Primary child shut down!
-```
-
-The faulting PC is inside **DXVK's `dxgi.dll`** — `0x5ffbdb5f78 − 0x5ffba10000 = 0x3a5f78`,
-3.8 MB into a 4.3 MB module — i.e. adapter enumeration. It reproduces at the identical
-address every time for a given build (2.7.1: `0x5ffbdb5f78`, 3/3; 2.7.1-1-gplasync:
-`0x5ffbe4e230`, 2/2), so it is a deterministic path, not a race. `Nidhogg.exe` never starts.
-
-**It is not a Nidhogg-specific fault.** The same build on the payload Turnip renders the
-title screen first try (`dxvk_shots/dxvk_2.7.1_turnip.png`). What differs between the two
-drivers is a device extension: qcom-849 does not enumerate `VK_KHR_pipeline_library` (the
-string is present in the blob; it is not in `vkEnumerateDeviceExtensionProperties`), while
-Turnip does. DXVK 2.7's d3d11 backend requires it, which is what it says on a title that gets
-far enough to report it — Hades II, DXVK 2.7.1, same device:
+One missing extension, and DXVK names it in its own log once the log is turned on. The app pins
+`DXVK_LOG_LEVEL=none` (`DXVKHelper.setEnvVars`), but `setupXEnvironment` merges the container's
+env vars *after* `extractGraphicsDriverFiles` has run (`XServerScreen.kt:2639` then `:2654`), so
+`DXVK_LOG_LEVEL=info` in the container reaches the process. Nidhogg on qcom-849 then prints the
+whole chain in 200 ms:
 
 ```
-info: Found device: Adreno (TM) 830 (Qualcomm Technologies Inc. Adreno Vulkan Driver 0.800.72)
-info:   Skipping: Device does not support required feature 'khrPipelineLibrary' (extension: VK_KHR_pipeline_library)
-err:  Failed to initialize DXVK.
+info:  DXVK: v2.7.1
+info:  Found device: Adreno (TM) 830 (Qualcomm Technologies Inc. Adreno Vulkan Driver 0.800.72)
+info:    Skipping: Device does not support required feature 'khrPipelineLibrary' (extension: VK_KHR_pipeline_library)
+err:   Failed to initialize DXVK.
+err:   D3D11CreateDevice: Failed to create a DXGI factory
 ```
 
-DXVK 3.x makes the same extension optional, which is why 3.1.1-0 passes on the blob that 2.7.1
-cannot initialise on.
+One physical device, one adapter, skipped. DXVK is left with zero adapters.
 
-**Super Animal Royale.** The same two builds fail, but earlier and with a different signature:
-the game never launches, the panel stays on GameNative's "Logging in to Steam…" splash, and
-the guest raises a fail-fast about 13 s after the DXVK DLLs are staged:
+### The version boundary is a flag, not the title
+
+`src/dxvk/dxvk_device_info.cpp` in each tag:
+
+| tag | `ENABLE_EXT(khrPipelineLibrary, …)` |
+|---|---|
+| v2.6.1, v2.6.2 | absent — 2.6 does not know the extension |
+| v2.7, v2.7.1 | `true` — **required** |
+| v3.0, v3.1.1 | `false` — optional |
+
+That is exactly where the two tables split: every 2.6.x and every 3.x build runs, every 2.7.x
+build fails, flavours included. The requirement is compiled into DXVK itself, so it is not
+something a container setting or a build flavour can avoid.
+
+### The silence and the page fault belong to the game, not to DXVK
+
+DXVK handles the missing extension: `createDxgiFactory` wraps the construction in
+`catch (const DxvkError&)`, logs the message and returns `E_FAIL` (`src/dxgi/dxgi_main.cpp`),
+and `D3D11CreateDevice` logs `Failed to create a DXGI factory` and returns that failure
+(`src/d3d11/d3d11_main.cpp:148`). DXVK is out of the picture at that point — it does not crash.
+
+Nidhogg then dereferences a null at `+0x20` and dies. The fault PC falls inside `dxgi`'s module
+range (one run: `dxgi` at `5ffbce0000-5ffbfb4000`, PC `5ffbdb5f78`), but **the offset is not
+stable across runs** because the modules are relocated; an earlier revision of this document
+quoted `0x3a5f78` by subtracting a base address taken from a *different* run, and that number
+was wrong. What is stable is the faulting value (`0x20`), the module, and the fact that DXVK had
+already returned `E_FAIL`.
+
+### Super Animal Royale is the same cause
+
+Measured with the same env override:
 
 ```
-XServerScreenKt: Extracting DXVK/D8VK DLLs for dxwrapper: dxvk-2.7.1
+info:  DXVK: v2.7.1
+info:  Found device: Adreno (TM) 830 (Qualcomm Technologies Inc. Adreno Vulkan Driver 0.800.72)
+info:    Skipping: Device does not support required feature 'khrPipelineLibrary' (extension: VK_KHR_pipeline_library)
+err:   Failed to initialize DXVK.
 0150:err:seh:NtRaiseException Unhandled exception code c0000409 flags 1 addr 0x7b699a42
 ```
 
-`addfb2` stops at 7 and no `present mode` line is ever emitted. **For SAR the same build also
-failed on the payload Turnip in the one control run made** (gamescope reported
-`driver pipeline-library names: VK_EXT_graphics_pipeline_library=true VK_KHR_pipeline_library=true`,
-then `failed to read Wayland events: Broken pipe` 20 s in), so **on this title the 2.7.x
-failure is not proven to be the missing extension** — only that 2.7.x is the excluded range on
-both drivers tested. One run is not a verdict; this is recorded as an open question, not a
-conclusion.
+Same skip; the engine then fail-fasts about 8 s later instead of page-faulting, which is why the
+symptom looks different on the panel. The Turnip control with logging on shows the opposite:
+
+```
+info:  Found device: Adreno (TM) 830 () (turnip Mesa driver (whitebelyash branch) 26.1.99)
+[gamescope] vulkan: pipeline precompile done: 144 ok, 0 failed
+```
+
+No skip, three DXVK instances, 14 `ADDFB2` commits, title screen at 60.5 fps
+(`sar_2.7.1_turnip_control.png`). An earlier single control run of SAR on Turnip failed before
+DXVK logging was available; that run was incidental. **The mechanism is now measured on both
+titles rather than inferred.**
+
+### What would make 2.7.x work on this driver
+
+1. **Nothing in the container.** The requirement is compiled into DXVK 2.7; no setting removes it.
+2. **A driver that enumerates the name.** Turnip does, and both titles run. qcom-849 does not —
+   the string `VK_KHR_pipeline_library` is present in the blob but absent from
+   `vkEnumerateDeviceExtensionProperties`, and string presence is not enumeration.
+3. **Advertise it upward for the guest**, the way `46dad65` does for gamescope. Today that only
+   reaches gamescope, because a guest process loads the prebuilt wrapper ICD rather than our
+   shim. Pointing the guest at the shim in GameScope mode is the open change.
+   *Caveat:* whether the blob actually implements GPL is unknown. Advertising a name the driver
+   refuses at `vkCreateDevice` would move the failure, not fix it.
+4. **Build 2.7.x with `ENABLE_EXT(khrPipelineLibrary, false)`** — one line, and 3.x ships the same
+   code with it false, so DXVK's own fallback path exists. Untested: 2.7 may rely on GPL
+   elsewhere in ways 3.x reworked.
+5. **Stay off 2.7.x on this driver**, which is what the tables already do.
 
 ## 5. A second failure mode that has nothing to do with DXVK
 
@@ -198,11 +235,9 @@ proves nothing** — every failure in §2 and §3 was re-run.
   4044 commits with `fallback=0`. On SAR the daemon reports `direct: published … (37.7 %)`,
   but the same caveat applies: what is proven on this driver is a session that draws, not a
   pooled-buffer present on every frame.
-- **The 2.7.x mechanism is inferred for Nidhogg, open for SAR.** The app pins
-  `DXVK_LOG_LEVEL=none` (`DXVKHelper.setEnvVars`), so neither title prints DXVK's own
-  diagnosis; the Nidhogg conclusion rests on the faulting module, the Turnip control and the
-  identical refusal captured on Hades II. SAR's single Turnip control run failed too, so its
-  exclusion is empirical.
+- **The 2.7.x mechanism is measured, not inferred.** DXVK's own log names the missing
+  extension on both titles (§4). What remains unproven is only *whether qcom-849 implements GPL
+  behind the unadvertised name* — that is why option 3 in §4 carries a caveat.
 - **Cosmetic artifacts are unexamined.** Several Nidhogg screencaps show white streaks or a
   shifted floor under the title logo, across versions including the Turnip control;
   `screencap` against a composited DRM plane can also tear. Not attributed to anything yet.
@@ -210,8 +245,12 @@ proves nothing** — every failure in §2 and §3 was re-run.
 ## 7. Recommendation
 
 For qcom-849, a container's DXVK should be pinned **away from 2.7.x**, and that is sufficient
-for both titles: the 1.9–1.11 range, 2.4.1, 2.6.x and every 3.x build all carry them. A title
-that must run DXVK 2.7 needs `VK_KHR_pipeline_library` to survive, which means either a shim
-that aliases it upward — `46dad65` does exactly that, but the guest loads the prebuilt wrapper
-ICD rather than the shim, so it only reaches gamescope — or a bump past 3.0, where the
-extension stops being required.
+for both titles: the 1.9–1.11 range, 2.4.1, 2.6.x and every 3.x build all carry them, because
+2.6 predates the `khrPipelineLibrary` requirement and 3.0 makes it optional again (§4).
+
+If a title truly needs 2.7 specifically, the cheapest real fix is a 2.7.x built with
+`ENABLE_EXT(khrPipelineLibrary, false)` rather than anything on the driver side — that keeps
+DXVK's own fallback path, and needs one device run per title to confirm 2.7 does not depend on
+GPL elsewhere. Advertising the name through the shim only helps once a guest process loads the
+shim instead of the prebuilt wrapper ICD, and it would be advertising a capability the blob has
+not demonstrated.
