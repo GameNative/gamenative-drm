@@ -28,10 +28,15 @@
 #define F4_LOGW(...) __android_log_print(ANDROID_LOG_WARN, F4_TAG, __VA_ARGS__)
 #define F4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, F4_TAG, __VA_ARGS__)
 
-// FSR 4.1.1 Full is retired: it ghosted badly enough that the fork's own author disabled it, and
-// its GPU half measured four times the Lite frame time on Adreno 830. The source stays buildable
-// and the backend numbers stay allocated, so a container that saved either Full mode lands on the
-// Lite backend of the same half rather than falling back to FSR 3.1.
+// FSR 4.1.1 Full is compiled but not served. The fork serves it (its manager ships the same switch
+// at 1, after fixing a missing descriptor at index 11u), and enabling ours on a QCS8550 unit
+// reached the graph and then wedged it: the session compiled, dispatched seven frames, and then
+// stalled at 0.2 fps with the DSP reporting
+//   fastrpc_wait_for_completion: poll mode timeout (0 us) for handle ..., sc 0x4040300
+// while htp_us stayed 0 — the graph never completed an inference. That is a hang, not a slow
+// path, so it stays off until it is understood; a row that wedges the session is worse than a
+// row that is missing. Everything below the switch still builds, so the path is testable.
+// The GPU half is switchable with it and is unmeasured here for the same reason.
 #define WL_ENABLE_DEPRECATED_FSR411_FULL 0
 
 // Smart Automatic tuning. The window is long on purpose: a decision made every couple of
@@ -904,7 +909,10 @@ static int auto_allowed(const WlFsr4Pipeline *p, int backend, int has_supported_
         return 0;
     }
 #endif
-    if (backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU && !has_supported_npu) {
+    // Both NPU rungs, not just Lite: the fork gates the pair, and with Full served again a
+    // device with no HTP pack must not be walked up into Full NPU either.
+    if ((backend == WL_FSR_BACKEND_FSR4_1_LITE_NPU || backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU) &&
+        !has_supported_npu) {
         return 0;
     }
     if ((backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU || backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) &&
@@ -1084,6 +1092,9 @@ static void auto_select_backend(WlFsr4Pipeline *p, int fps_limit, int has_suppor
                     is_downgrade = 1;
                 }
             } else if (can_upgrade && avg_fps >= cap - 0.8f) {
+                // What the frame has left after the graph, in the fork's terms: a rung is only
+                // worth climbing into when the current cost fits well inside one frame budget.
+                float budget_ms = 1000.0f / cap;
                 if (cur == WL_FSR_BACKEND_SGSR2_GPU && avg_gpu_ms < 2.2f) {
                     next = WL_FSR_BACKEND_FSR3_GPU;
                 } else if (cur == WL_FSR_BACKEND_FSR3_GPU) {
@@ -1098,6 +1109,13 @@ static void auto_select_backend(WlFsr4Pipeline *p, int fps_limit, int has_suppor
                 } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_GPU && !has_supported_npu && cap <= 35.0f &&
                            avg_gpu_ms < 3.5f && auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_GPU, has_supported_npu)) {
                     next = WL_FSR_BACKEND_FSR4_1_FULL_GPU;
+                } else if (cur == WL_FSR_BACKEND_FSR4_1_LITE_NPU && cap <= 45.0f &&
+                           (avg_gpu_ms + avg_htp_ms) < budget_ms * 0.35f &&
+                           auto_allowed(p, WL_FSR_BACKEND_FSR4_1_FULL_NPU, has_supported_npu)) {
+                    // The fork reached Full from Lite only through its Sync rung, which only
+                    // existed at a cap of 45 or below. Without sync the rung is the same place:
+                    // ascend when the graph plus its GPU half fits in 35% of the budget.
+                    next = WL_FSR_BACKEND_FSR4_1_FULL_NPU;
                 }
             }
         } else {
@@ -1757,9 +1775,6 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
 
     // -------------------------------------------------------------------------
     // Backend 4: FSR 4.1.1 Full INT8 (Hexagon HTP NPU) -> Lite NPU -> FSR 3.1 GPU
-    // Compiled only while WL_ENABLE_DEPRECATED_FSR411_FULL is 1: the retirement rewrites this id
-    // to Lite NPU at the top of the dispatch, so this arm is dead in a shipped build and exists
-    // so a future verification has the whole path rather than a hole.
     // -------------------------------------------------------------------------
     if (backend == WL_FSR_BACKEND_FSR4_1_FULL_NPU) {
         if (run_fsr411_full(p, cb, frame, src_img, src_fmt,
