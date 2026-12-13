@@ -40,7 +40,6 @@ enum {
 // Packed live control bits written by the Vulkan layer into mailbox->live_ctrl
 #define WLFSR4_CTRL_BACKEND_MASK    0xFFULL
 #define WLFSR4_CTRL_ENABLED_BIT     (1ULL << 8)
-#define WLFSR4_CTRL_SYNC_BIT        (1ULL << 9)
 #define WLFSR4_CTRL_SHARP_SHIFT     16u
 #define WLFSR4_CTRL_SHARP_MASK      0xFFFFULL /* sharpness * 1000 */
 

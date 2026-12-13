@@ -136,20 +136,16 @@ struct WlFsr4Builtin {
     int htp_thr_started;
     int htp_stop;
     int q_slot[4];
-    int q_sync[4];
     uint32_t q_seq[4];
     uint32_t q_head;
     uint32_t q_tail;
     int slot_submitted[2];
     int slot_done[2];
     int has_prev_hist;
-    int last_was_sync;
     uint32_t last_htp_us;
     uint64_t npu_dispatches;
     uint32_t frame_idx;
     volatile int need_reset;
-    VkEvent ev_e1[2];
-    VkEvent ev_e2[2];
     WlGpuTimer timer;
 
     BiViewEnt vcache[BI_VIEW_CACHE];
@@ -398,38 +394,24 @@ static void *bi_htp_worker(void *arg) {
         }
         uint32_t qi = b->q_head & 3u;
         int slot = b->q_slot[qi];
-        int is_sync = b->q_sync[qi];
         uint32_t seq = b->q_seq[qi];
         b->q_head++;
         pthread_mutex_unlock(&b->mu);
 
         // Wait for GPU to retire pre-pass into AHB slot (up to 250 ms)
         int gpu_ready = 0;
-        if (is_sync && b->ev_e1[slot] && b->vk.GetEventStatus) {
-            for (int iter = 0; iter < 5000 && !b->htp_stop; iter++) {
-                if (b->vk.GetEventStatus(b->vk.device, b->ev_e1[slot]) == VK_EVENT_SET) {
-                    gpu_ready = 1;
-                    break;
-                }
-                usleep(50);
+        volatile uint32_t *retire = (volatile uint32_t *)b->retire_buf.mapped;
+        int waited_us = 0;
+        while (retire && !b->htp_stop && waited_us < 250000) {
+            uint32_t cur_seq = __atomic_load_n(&retire[slot], __ATOMIC_ACQUIRE);
+            if ((int32_t)(cur_seq - seq) >= 0) {
+                gpu_ready = 1;
+                break;
             }
-        } else {
-            volatile uint32_t *retire = (volatile uint32_t *)b->retire_buf.mapped;
-            int waited_us = 0;
-            while (retire && !b->htp_stop && waited_us < 250000) {
-                uint32_t cur_seq = __atomic_load_n(&retire[slot], __ATOMIC_ACQUIRE);
-                if ((int32_t)(cur_seq - seq) >= 0) {
-                    gpu_ready = 1;
-                    break;
-                }
-                usleep(100);
-                waited_us += 100;
-            }
+            usleep(100);
+            waited_us += 100;
         }
-        if (b->htp_stop) {
-            if (is_sync && b->ev_e2[slot] && b->vk.SetEvent) b->vk.SetEvent(b->vk.device, b->ev_e2[slot]);
-            break;
-        }
+        if (b->htp_stop) break;
 
         int ok = 0;
         double ms = 0.0;
@@ -447,10 +429,6 @@ static void *bi_htp_worker(void *arg) {
                 memcpy(smap + off_out, qmap + off_out, WL_FSR4_BUILTIN_OUT_BYTES);
                 __sync_synchronize();
             }
-        }
-        // ALWAYS release E2 in Sync mode (even on timeout) so GPU can never deadlock!
-        if (is_sync && b->ev_e2[slot] && b->vk.SetEvent) {
-            b->vk.SetEvent(b->vk.device, b->ev_e2[slot]);
         }
         pthread_mutex_lock(&b->mu);
         if (ok) {
@@ -662,14 +640,6 @@ WlFsr4Builtin *wl_fsr4_builtin_create(const WlVkDispatch *vk, const char *fsr4_d
     }
 
     wl_gpu_timer_init(&b->timer, vk);
-    if (vk->CreateEvent) {
-        VkEventCreateInfo eci = { VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
-        vk->CreateEvent(vk->device, &eci, NULL, &b->ev_e1[0]);
-        vk->CreateEvent(vk->device, &eci, NULL, &b->ev_e1[1]);
-        vk->CreateEvent(vk->device, &eci, NULL, &b->ev_e2[0]);
-        vk->CreateEvent(vk->device, &eci, NULL, &b->ev_e2[1]);
-    }
-
     // Launch non-blocking background thread to load cache or compile QNN HTP v81/v79 graph
     b->init_state = 0;
     if (pthread_create(&b->init_thr, NULL, bi_init_worker, b) == 0) {
@@ -690,11 +660,6 @@ fail:
 void wl_fsr4_builtin_release_sync_events(WlFsr4Builtin *b) {
     if (!b) return;
     b->htp_stop = 1;
-    if (b->vk.SetEvent) {
-        for (int s = 0; s < 2; s++) {
-            if (b->ev_e2[s]) b->vk.SetEvent(b->vk.device, b->ev_e2[s]);
-        }
-    }
 }
 
 void wl_fsr4_builtin_reset(WlFsr4Builtin *b) {
@@ -800,7 +765,7 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
                              VkImage depth_img, VkFormat depth_fmt,
                              VkImage motion_img, VkFormat motion_fmt,
                              VkImage out_img, uint32_t ow, uint32_t oh,
-                             int npu_sync, float sharpness,
+                             float sharpness,
                              uint32_t *out_gpu_us,
                              uint32_t *out_htp_us, uint64_t *out_npu_dispatches,
                              const char **out_reason) {
@@ -882,22 +847,10 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
     if (!isfinite(sharp) || sharp < 0.0f) sharp = (isfinite(frame->sharpness) && frame->sharpness >= 0.05f) ? frame->sharpness : 0.55f;
     if (sharp > 1.0f) sharp = 1.0f;
 
-    int do_sync = (npu_sync && vk->CmdSetEvent && vk->CmdWaitEvents && b->ev_e1[cur] && b->ev_e2[cur]) ? 1 : 0;
-    if (b->has_prev_hist && b->last_was_sync != do_sync) {
-        // Clean history reset on live Sync <-> Async toggle
-        do_reset = 1;
-        b->has_prev_hist = 0;
-        pthread_mutex_lock(&b->mu);
-        b->slot_submitted[0] = b->slot_submitted[1] = 0;
-        b->slot_done[0] = b->slot_done[1] = 0;
-        b->slot_meta[0].valid = b->slot_meta[1].valid = 0;
-        pthread_mutex_unlock(&b->mu);
-    }
-    b->last_was_sync = do_sync;
-
-    // Wait for previous slot's HTP NPU inference in Async mode (200 ms cap prevents 25-33 ms GPU frames from ever timing out/flickering!)
+    // Wait for previous slot's HTP inference (200 ms cap prevents 25-33 ms GPU frames from ever
+    // timing out/flickering).
     pthread_mutex_lock(&b->mu);
-    if (!do_sync && b->slot_submitted[prev] && !b->slot_done[prev] && !b->htp_stop) {
+    if (b->slot_submitted[prev] && !b->slot_done[prev] && !b->htp_stop) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_nsec += 200000000L; // 200 ms cap
@@ -906,7 +859,7 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
             if (pthread_cond_timedwait(&b->done_cv, &b->mu, &ts) == ETIMEDOUT) break;
         }
     }
-    int prev_ready = (!do_sync) && b->slot_done[prev] && b->slot_meta[prev].valid && b->color_copy[prev].img != VK_NULL_HANDLE;
+    int prev_ready = b->slot_done[prev] && b->slot_meta[prev].valid && b->color_copy[prev].img != VK_NULL_HANDLE;
     uint32_t htp_us = b->last_htp_us;
     uint64_t disps = b->npu_dispatches;
     pthread_mutex_unlock(&b->mu);
@@ -1034,9 +987,7 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
     if (frame->flags & WLFSR4_FLAG_DEPTH_INVERTED) pre_flags |= 2u;
     if (disp_res_mv) pre_flags |= 4u;
 
-    // CRITICAL FIX: In Sync mode, post_a[prev] ALREADY updated hist_buf[prev]/rec_buf[prev] in the previous frame!
-    // Previously `(!prev_ready)` was ALWAYS 1 in Sync mode, resetting temporal history every frame and destroying AA!
-    int pre_reset = do_reset || (do_sync ? !b->has_prev_hist : !prev_ready);
+    int pre_reset = do_reset || !prev_ready;
 
     BiPrePC pre_pc = {
         frame->jitter_x, frame->jitter_y,
@@ -1110,18 +1061,10 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
 
     uint32_t seq = ++b->frame_idx;
-    if (do_sync) {
-        if (vk->ResetEvent) {
-            vk->ResetEvent(vk->device, b->ev_e1[cur]);
-            vk->ResetEvent(vk->device, b->ev_e2[cur]);
-        }
-        vk->CmdSetEvent(cb, b->ev_e1[cur], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    } else {
-        vk->CmdFillBuffer(cb, b->retire_buf.buf, (VkDeviceSize)cur * 4u, 4u, seq);
-        bi_buf_barrier(vk, cb, b->retire_buf.buf, (VkDeviceSize)cur * 4u, 4u,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    }
+    vk->CmdFillBuffer(cb, b->retire_buf.buf, (VkDeviceSize)cur * 4u, 4u, seq);
+    bi_buf_barrier(vk, cb, b->retire_buf.buf, (VkDeviceSize)cur * 4u, 4u,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
 
     pthread_mutex_lock(&b->mu);
     b->slot_submitted[cur] = 1;
@@ -1129,74 +1072,12 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
     {
         uint32_t qi = b->q_tail & 3u;
         b->q_slot[qi] = cur;
-        b->q_sync[qi] = do_sync;
         b->q_seq[qi] = seq;
         b->q_tail++;
     }
     pthread_cond_signal(&b->cv);
     pthread_mutex_unlock(&b->mu);
 
-    // SYNC MODE: Wait inside the SAME command buffer for HTP E2 (~3.5 ms) and immediately run post_a/post_b[cur]!
-    if (do_sync) {
-        VkMemoryBarrier mb_e2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
-        vk->CmdWaitEvents(cb, 1u, &b->ev_e2[cur], VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                          1u, &mb_e2, 0u, NULL, 0u, NULL);
-
-        BiPostPC post_pc = {
-            frame->jitter_x, frame->jitter_y, 1.0f, 1.0f,
-            0.0f, expo, sharp,
-            BI_OS_W, BI_OS_H, rw, rh, 0u,
-        };
-        vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, b->pipe_post_a);
-        vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, b->pl_post_a, 0, 1, &b->ds_post_a[cur], 0, NULL);
-        vk->CmdPushConstants(cb, b->pl_post_a, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof post_pc, &post_pc);
-        vk->CmdDispatch(cb, (BI_OS_W + 7u) / 8u, (BI_OS_H + 7u) / 8u, 1u);
-
-        bi_buf_barrier(vk, cb, b->hist_buf[cur].buf, 0, b->hist_buf[cur].size,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        bi_buf_barrier(vk, cb, b->rec_buf[cur].buf, 0, b->rec_buf[cur].size,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-
-        vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, b->pipe_post_b);
-        vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, b->pl_post_b, 0, 1, &b->ds_post_b[cur], 0, NULL);
-        vk->CmdPushConstants(cb, b->pl_post_b, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof post_pc, &post_pc);
-        vk->CmdDispatch(cb, (BI_OS_W + 7u) / 8u, (BI_OS_H + 7u) / 8u, 1u);
-
-        VkImageLayout o_old = frame->output.vk_layout ? (VkImageLayout)frame->output.vk_layout : VK_IMAGE_LAYOUT_GENERAL;
-        bi_img_barrier(vk, cb, b->out_img.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        bi_img_barrier(vk, cb, out_img, o_old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-
-        VkImageBlit blit = {
-            .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .srcOffsets = { {0, 0, 0}, {(int32_t)BI_OS_W, (int32_t)BI_OS_H, 1} },
-            .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-            .dstOffsets = { {0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1} },
-        };
-        vk->CmdBlitImage(cb, b->out_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         out_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                         (ow == BI_OS_W && oh == BI_OS_H) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-
-        bi_img_barrier(vk, cb, b->out_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-        bi_img_barrier(vk, cb, out_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, o_old,
-                       VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-
-        b->has_prev_hist = 1;
-        wl_gpu_timer_end(&b->timer, vk, cb, tslot);
-        if (out_gpu_us) *out_gpu_us = b->timer.last_us;
-        if (out_htp_us) *out_htp_us = htp_us;
-        if (out_npu_dispatches) *out_npu_dispatches = disps;
-        if (out_reason) *out_reason = b->ahb_is_staging ? "ok_builtin_sync_staging" : "ok_builtin_sync";
-        return 2;
-    }
 
     if (prev_ready) b->has_prev_hist = 1;
     wl_gpu_timer_end(&b->timer, vk, cb, tslot);
@@ -1232,12 +1113,6 @@ void wl_fsr4_builtin_destroy(WlFsr4Builtin *b) {
     }
     const WlVkDispatch *vk = &b->vk;
     wl_gpu_timer_destroy(&b->timer, vk);
-    if (vk->DestroyEvent) {
-        for (int s = 0; s < 2; s++) {
-            if (b->ev_e1[s]) vk->DestroyEvent(vk->device, b->ev_e1[s], NULL);
-            if (b->ev_e2[s]) vk->DestroyEvent(vk->device, b->ev_e2[s], NULL);
-        }
-    }
     for (int i = 0; i < b->vcache_n; i++) {
         if (b->vcache[i].view) vk->DestroyImageView(vk->device, b->vcache[i].view, NULL);
     }

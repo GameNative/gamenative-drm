@@ -501,7 +501,6 @@ static int parse_backend_str(const char *v) {
 typedef struct {
     int   enabled;
     int   backend;
-    int   npu_sync;
     float sharpness;
     int   fps_limit;
     int   anti_throttle;
@@ -512,7 +511,6 @@ typedef struct {
 static uint64_t pack_live_ctrl(const LiveCtrlState *c) {
     uint64_t v = ((uint64_t)(c->backend & 0xFF));
     if (c->enabled) v |= WLFSR4_CTRL_ENABLED_BIT;
-    if (c->npu_sync) v |= WLFSR4_CTRL_SYNC_BIT;
     float sh = c->sharpness;
     if (sh < 0.0f) sh = 0.0f;
     if (sh > 1.0f) sh = 1.0f;
@@ -522,14 +520,12 @@ static uint64_t pack_live_ctrl(const LiveCtrlState *c) {
 }
 
 static void read_live_ctrl(LiveCtrlState *out) {
-    static LiveCtrlState cached = { 1, -1, 0, -1.0f, 0, 0, -1.0f, 0.0f };
+    static LiveCtrlState cached = { 1, -1, -1.0f, 0, 0, -1.0f, 0.0f };
     static uint64_t last_check_ms = 0;
     if (cached.backend < 0) {
         const char *env_b = getenv("GN_FSR4_BACKEND");
         if (!env_b || !*env_b) env_b = getenv("GN_FSR4_ENGINE");
         cached.backend = (env_b && *env_b) ? parse_backend_str(env_b) : WL_FSR_BACKEND_FSR4_0_NPU;
-        const char *env_sync = getenv("GN_FSR4_NPU_SYNC");
-        cached.npu_sync = (env_sync && (!strcmp(env_sync, "sync") || !strcmp(env_sync, "1") || !strcmp(env_sync, "true"))) ? 1 : 0;
         const char *env_sh = getenv("GN_FSR4_SHARPNESS");
         cached.sharpness = (env_sh && *env_sh) ? (float)atof(env_sh) : 0.55f;
         if (cached.sharpness < 0.0f) cached.sharpness = 0.0f;
@@ -558,9 +554,6 @@ static void read_live_ctrl(LiveCtrlState *out) {
                         cached.backend = parse_backend_str(buf + 8);
                     } else if (strncmp(buf, "engine=", 7) == 0) {
                         cached.backend = parse_backend_str(buf + 7);
-                    } else if (strncmp(buf, "npu_sync=", 9) == 0) {
-                        const char *v = buf + 9;
-                        cached.npu_sync = (v[0] == '1' || strncmp(v, "sync", 4) == 0 || strncmp(v, "true", 4) == 0) ? 1 : 0;
                     } else if (strncmp(buf, "sharpness=", 10) == 0) {
                         float sh = (float)atof(buf + 10);
                         if (sh < 0.0f) sh = 0.0f;
@@ -601,17 +594,17 @@ static void write_live_status(const WlFsr4Pipeline *pipe, const LiveCtrlState *c
                               int preset, uint32_t gpu_us, uint32_t htp_us,
                               uint64_t dispatches, const char *reason, int force) {
     static uint64_t last_write_ms = 0;
-    static int last_enabled = -1, last_backend = -1, last_npu = -1, last_sync = -1;
+    static int last_enabled = -1, last_backend = -1, last_npu = -1;
     static uint32_t last_qm = 0xFFFFFFFFu, last_rw = 0;
     uint64_t now = layer_now_ms();
     if (!force && (now - last_write_ms < 250ULL) &&
         ctrl->enabled == last_enabled && ctrl->backend == last_backend &&
-        ctrl->npu_sync == last_sync && npu == last_npu && qm == last_qm && rw == last_rw) {
+        npu == last_npu && qm == last_qm && rw == last_rw) {
         return;
     }
     last_write_ms = now;
     last_enabled = ctrl->enabled; last_backend = ctrl->backend;
-    last_sync = ctrl->npu_sync; last_npu = npu; last_qm = qm; last_rw = rw;
+    last_npu = npu; last_qm = qm; last_rw = rw;
 
     const char *p = getenv("GN_FSR4_STATUS_FILE");
     if (!p || !*p) return;
@@ -629,11 +622,11 @@ static void write_live_status(const WlFsr4Pipeline *pipe, const LiveCtrlState *c
     if (!f) return;
     fprintf(f,
             "layer=1\ndriver=%s\nahb=%s\nnpu_state=%s\nhtp_power=%s\nrdr2_patch=%s\n"
-            "engine=%s\nbackend=%s\nbackend_tag=%s\nnpu_sync=%s\nsharpness=%.2f\n"
+            "engine=%s\nbackend=%s\nbackend_tag=%s\nsharpness=%.2f\n"
             "enabled=%d\nactive=%d\nnpu=%d\napi=%s\nquality=%s\n"
             "render=%ux%u\noutput=%ux%u\npreset=%s\ngpu_us=%u\nhtp_us=%u\ndispatches=%llu\nreason=%s\nts_ms=%llu\n",
             g_real_gpu_name, ahb_mode, npu_state, wl_fsr4_qnn_get_power_mode(), rdr2_str,
-            eng_legacy, b_id, b_tag, ctrl->npu_sync ? "sync" : "async", ctrl->sharpness,
+            eng_legacy, b_id, b_tag, ctrl->sharpness,
             ctrl->enabled, active, npu, api_source_name(api), quality_mode_name(qm, rw, ow),
             rw, rh, ow, oh, preset == 1 ? "ultraperf" : "perf",
             gpu_us, htp_us, (unsigned long long)dispatches, reason ? reason : "ok",
@@ -1562,7 +1555,6 @@ static void VKAPI_CALL hook_vkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dstBu
         WlFsrDispatchConfig dcfg;
         dcfg.force_bypass = !live_ctrl.enabled;
         dcfg.backend = live_ctrl.backend;
-        dcfg.npu_sync = live_ctrl.npu_sync;
         dcfg.sharpness = live_ctrl.sharpness;
         dcfg.fps_limit = live_ctrl.fps_limit;
         dcfg.has_supported_npu = detect_supported_npu();

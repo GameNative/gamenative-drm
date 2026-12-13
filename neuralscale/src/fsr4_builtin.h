@@ -22,7 +22,6 @@ int            wl_fsr4_builtin_is_staging(const WlFsr4Builtin *b);
 int            wl_fsr4_builtin_state(const WlFsr4Builtin *b);
 
 // Record one built-in FSR 4.0.2 Hexagon NPU frame into cb.
-// npu_sync: 1 = low-latency same-frame wait (Sync), 0 = pipelined 1-frame (Async).
 // Returns:
 //   2 = Hexagon HTP NPU path recorded
 //   1 = Still warming up / compiling (caller should run fallback)
@@ -33,7 +32,7 @@ int wl_fsr4_builtin_dispatch(WlFsr4Builtin *b, VkCommandBuffer cb,
                              VkImage depth_img, VkFormat depth_fmt,
                              VkImage motion_img, VkFormat motion_fmt,
                              VkImage out_img, uint32_t ow, uint32_t oh,
-                             int npu_sync, float sharpness,
+                             float sharpness,
                              uint32_t *out_gpu_us,
                              uint32_t *out_htp_us, uint64_t *out_npu_dispatches,
                              const char **out_reason);

@@ -118,8 +118,9 @@ the thread, puts 4.1.2 Lite NPU first for fidelity with no graphical issues, FSR
 last.
 
 **SGSR 2 is the one backend with no fixed target.** Every FSR 4 path renders into
-1920×1080 internally and blits out, which is why a container of any other size
-cannot run them at all; `sgsr2_gpu.c` takes `renderSize`/`displaySize` as data,
+1920×1080 internally and blits out, so a container of any other size runs them with one
+linear scale rather than not at all — above 1080p that scale only magnifies what the model
+produced, which is a quality ceiling rather than a refusal; `sgsr2_gpu.c` takes `renderSize`/`displaySize` as data,
 dispatches at `(dim + 7) / 8`, and rebuilds its targets in `s2_ensure_targets`
 whenever a dimension changes — including mid-session, so a game that moves its
 render size keeps working. It reads a reactive mask and the game's exposure
@@ -611,8 +612,7 @@ runs an upscaler.
 - **The class falls back.** `effectiveBackend` answers `GPU` when the stored class is `NPU`
   and that pair is absent.
 - **The control seed** is written in the layer's own grammar
-  (`GN_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
-  `sharpness=` as a 0–1 float).
+  (`GN_FSR4_CTRL_FILE`: `enabled=`, `backend=` and `sharpness=` as a 0–1 float).
 - **The rest of the layer's inputs are the app's to supply**, because the layer
   cannot read them: `GN_FSR4_POWER` (NPU voltage corner), `GN_FSR4_PRESET`
   (`ultraperf` forces the 3× model), `GN_FSR4_STATUS_FILE` (no default — unset
@@ -847,7 +847,7 @@ Two consequences worth stating in the code, not just here:
 | Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`auto`, `fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; `fsr4_0_npu` is retired the same way and lands on Lite NPU. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
 | `auto` | the layer's own chooser, seeded per container | 30-second averages of active gameplay, a 180-frame floor before the first decision, a 60-second cooldown after any downgrade, and a per-session fault blacklist. It starts on Lite NPU where an HTP pack is installed and on FSR 3.1 elsewhere, then walks the ladder in either direction. NPU is never chosen without a pack, and the Full rungs are compiled out with `WL_ENABLE_DEPRECATED_FSR411_FULL` |
 | Anti-throttling | per container, Automatic mode only, and only while an FPS cap is set | reads `thermal_headroom` and `batt_temp_c` from the control file, steps a full rung down after 30 seconds hot, and climbs back only once headroom is `<= 0.75` and the battery is `<= 39.5 C` |
-| Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
+| Async pipelining | fixed, not a setting | the worker runs one frame ahead and the GPU waits on `ev_async_done`, so it never blocks on an inference. The fork's switchable sync half was removed on both sides: a same-frame wait puts the whole HTP latency inside the frame, and the last release measured it slower than async on every path that had both |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |
 | Layer manifest | written by the app at launch | a device path, not a build artefact |
