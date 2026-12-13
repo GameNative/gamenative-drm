@@ -195,6 +195,47 @@ user setting. Graphs land in `filesDir/fsr4/v81/` as `nf4_k1h.bin` (2×) and
 `nf4up_k1h.bin` (3×); the built-in path compiles its 103-op graph on a background
 thread and caches it.
 
+### Switching the DSP on
+
+Every row above assumes the CDSP is running. Neither handheld ships it that way: the
+devicetree marks `32300000.remoteproc-cdsp` `status = "no"`, so nothing registers the
+platform device, `qcom_q6v5_pas` never probes it and the FastRPC node the QNN runtime opens
+does not exist. `neuralscale/npu/` closes that gap — a module that rewrites `status` through
+the node's writable property value and calls `of_platform_device_create()`, plus two
+scripts the app runs as root through the device's own pservice binder (no Magisk, no `su`).
+
+The layout is one directory per kernel — `npu/<kernel>/enable_cdsp_<kernel>.ko`, built from
+`npu/<kernel>/src/` — because each kernel's loader refuses the other's image, and so is the
+build. The gate is the **symbol CRC, not the build string**: both 5.15 units (Nova and RP6)
+run kernels from the same source tree and differ only in their localversion commit, so their
+`__versions` tables are identical and the one 5.15 image loads on both even though its own
+vermagic reads `5.15.194-…` — these vendor kernels do not enforce vermagic, while
+`module_layout`'s CRC is checked. On a new device, dump the CRCs from `/vendor/lib/modules`
+before building anything (`kofacts.py` in the notes does it); only a differing CRC justifies a
+fourth image. The Odin 3's 6.6 GKI has no headers to build against, so its image is
+hand-assembled (`6.6.87/src/mod.c` + `mod_meta.S`, which supplies the kCFI type words,
+`__versions` CRCs, `__this_module` and the PLT padding modpost would normally generate). A
+5.15 kernel refuses that approach: a hand-built image gets as far as `flush_module_icache`
+and faults, so the Nova's image is an ordinary Kbuild product (`5.15.123/src/`, built
+against a 5.15 arm64 tree with the target's CRCs handed to modpost through
+`KBUILD_EXTRA_SYMBOLS`). `npu-enable.sh` derives both the directory and the file name from
+`uname -r` and refuses anything else before it loads a thing.
+
+Two device facts differ between them, and both matter to a script rather than to this
+layer. 6.6 creates `/dev/fastrpc-cdsp`; 5.15's vendor FastRPC keeps one node
+(`/dev/adsprpc-smd`) for every DSP and selects the CDSP by domain id 3 — `cdsprpcd` then
+logs `remote_handle_open ... on domain 3` and its handles show up as
+`cdsprpcd_<pid>_<n>_3` under `/sys/kernel/debug/adsprpc/`, which is the check that the NPU
+side is actually reachable rather than merely powered. The module also cannot be reloaded
+within a boot (a second `insmod` fails with EIO while the device it registered exists, and
+`rmmod` leaves the device behind), so enabling is the module once and then the remoteproc
+`state` file — that is what makes disable/enable cheap.
+
+Turning the DSP on does **not** make the NPU backends work on every device. Nova and RP6 are
+both QCS8550, Hexagon **v73**; this layer's runtime path is v81-only (`v81/` cache, `vtcmSizeInMB = 8`),
+so the NPU is now powered and reachable there while the upscaler still falls back to the
+GPU class.
+
 ### What the fork actually ships
 
 Its prose and its tree disagree, and the tree is what we read. Committed to git under

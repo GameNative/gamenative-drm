@@ -19,9 +19,11 @@
 # them would ignore every setting the app exports.
 #
 # Layout is flat at the root for the QNN runtime (it is dlopen'ed by path from the
-# layer, never through System.loadLibrary) with `adsp/` the one subdirectory kept:
-# fsr4_qnn.c:ensure_adsp_path prepends <dir>/adsp to ADSP_LIBRARY_PATH, and flattening
-# the skels would hand FastRPC the whole asset tree to scan by name.
+# layer, never through System.loadLibrary) with two subdirectories kept: `adsp/` for the
+# skels, because fsr4_qnn.c:ensure_adsp_path prepends <dir>/adsp to ADSP_LIBRARY_PATH and
+# flattening them would hand FastRPC the whole asset tree to scan by name, and `npu/` for
+# the Odin 3 CDSP module and the two scripts that switch it, which the app runs as root
+# through the vendor pserver binder.
 #
 # Normalised tar (sorted, fixed mtime, uid/gid 0) so identical inputs give a
 # byte-identical archive and the printed SHA-256 is stable across rebuilds.
@@ -110,6 +112,27 @@ cp -a "$GD_DIR/neuralscale/assets/." "$STAGE/"
 mkdir -p "$STAGE/adsp"
 cp -a "$NS_ASSETS/fsr4/adsp/." "$STAGE/adsp/"
 
+# ---- 2b. The handheld NPU switch (modules + scripts) -------------------------
+# Each enable_cdsp_<kernel>.ko registers the CDSP platform device the vendor ships disabled;
+# the scripts switch it with remoteproc's state file and start/stop Qualcomm's cdsprpcd.
+# neuralscale/npu/<kernel>/src/ stays behind: it is in the repository, and the device has no
+# use for it.
+#
+# The per-kernel directories travel into the payload as they are, because npu-enable.sh
+# derives both of them from `uname -r` — npu/<kernel>/enable_cdsp_<kernel>.ko. The 6.6
+# image is rebuilt here; the 5.15 one is a Kbuild product and is committed
+# (tools/build-npu-module-5.15.sh rebuilds it against a matching tree).
+echo "building the NPU module..." >&2
+"$GD_DIR/tools/build-npu-module.sh" >/dev/null
+mkdir -p "$STAGE/npu"
+for k in "$GD_DIR/neuralscale/npu"/[0-9]*; do
+    [ -d "$k" ] || continue
+    kver=$(basename "$k")
+    mkdir -p "$STAGE/npu/$kver"
+    cp "$k/enable_cdsp_$kver.ko" "$STAGE/npu/$kver/"
+done
+cp "$GD_DIR/neuralscale/npu/npu-enable.sh" "$GD_DIR/neuralscale/npu/npu-disable.sh" "$STAGE/npu/"
+
 # ---- 3. The QNN userspace, flat at the root ----------------------------------
 for n in libQnnHtp.so libQnnHtpPrepare.so libQnnHtpNetRunExtensions.so \
          libQnnSystem.so libQnnHtpV79Stub.so libQnnHtpV81Stub.so; do
@@ -154,7 +177,8 @@ for f in sorted(pathlib.Path(sys.argv[1]).glob("*.dll")):
     print(f"  stamped {f.name}", file=sys.stderr)
 PYSTAMP
 
-find "$STAGE" -type f \( -name '*.so' -o -name '*.dll' \) -exec chmod 0755 {} +
+find "$STAGE" -type f \( -name '*.so' -o -name '*.dll' -o -name '*.sh' \) -exec chmod 0755 {} +
+find "$STAGE" -type f -name '*.ko' -exec chmod 0644 {} +
 
 mkdir -p "$OUT_DIR"
 
