@@ -69,11 +69,12 @@ both fencers and the "press A" prompt, at 60 fps. Montages: `dxvk_shots/montage_
 
 **The two 2.7.x rows changed verdict, and the reason is a fix, not a flaky measurement.** They
 failed in the earlier sweep because the driver enumerates neither pipeline-library name and
-DXVK 2.7 refuses its only adapter without the KHR spelling; a shim opt-in now offers that name
-upward and strips it before `vkCreateDevice` (`GN_VKSHIM_FORCE_GPL`, set by the app for a qcom
-wrapper driver). Their launches also collided with the compositor's start-up abort counted in
-§5, which gamescope A58 bounds and serialises. Both fixes were in place for the runs counted
-above; the pre-fix failures are why the run count is high. §4 is superseded.
+DXVK 2.7 refuses its only adapter without the KHR spelling; the shim now offers that name
+upward and strips it before `vkCreateDevice`, for a driver whose own `driverID` is Qualcomm's
+(`GN_VKSHIM_FORCE_GPL=1` asks for the same on any other driver). Their launches also collided
+with the compositor's start-up abort counted in §5, which gamescope A58 bounds and serialises.
+Both fixes were in place for the runs counted above; the pre-fix failures are why the run count
+is high. §4 is superseded.
 
 A working run looks like this throughout:
 
