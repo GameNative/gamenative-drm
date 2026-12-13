@@ -11,8 +11,7 @@
 # Inputs, and nothing else:
 #   $GNDRM_DIR/neuralscale/win/                     the twelve bridge DLLs, built here
 #   $GNDRM_DIR/neuralscale/assets/                  passes and weight packs, vendored here
-#   $NS_DIR/app/src/main/assets/fsr4/adsp/          the Hexagon skels (Qualcomm binaries)
-#   $NS_DIR/app/src/main/jniLibs/arm64-v8a/libQnn*.so
+#   $GNDRM_DIR/neuralscale/qnn/                     the QNN userspace, stubs and skels
 #
 # The bridge DLLs are **built, not copied**. The fork ships its own builds of those
 # names with the pre-rename `WINLATOR_FSR4_*` environment names, so a payload carrying
@@ -39,7 +38,6 @@ set -euo pipefail
 GD_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WS_DIR="$(dirname "$GD_DIR")"
 GN_DIR="${GN_DIR:-$WS_DIR/GameNative}"
-NS_DIR="${NS_DIR:-$WS_DIR/Winlator-NeuralScale}"
 
 VERSION="${1:?usage: $0 <version>   e.g. 20261130.1}"
 NAME="neuralscale-${VERSION}.tzst"
@@ -59,10 +57,8 @@ if [ -f "$KT" ]; then
 fi
 
 WIN="$GD_DIR/neuralscale/win"
-NS_ASSETS="$NS_DIR/app/src/main/assets"
-NS_JNI="$NS_DIR/app/src/main/jniLibs/arm64-v8a"
 
-for d in "$WIN" "$GD_DIR/neuralscale/assets" "$NS_ASSETS/fsr4/adsp" "$NS_JNI"; do
+for d in "$WIN" "$GD_DIR/neuralscale/assets" "$GD_DIR/neuralscale/qnn/adsp"; do
     [ -d "$d" ] || { echo "missing input tree: $d" >&2; exit 1; }
 done
 
@@ -106,11 +102,9 @@ for a in _nvngx.dll nvngx_dlss.dll; do cp "$STAGE/dll/nvngx.dll" "$STAGE/dll/$a"
 # and can diff. neuralscale/assets/ is that set, and tools/check-neuralscale-assets.sh
 # reports what has moved in the fork since it was taken.
 #
-# The adsp skels stay where they are, sourced from the fork: they are Qualcomm binaries
-# of 24 MB and putting them in git would buy nothing the fork does not already give us.
 cp -a "$GD_DIR/neuralscale/assets/." "$STAGE/"
 mkdir -p "$STAGE/adsp"
-cp -a "$NS_ASSETS/fsr4/adsp/." "$STAGE/adsp/"
+cp "$GD_DIR/neuralscale/qnn/adsp/." "$STAGE/adsp/" -r
 
 # ---- 2b. The handheld NPU switch (modules + scripts) -------------------------
 # Each enable_cdsp_<kernel>.ko registers the CDSP platform device the vendor ships disabled;
@@ -134,10 +128,24 @@ done
 cp "$GD_DIR/neuralscale/npu/npu-enable.sh" "$GD_DIR/neuralscale/npu/npu-disable.sh" "$STAGE/npu/"
 
 # ---- 3. The QNN userspace, flat at the root ----------------------------------
+# Sourced from neuralscale/qnn/ in this repo rather than the fork. The set is byte-
+# identical for QAIRT 2.48.40 — that is what makes it safe to have taken it from the
+# SDK — and keeping it here means the payload has one source of truth per file, with
+# the stubs and skels pinned to the host libs they are validated against.
 for n in libQnnHtp.so libQnnHtpPrepare.so libQnnHtpNetRunExtensions.so \
-         libQnnSystem.so libQnnHtpV79Stub.so libQnnHtpV81Stub.so; do
-    cp "$NS_JNI/$n" "$STAGE/$n"
+         libQnnSystem.so libQnnHtpV73Stub.so libQnnHtpV79Stub.so libQnnHtpV81Stub.so; do
+    cp "$GD_DIR/neuralscale/qnn/$n" "$STAGE/$n"
 done
+
+# neuralscale/qnn/ carries three arches because the fleet has three: v73 (QCS8550 — Nova,
+# RP6), v79 (8 Elite / Odin 3) and v81 (8 Elite Gen 5). All of it is QAIRT
+# 2.48.40.260702151143, the build of the libQnnHtp.so beside it, and the tree is the only
+# source: nothing here is fetched from the fork or from an SDK install.
+#
+# The pairing is the thing to keep intact. This host refuses a v73 stub/skel borrowed from
+# the Android 13 firmware (deviceCreate 0x36b1 = 14001, INVALID_CONFIG) and accepts only a
+# pair from its own distribution, so replacing one file of an arch without the other turns
+# a working payload into one that fails on the handheld instead of here.
 
 # ---- 4. The Vulkan layer, so the payload is self-contained -------------------
 # Without it the app has nothing to point VK_LAYER_PATH at, and NeuralScale is

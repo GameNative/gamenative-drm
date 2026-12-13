@@ -61,6 +61,23 @@ static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 static qnn_rt g_rt;
 static char g_qnn_last_err[64] = "none";
 
+// Where each QNN library actually came from, for the one log line that says which build is
+// running. A bare soname that resolves through the system search path is a different build
+// with a different arch set, and the only symptom at the QNN level is a 14001 from
+// deviceCreate with nothing to say why — so the path is recorded here and printed there.
+static char   g_qnn_src[3][640];
+static char   g_qnn_via[3][8];   // "ns", "sphal", "plain" or "sys": which loader served it
+static int    g_qnn_fallback[3];
+static struct android_namespace_t *g_ns;   // payload dir + /vendor/lib64, created on first use
+static char     g_ns_err[200];
+static int      g_stub_ok;
+static char     g_stub_err[200];
+static int      g_rpc_ok;       // libcdsprpc.so resolved, which every HTP stub depends on
+static char     g_rpc_err[160];
+static uint32_t g_qnn_ver[6];   // core major/minor/patch, backend major/minor/patch
+static char     g_qnn_ring[24][192];
+static int      g_qnn_ring_n, g_qnn_ring_i;
+
 static void set_qnn_err(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -70,6 +87,38 @@ static void set_qnn_err(const char *fmt, ...) {
 
 const char *wl_fsr4_qnn_last_error(void) {
     return g_qnn_last_err;
+}
+
+// The guest process drops the layer's logcat output on some units (only the guest's own audio
+// tags arrive), so the facts that would otherwise be one line in logcat go to a file beside the
+// status file instead. Written only when QNN init runs, and small enough to leave in place.
+static void qnn_diag(const char *fsr4_dir, const char *what, unsigned long long rc) {
+    if (!fsr4_dir || !*fsr4_dir) return;
+    char path[600];
+    snprintf(path, sizeof path, "%s/qnn_diag", fsr4_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    char exe[256] = "?";
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) exe[n] = 0;
+    fprintf(f, "what=%s\nrc=0x%llx\ncore=%s\nvia=%s\nns=%s\nns_err=%s\nstub_ok=%d\nstub_err=%s\n"
+               "rpc_ok=%d\nrpc_err=%s\nfellback=%d\nADSP_LIBRARY_PATH=%s\n"
+               "GN_FSR4_DIR=%s\nexe=%s\nuid=%u\n",
+            what, rc, g_qnn_src[0][0] ? g_qnn_src[0] : "(none)",
+            g_qnn_via[0][0] ? g_qnn_via[0] : "?",
+            g_ns ? "yes" : "no", g_ns_err[0] ? g_ns_err : "-",
+            g_stub_ok, g_stub_err[0] ? g_stub_err : "-",
+            g_rpc_ok, g_rpc_err[0] ? g_rpc_err : "-", g_qnn_fallback[0],
+            getenv("ADSP_LIBRARY_PATH") ? getenv("ADSP_LIBRARY_PATH") : "(unset)",
+            fsr4_dir, exe, (unsigned)getuid());
+    // QNN's own messages are the only ones that name what it looked for and did not find.
+    for (int i = 0; i < g_qnn_ring_n; i++) {
+        int k = (g_qnn_ring_i - g_qnn_ring_n + i + 24) % 24;
+        if (g_qnn_ring[k][0]) fprintf(f, "log=%s\n", g_qnn_ring[k]);
+    }
+    fprintf(f, "core_api=%u.%u.%u\nbackend_api=%u.%u.%u\n",
+            g_qnn_ver[0], g_qnn_ver[1], g_qnn_ver[2], g_qnn_ver[3], g_qnn_ver[4], g_qnn_ver[5]);
+    fclose(f);
 }
 
 typedef struct {
@@ -142,11 +191,16 @@ static int qnn_log_verbose(void) {
 static void qnn_log_cb(const char *fmt, uint32_t level, uint64_t ts, va_list args) {
     (void)ts;
     if (!fmt) return;
-    if (level > QNN_LOG_LEVEL_WARN && !qnn_log_verbose()) return;
     char msg[512];
     vsnprintf(msg, sizeof msg, fmt, args);
     size_t n = strlen(msg);
     while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) msg[--n] = 0;
+    // Captured before the logcat filter: on a unit whose guest process drops the layer's logcat
+    // output these strings are the only record of what QNN looked for and did not find.
+    snprintf(g_qnn_ring[g_qnn_ring_i], sizeof g_qnn_ring[0], "%u: %.180s", level, msg);
+    g_qnn_ring_i = (g_qnn_ring_i + 1) % 24;
+    if (g_qnn_ring_n < 24) g_qnn_ring_n++;
+    if (level > QNN_LOG_LEVEL_WARN && !qnn_log_verbose()) return;
     if (level <= QNN_LOG_LEVEL_ERROR) F4_LOGE("QNN: %s", msg);
     else F4_LOGI("QNN: %s", msg);
 }
@@ -180,6 +234,53 @@ static struct android_namespace_t *get_sphal_ns(void) {
         if (ns) F4_LOGI("Acquired Android 'sphal' linker namespace for Hexagon FastRPC/QNN");
     }
     return ns;
+}
+
+// A namespace of our own, holding the payload directory and /vendor/lib64 at once. This is the
+// only arrangement that works inside an app: the app's default namespace cannot see
+// /vendor/lib64, so a stub loaded there cannot resolve its libcdsprpc.so, and the vendor
+// namespace cannot see /data/user/0, so the QNN core cannot be loaded there. One namespace with
+// both paths resolves the whole chain — core, stub, and the FastRPC client underneath it.
+typedef struct android_namespace_t *(*pfn_create_ns)(const char *, const char *, const char *,
+                                                     uint64_t, const char *, void *);
+
+static struct android_namespace_t *get_neuralscale_ns(const char *fsr4_dir) {
+    static int probed;
+    static struct android_namespace_t *ns;
+    if (probed) return ns;
+    probed = 1;
+    void *dla = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL);
+    if (!dla) dla = dlopen("/system/lib64/libdl_android.so", RTLD_NOW | RTLD_LOCAL);
+    if (!dla) return NULL;
+    pfn_create_ns create = (pfn_create_ns)dlsym(dla, "android_create_namespace");
+    if (!create || !fsr4_dir || !*fsr4_dir) return NULL;
+
+    // SHARED (2) with sphal as the parent, and that is not a detail: an ISOLATED namespace has
+    // to be granted every directory its libraries need, and libc.so alone makes that unworkable
+    // ("library libc.so ... is not accessible for the namespace"). Inheriting sphal gives the
+    // system libraries for free, and adding the payload directory to the search path is what
+    // lets the QNN core and its arch stub load — with /vendor/lib64 reachable so the stub can
+    // finally resolve its libcdsprpc.so dependency, which is the whole reason this exists.
+    char ldpath[900];
+    snprintf(ldpath, sizeof ldpath, "%s:/vendor/lib64:/system/lib64", fsr4_dir);
+    ns = create("neuralscale", ldpath, "/vendor/lib64", 2u,
+                "/system/lib64:/vendor/lib64", get_sphal_ns());
+    if (ns) {
+        F4_LOGI("created 'neuralscale' linker namespace (shared+sphal) for %s", fsr4_dir);
+    } else {
+        snprintf(g_ns_err, sizeof g_ns_err, "%s", dlerror() ? dlerror() : "null");
+        F4_LOGW("android_create_namespace failed (%s); falling back to the app namespace", g_ns_err);
+    }
+    return ns;
+}
+
+static void *dlopen_in_ns(struct android_namespace_t *ns, const char *path, int flags) {
+    if (!ns) return NULL;
+    android_dlextinfo ext;
+    memset(&ext, 0, sizeof ext);
+    ext.flags = ANDROID_DLEXT_USE_NAMESPACE;
+    ext.library_namespace = ns;
+    return android_dlopen_ext(path, flags, &ext);
 }
 
 static void *dlopen_in_sphal(const char *path, int flags) {
@@ -223,25 +324,63 @@ static int resolve_qnn_lib_path(const char *fsr4_dir, const char *soname, char *
     return 0;
 }
 
+static const char *qnn_lib_slot(const char *soname) {
+    if (strstr(soname, "libQnnHtp.so")) return "htp";
+    if (strstr(soname, "libQnnSystem.so")) return "sys";
+    return "other";
+}
+
+static void qnn_record(const char *soname, const char *path, int fallback, const char *via) {
+    const char *k = qnn_lib_slot(soname);
+    int i = (int)(k[0] == 'h' ? 0 : k[0] == 's' ? 1 : 2);
+    snprintf(g_qnn_src[i], sizeof g_qnn_src[i], "%s", path);
+    snprintf(g_qnn_via[i], sizeof g_qnn_via[i], "%s", via);
+    g_qnn_fallback[i] = fallback;
+}
+
 static void *dlopen_qnn_lib_flags(const char *fsr4_dir, const char *soname, int flags) {
     char full[640];
     if (resolve_qnn_lib_path(fsr4_dir, soname, full, sizeof full)) {
+        void *hn = dlopen_in_ns(g_ns, full, flags);
+        if (hn) { qnn_record(soname, full, 0, "ns"); return hn; }
         // Prefer loading QNN libs in 'sphal' so libQnnHtpV81Stub.so resolves vendor libcdsprpc.so
         void *h = dlopen_in_sphal(full, flags);
-        if (h) return h;
+        if (h) { qnn_record(soname, full, 0, "sphal"); return h; }
+        F4_LOGW("%s: dlopen(%s) in sphal failed: %s", soname, full, dlerror());
         h = dlopen(full, flags);
-        if (h) return h;
+        if (h) { qnn_record(soname, full, 0, "plain"); return h; }
+        F4_LOGW("%s: dlopen(%s) outside sphal failed: %s", soname, full, dlerror());
+    } else {
+        F4_LOGW("%s: not found under %s", soname, fsr4_dir);
     }
+    // The system path is a different build of the same soname. Loading it is not an error in
+    // itself, but it is a different QAIRT distribution with its own arch set, so a failure
+    // after this point is almost never about the files the payload shipped.
     void *h = dlopen_in_sphal(soname, flags);
-    if (h) return h;
-    return dlopen(soname, flags);
+    if (h) { qnn_record(soname, soname, 1, "sys"); F4_LOGW("%s: fell back to the system search path", soname); return h; }
+    h = dlopen(soname, flags);
+    if (h) { qnn_record(soname, soname, 1, "sys"); F4_LOGW("%s: fell back to the system search path", soname); return h; }
+    return NULL;
 }
 
 static void *dlopen_qnn_lib(const char *fsr4_dir, const char *soname) {
     return dlopen_qnn_lib_flags(fsr4_dir, soname, RTLD_NOW | RTLD_LOCAL);
 }
 
-static void *dlopen_cdsprpc(void) {
+static void *dlopen_cdsprpc_dir(const char *dir) {
+    (void)dir;
+    // Loaded into THIS namespace first, by absolute path. QNN loads the HTP stub itself, and the
+    // stub's DT_NEEDED is the bare soname "libcdsprpc.so"; whether that resolves depends on the
+    // namespace the stub lands in, and a copy that only exists in the vendor namespace produces
+    // "library libcdsprpc.so not found ... in namespace (default)" with 4000/14001 behind it.
+    // A copy beside the QNN libraries is the one that can help: QNN loads the HTP stub in the
+    // app's own namespace, so the stub's DT_NEEDED "libcdsprpc.so" has to be resolvable there,
+    // and the vendor copy is only reachable through sphal. Loading a same-soname copy from the
+    // payload directory registers it in the app namespace, which is what the stub needs.
+    void *hn = dlopen_in_ns(g_ns, "/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
+    if (hn) return hn;
+    void *h0 = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
+    if (h0) return h0;
     void *h = dlopen_in_sphal("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
     if (!h) h = dlopen_in_sphal("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
     if (!h) h = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
@@ -250,13 +389,21 @@ static void *dlopen_cdsprpc(void) {
     return h;
 }
 
-static void request_unsigned_pd(qnn_rt *rt) {
-    rt->lib_cdsp = dlopen_cdsprpc();
-    if (!rt->lib_cdsp) return;
+static void request_rpc_first(qnn_rt *rt, const char *dir) {
+    rt->lib_cdsp = dlopen_cdsprpc_dir(dir);
+    g_rpc_ok = rt->lib_cdsp != NULL;
+    if (!rt->lib_cdsp) {
+        const char *e = dlerror();
+        snprintf(g_rpc_err, sizeof g_rpc_err, "%s", e ? e : "unknown");
+        F4_LOGW("libcdsprpc.so is not resolvable; every HTP stub will fail to load: %s", g_rpc_err);
+        return;
+    }
     pfn_remote_handle_control ctl = (pfn_remote_handle_control)dlsym(rt->lib_cdsp, "remote_handle_control");
     if (!ctl) return;
     struct { uint32_t domain; uint32_t enable; } req = {3u, 1u};
     int rc = ctl(4u, &req, (uint32_t)sizeof req);
+    // A refusal here is not fatal — QNN asks for the same process domain itself — but it is
+    // worth a line, because a signed-only device answers differently.
     if (rc != 0) F4_LOGW("remote_handle_control unsigned PD returned %d (continuing)", rc);
 }
 
@@ -372,7 +519,7 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
     }
 
     // Tier 3: FastRPC rpcmem ION buffer (works on all Qualcomm SoCs including non-AHB drivers)
-    b->lib_rpc = dlopen_cdsprpc();
+    b->lib_rpc = dlopen_cdsprpc_dir(NULL);
     if (b->lib_rpc) {
         pfn_rpcmem_alloc p_alloc = (pfn_rpcmem_alloc)dlsym(b->lib_rpc, "rpcmem_alloc");
         pfn_rpcmem_free  p_free  = (pfn_rpcmem_free)dlsym(b->lib_rpc, "rpcmem_free");
@@ -786,8 +933,41 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     snprintf(g_rt.power_mode, sizeof g_rt.power_mode, "%s", (power_mode && *power_mode) ? power_mode : "balanced");
 
     ensure_adsp_path(fsr4_dir);
+    g_ns = get_neuralscale_ns(fsr4_dir);
     usr1_save_wine();
-    request_unsigned_pd(&g_rt);
+    // The unsigned-PD request is an optimisation, not a precondition: QNN's own device config
+    // asks for the same thing, and asking twice costs a FastRPC handle on some vendor stacks.
+    // Resolving libcdsprpc.so has to happen before anything dlopens an HTP stub: the stub's
+    // DT_NEEDED entry is that soname, and the linker resolves it in whichever namespace the
+    // stub was loaded from. QNN loads the stub itself, from the default namespace, where the
+    // vendor FastRPC library does not exist — so the failure surfaces as
+    //   "Failed in loading stub: library libcdsprpc.so not found ... in namespace (default)"
+    // followed by 4000/14001 from deviceCreate. Bringing it in globally through the sphal
+    // namespace first is what makes the stub's dependency resolvable by soname.
+    request_rpc_first(&g_rt, fsr4_dir);
+
+    // The same problem one step further out: QNN loads the arch stub by bare soname, and by then
+    // the stub is looked up in the default namespace. Loading the ones the payload ships here,
+    // by path and RTLD_GLOBAL, both resolves each stub's libcdsprpc.so dependency in the right
+    // namespace and makes the later soname lookup hit an already-loaded object. Failures are
+    // ignored: a device only needs the stub for its own arch, and a stray one that will not load
+    // is not an error.
+    for (int i = 0; i < 3; i++) {
+        static const char *const stubs[3] = {
+            "libQnnHtpV73Stub.so", "libQnnHtpV79Stub.so", "libQnnHtpV81Stub.so"
+        };
+        char sp[640];
+        if (!resolve_qnn_lib_path(fsr4_dir, stubs[i], sp, sizeof sp)) continue;
+        void *h = dlopen_in_ns(g_ns, sp, RTLD_NOW | RTLD_GLOBAL);
+        if (!h) h = dlopen_in_sphal(sp, RTLD_NOW | RTLD_GLOBAL);
+        if (!h) h = dlopen(sp, RTLD_NOW | RTLD_GLOBAL);
+        if (h) { F4_LOGI("preloaded %s", sp); if (i == 0) g_stub_ok = 1; }
+        else {
+            const char *e = dlerror();
+            F4_LOGW("could not preload %s: %s", sp, e ? e : "unknown");
+            if (i == 0) snprintf(g_stub_err, sizeof g_stub_err, "%s", e ? e : "unknown");
+        }
+    }
 
     g_rt.lib_sys = dlopen_qnn_lib(fsr4_dir, "libQnnSystem.so");
     if (!g_rt.lib_sys) {
@@ -822,6 +1002,27 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     for (uint32_t i = 0; i < nqnn; i++) {
         if (qlist[i] && qlist[i]->apiVersion.coreApiVersion.major == 2) { g_rt.Q = &qlist[i]->v2_36; break; }
     }
+    if (qlist && nqnn > 0) {
+        for (uint32_t i = 0; i < nqnn; i++) {
+            if (!qlist[i] || qlist[i]->apiVersion.coreApiVersion.major != 2) continue;
+            g_qnn_ver[0] = qlist[i]->apiVersion.coreApiVersion.major;
+            g_qnn_ver[1] = qlist[i]->apiVersion.coreApiVersion.minor;
+            g_qnn_ver[2] = qlist[i]->apiVersion.coreApiVersion.patch;
+            g_qnn_ver[3] = qlist[i]->apiVersion.backendApiVersion.major;
+            g_qnn_ver[4] = qlist[i]->apiVersion.backendApiVersion.minor;
+            g_qnn_ver[5] = qlist[i]->apiVersion.backendApiVersion.patch;
+            break;
+        }
+    }
+    if (qlist && nqnn > 0 && qlist[0]) {
+        F4_LOGI("QNN userspace: %s (core %u.%u.%u backend %u.%u.%u)%s",
+                g_qnn_src[0][0] ? g_qnn_src[0] : "?",
+                qlist[0]->apiVersion.coreApiVersion.major, qlist[0]->apiVersion.coreApiVersion.minor,
+                qlist[0]->apiVersion.coreApiVersion.patch,
+                qlist[0]->apiVersion.backendApiVersion.major, qlist[0]->apiVersion.backendApiVersion.minor,
+                qlist[0]->apiVersion.backendApiVersion.patch,
+                g_qnn_fallback[0] ? " [SYSTEM PATH, NOT THE PAYLOAD]" : "");
+    }
     if (!g_rt.S || !g_rt.Q || !g_rt.S->systemContextCreate || !g_rt.S->systemContextGetBinaryInfo || !g_rt.S->systemContextFree ||
         !g_rt.Q->backendCreate || !g_rt.Q->deviceCreate || !g_rt.Q->contextCreateFromBinary ||
         !g_rt.Q->graphRetrieve || !g_rt.Q->graphExecute || !g_rt.Q->memRegister) {
@@ -832,7 +1033,7 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     }
 
     if (g_rt.Q->logCreate) {
-        uint32_t qll = qnn_log_verbose() ? QNN_LOG_LEVEL_INFO : QNN_LOG_LEVEL_WARN;
+        uint32_t qll = QNN_LOG_LEVEL_INFO;
         g_rt.Q->logCreate(qnn_log_cb, qll, &g_rt.logger);
     }
     Qnn_ErrorHandle_t be = g_rt.Q->backendCreate(g_rt.logger, NULL, &g_rt.backend);
@@ -855,17 +1056,28 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     const QnnDevice_Config_t *dev_cfgs[] = {&dev_cfg, NULL};
     Qnn_ErrorHandle_t de = g_rt.Q->deviceCreate(g_rt.logger, dev_cfgs, &g_rt.device);
     if (de != QNN_SUCCESS_CODE || !g_rt.device) {
-        F4_LOGW("deviceCreate(unsignedPD) rc=0x%llx; retrying with default device config", (unsigned long long)de);
+        F4_LOGW("deviceCreate(unsignedPD) rc=0x%llx from %s; retrying with default device config",
+                (unsigned long long)de, g_qnn_src[0][0] ? g_qnn_src[0] : "?");
         g_rt.device = NULL;
         de = g_rt.Q->deviceCreate(g_rt.logger, NULL, &g_rt.device);
     }
     if (de != QNN_SUCCESS_CODE || !g_rt.device) {
-        set_qnn_err("qnn_dev_0x%llx", (unsigned long long)de);
-        F4_LOGE("deviceCreate failed rc=0x%llx", (unsigned long long)de);
+        // The source tag rides in the reason string because the status file is the only channel
+        // that survives on a unit whose guest process drops the layer's logcat output: "sys"
+        // means the vendor's libQnnHtp.so was loaded instead of the payload's, which is a
+        // different QAIRT build with its own arch set.
+        set_qnn_err("qnn_dev_0x%llx/%s", (unsigned long long)de,
+                    g_qnn_fallback[0] ? "sys" : (g_qnn_src[0][0] ? "pkg" : "nofile"));
+        qnn_diag(fsr4_dir, "deviceCreate", (unsigned long long)de);
+        F4_LOGE("deviceCreate failed rc=0x%llx (%lld) from %s; ADSP_LIBRARY_PATH=%s",
+                (unsigned long long)de, (long long)de,
+                g_qnn_src[0][0] ? g_qnn_src[0] : "?",
+                getenv("ADSP_LIBRARY_PATH") ? getenv("ADSP_LIBRARY_PATH") : "(unset)");
         rt_teardown_locked();
         return 0;
     }
 
+    qnn_diag(fsr4_dir, "ok", 0);
     if (apply_power_profile(&g_rt, g_rt.power_mode) == 0)
         F4_LOGI("HTP v81 runtime initialized (power=%s)", g_rt.power_mode);
     else

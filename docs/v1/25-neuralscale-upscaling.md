@@ -232,10 +232,30 @@ within a boot (a second `insmod` fails with EIO while the device it registered e
 `rmmod` leaves the device behind), so enabling is the module once and then the remoteproc
 `state` file — that is what makes disable/enable cheap.
 
-Turning the DSP on does **not** make the NPU backends work on every device. Nova and RP6 are
-both QCS8550, Hexagon **v73**; this layer's runtime path is v81-only (`v81/` cache, `vtcmSizeInMB = 8`),
-so the NPU is now powered and reachable there while the upscaler still falls back to the
-GPU class.
+Turning the DSP on is necessary but not sufficient, and the gap took three things to close on a
+v73 unit (Nova, RP6 — both QCS8550):
+
+- **The arch pair.** The payload shipped stubs and skels for V79/V81 only, so QNN found no v73
+  pair and `QnnDevice_create` returned `0x36b1` (14001, INVALID_CONFIG). It now carries
+  `libQnnHtpV73Stub.so` and `adsp/libQnnHtpV73Skel.so` from the same QAIRT build as the host
+  libraries (2.48.40.260702151143). A pair borrowed from the device's own Android 13 firmware is
+  refused by this host even though the arch matches — the host validates stub against skel.
+- **A linker namespace that can see both halves.** The stub's `DT_NEEDED` is the bare soname
+  `libcdsprpc.so`, resolved in whichever namespace the stub is loaded from, and QNN loads the
+  stub itself in the process's default namespace where `/vendor/lib64` does not exist. The layer
+  now creates a SHARED namespace parented on `sphal`, with the payload directory prepended to the
+  search path, and loads the core, the stub and the FastRPC client through it. ISOLATED does not
+  work: it has to be granted every library the chain needs, and `libc.so` alone makes that
+  impractical. A payload-local copy of `libcdsprpc.so` does not work either — it then fails on
+  `vendor.qti.hardware.dsp@1.0.so`, which is the whole vendor library set.
+- **`vtcmSizeInMB` and the `v81/` cache path.** These stay as they are and are harmless: they are
+  the graph's tensor dimensions and its on-device compile target, not an arch gate. QNN picks the
+  skel for the DSP it finds.
+
+Verified on the Nova: `npu=1`, `npu_state=ready`, `backend_tag=FSR4.1-Lite-NPU`,
+`reason=ok_fsr412_lite_npu_async`, with gameplay rendering normally. The graph runs in ~14.5 ms
+there against ~5.8 ms for the Lite GPU path, so on QCS8550 the NPU is a fidelity choice rather
+than a speed one, and Automatic is expected to prefer the GPU rung on frame time.
 
 ### What the fork actually ships
 
@@ -471,7 +491,7 @@ list.
 | `fsr4_seam_proto.h` | **gamenative-drm**, `neuralscale/` | it is the ABI between the DLLs and the layer; one copy, in the repo that ships the layer |
 | the layer's manifest | **app**, written at launch | its `library_path` is a device path, so it cannot be a build artefact |
 | `fsr4npu_win/*` (bridges) | **app**, prebuilt into the APK | MinGW/x86_64, loaded by the game; nothing in this repo can link it |
-| HTP skels + QNN userspace (8 files, 117.3 MB, 34.8 MB at zstd -19) | **app**, payload (§6.3) | the fork bundles all of it; its README states no restriction and its notices carry no Qualcomm entry |
+| HTP skels + QNN userspace (10 files, 129.6 MB, 37.6 MB at zstd -19) | **app**, payload (§6.3) | the fork bundles all of it; its README states no restriction and its notices carry no Qualcomm entry |
 | backend / sync / sharpness / control file | **app** | per-container settings, §8 |
 | the HUD's per-frame GPU/NPU milliseconds | **app**, read from the layer's status file | the layer already publishes it |
 
@@ -853,7 +873,7 @@ Two consequences worth stating in the code, not just here:
 | Layer manifest | written by the app at launch | a device path, not a build artefact |
 | Bridge DLLs | built from `fsr4npu_win/` with MinGW, shipped in the payload | they are the feature, not glue |
 | AMD `.wpack` graphs, weights, SPIR-V | the same payload, read from `Winlator-NeuralScale` at pack time | AMD MIT; recorded in `THIRD_PARTY_NOTICES` |
-| HTP skels + QNN userspace (8 files, 117.3 MB raw) | **payload** `neuralscale-<version>.tzst`, fetched and pinned (§6.3) | Qualcomm QAIRT redistributables; credit line only, the same posture the fork takes |
+| HTP skels + QNN userspace (10 files, 129.6 MB raw) | **payload** `neuralscale-<version>.tzst`, staged from `neuralscale/qnn/` in this repo (§6.3) | Qualcomm QAIRT redistributables; credit line only, the same posture the fork takes |
 
 Permission is settled. Asked in that thread whether GameNative could take it, the
 author answered "not at all! just add some credits and feel free to implement
