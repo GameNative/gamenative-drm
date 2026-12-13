@@ -507,7 +507,22 @@ fn try_adrenotools() {
     let exts = driver_instance_exts(h);
     let has_wayland = ext_list_has(&exts, c"VK_KHR_wayland_surface");
     let has_headless = ext_list_has(&exts, c"VK_EXT_headless_surface");
-    let label = name.as_deref().unwrap_or(path.as_str()).to_string();
+    let mut label = name.as_deref().unwrap_or(path.as_str()).to_string();
+    // libadrenotools answers with the system driver when the package's library
+    // fails to load (a missing symbol on this Android release, say) and still
+    // returns a handle. The system driver stays as the working fallback; this
+    // only says so, once and whatever the log setting.
+    if let Some(n) = name.as_deref() {
+        let lib = format!("{}", format_args!("{}/{n}", path.trim_end_matches('/')));
+        if let Some(maps) = package_driver_check(&lib) {
+            // Only on positive evidence: the package's library is absent and
+            // another Vulkan driver is mapped in its place.
+            if let (false, Some(system)) = (maps.loaded, maps.system.as_deref()) {
+                logi!("driver package {lib} did not load on this device; {system} is running instead");
+                label = format!("{}", format_args!("{system} (fallback: package {n} did not load)"));
+            }
+        }
+    }
     if has_wayland {
         logf!("using adrenotools driver {label} (VK_KHR_wayland_surface present)");
         unsafe { DRIVER.handle = h };
@@ -564,6 +579,91 @@ fn try_adrenotools() {
     }
     logf!("using adrenotools driver {label} via WSI proxy (headless surface + dma-buf export) [shim {}]",
         SHIM_BUILD);
+}
+
+/// What this process has mapped, as far as a driver package is concerned.
+struct PackageMaps {
+    /// The package's own library is mapped.
+    loaded: bool,
+    /// A Vulkan driver from outside the package that is mapped, if any.
+    system: Option<String>,
+}
+
+/// Read `/proc/self/maps` for the package library `lib`. `None` when there is
+/// nothing to decide from (no maps, or the library itself is gone).
+fn package_driver_check(lib: &str) -> Option<PackageMaps> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(lib).ok()?;
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let id = FileId {
+        major: libc::major(md.dev() as libc::dev_t) as u32,
+        minor: libc::minor(md.dev() as libc::dev_t) as u32,
+        inode: md.ino(),
+    };
+    Some(PackageMaps {
+        loaded: maps_have_package_lib(&maps, lib, id),
+        system: maps_other_vulkan(&maps, lib).map(str::to_string),
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct FileId {
+    major: u32,
+    minor: u32,
+    inode: u64,
+}
+
+/// One `/proc/<pid>/maps` line as (device + inode, path). Lines without a
+/// path (anonymous mappings) give `None`.
+fn maps_entry(line: &str) -> Option<(FileId, &str)> {
+    let mut it = line.splitn(6, ' ');
+    let (_range, _perms, _off) = (it.next()?, it.next()?, it.next()?);
+    let (dev, inode) = (it.next()?, it.next()?);
+    let path = it.next()?.trim_start();
+    if path.is_empty() {
+        return None;
+    }
+    let (maj, min) = dev.split_once(':')?;
+    let id = FileId {
+        major: u32::from_str_radix(maj, 16).ok()?,
+        minor: u32::from_str_radix(min, 16).ok()?,
+        inode: inode.parse().ok()?,
+    };
+    Some((id, path))
+}
+
+/// The package library is mapped: the same file (device + inode), or a path
+/// that ends in the library's own directory and name. The second form covers
+/// the `/data/user/0/<pkg>` and `/data/data/<pkg>` spellings of one file.
+fn maps_have_package_lib(maps: &str, lib: &str, id: FileId) -> bool {
+    let tail = lib_tail(lib);
+    maps.lines().filter_map(maps_entry).any(|(e, path)| {
+        (id.inode != 0 && e == id) || tail.is_some_and(|t| path_ends_with_tail(path, t))
+    })
+}
+
+/// `<dir>/<name>` of `lib`: the last two path components.
+fn lib_tail(lib: &str) -> Option<&str> {
+    let lib = lib.trim_end_matches('/');
+    let name_at = lib.rfind('/')?;
+    let dir_at = lib[..name_at].rfind('/')?;
+    let tail = &lib[dir_at + 1..];
+    (dir_at + 1 < name_at).then_some(tail)
+}
+
+fn path_ends_with_tail(path: &str, tail: &str) -> bool {
+    path.strip_suffix(tail).is_some_and(|head| head.ends_with('/'))
+}
+
+/// A `vulkan.*.so` this process has mapped from outside the package's own
+/// directory: the driver libadrenotools fell back to.
+fn maps_other_vulkan<'a>(maps: &'a str, lib: &str) -> Option<&'a str> {
+    let dir = lib_tail(lib).and_then(|t| t.split_once('/')).map(|(d, _)| d);
+    maps.lines().filter_map(maps_entry).map(|(_, p)| p).find(|p| {
+        let (parent, name) = p.rsplit_once('/').unwrap_or(("", p));
+        let in_package = dir.is_some_and(|d| parent.rsplit('/').next() == Some(d));
+        !in_package && name.starts_with("vulkan.") && name.ends_with(".so")
+    })
 }
 
 /// The real driver .so handle the shim opened (adrenotools- or freedreno-
@@ -906,5 +1006,67 @@ mod keep_sigusr2_tests {
         assert_eq!(r, 7);
         assert_eq!(now.sa_sigaction, host_handler as *const () as usize);
         assert_eq!(now.sa_flags & libc::SA_RESTART, libc::SA_RESTART);
+    }
+}
+
+#[cfg(test)]
+mod package_maps_tests {
+    use super::{lib_tail, maps_have_package_lib, maps_other_vulkan, FileId};
+
+    const PKG: &str = "/data/user/0/app.gamenative/files/contents/adrenotools/qcom-849/vulkan.adreno.so";
+    const OTHER: FileId = FileId { major: 0xfd, minor: 0x2e, inode: 999 };
+
+    // What a process looks like after libadrenotools fell back: the patched hook
+    // and the vendor driver, not the package's library.
+    const FELL_BACK: &str = "\
+7a1c000000-7a1c100000 r-xp 00000000 fd:2e 4242 /data/data/app.gamenative/files/contents/adrenotools/qcom-849/temp/0_patched.so
+7a1d000000-7a1d800000 r-xp 00000000 fe:05 1717 /vendor/lib64/hw/vulkan.adreno.so
+7a1e000000-7a1e001000 rw-p 00000000 00:00 0 
+7a1f000000-7a1f001000 rw-p 00000000 00:00 0                          [anon:scudo]";
+
+    #[test]
+    fn a_fallback_to_the_vendor_driver_is_seen() {
+        assert!(!maps_have_package_lib(FELL_BACK, PKG, OTHER));
+        assert_eq!(maps_other_vulkan(FELL_BACK, PKG), Some("/vendor/lib64/hw/vulkan.adreno.so"));
+    }
+
+    /// Nothing to go on (no driver mapped yet, or only the package's own): no
+    /// fallback is reported.
+    #[test]
+    fn no_other_driver_mapped_means_no_fallback_claim() {
+        let hook_only = FELL_BACK.lines().next().unwrap();
+        assert_eq!(maps_other_vulkan(hook_only, PKG), None);
+        let own = "7a20000000-7a20900000 r-xp 00000000 fd:2e 5151 \
+                   /data/data/app.gamenative/files/contents/adrenotools/qcom-849/vulkan.adreno.so";
+        assert_eq!(maps_other_vulkan(own, PKG), None);
+        let apex = "7a20000000-7a20900000 r-xp 00000000 fe:05 77 /apex/com.vendor.gpu/lib64/vulkan.adreno.so";
+        assert_eq!(maps_other_vulkan(apex, PKG), Some("/apex/com.vendor.gpu/lib64/vulkan.adreno.so"));
+    }
+
+    #[test]
+    fn the_package_library_is_found_under_either_data_spelling() {
+        let loaded = format!(
+            "{FELL_BACK}\n7a20000000-7a20900000 r-xp 00000000 fd:2e 5151 \
+             /data/data/app.gamenative/files/contents/adrenotools/qcom-849/vulkan.adreno.so"
+        );
+        assert!(maps_have_package_lib(&loaded, PKG, OTHER));
+    }
+
+    #[test]
+    fn the_package_library_is_found_by_device_and_inode() {
+        let renamed = "7a20000000-7a20900000 r-xp 00000000 fd:2e 5151 /some/other/name.so";
+        let id = FileId { major: 0xfd, minor: 0x2e, inode: 5151 };
+        assert!(maps_have_package_lib(renamed, PKG, id));
+        assert!(!maps_have_package_lib(renamed, PKG, OTHER));
+    }
+
+    #[test]
+    fn the_tail_is_the_package_directory_and_name() {
+        assert_eq!(lib_tail(PKG), Some("qcom-849/vulkan.adreno.so"));
+        assert_eq!(lib_tail("vulkan.adreno.so"), None);
+        assert_eq!(lib_tail("/vulkan.adreno.so"), None);
+        // A suffix that is not a whole directory name does not count.
+        let near = "7a20000000-7a20900000 r-xp 00000000 fd:2e 5151 /x/oldqcom-849/vulkan.adreno.so";
+        assert!(!maps_have_package_lib(near, PKG, OTHER));
     }
 }

@@ -8555,6 +8555,38 @@ mod tests {
         assert!(!gpl_khr_should_strip(true, true));
         assert!(!gpl_khr_should_strip(false, false));
     }
+
+    /// A queue asked for twice (either entry point) is the same handle both
+    /// times: a layer that maps the queues at device create finds it again at
+    /// submit. A NULL from the driver stays NULL.
+    #[test]
+    fn a_real_queue_has_one_wrapper_for_the_life_of_the_device() {
+        let mut slot = std::mem::MaybeUninit::<GnDevice>::zeroed();
+        let gd = slot.as_mut_ptr();
+        unsafe {
+            ptr::addr_of_mut!((*gd).gen_batches).write(Vec::new());
+            ptr::addr_of_mut!((*gd).gen_due).write(VecDeque::new());
+        }
+        let (qa, qb) = (0x1000usize as VkQueue, 0x2000usize as VkQueue);
+        unsafe {
+            let a1 = queue_wrapper(gd, 0, qa);
+            let b = queue_wrapper(gd, 1, qb);
+            let a2 = queue_wrapper(gd, 0, qa);
+            assert!(!a1.is_null());
+            assert_eq!(a1, a2);
+            assert_ne!(a1, b);
+            assert!(queue_wrapper(gd, 0, ptr::null_mut()).is_null());
+            let mut n = 0;
+            while !(*gd).queues.is_null() {
+                let gq = (*gd).queues;
+                (*gd).queues = (*gq).next;
+                drop(Box::from_raw(gq));
+                n += 1;
+            }
+            assert_eq!(n, 2);
+            slot.assume_init_drop();
+        }
+    }
 }
 
 // ---- reconstructed from HEAD (items missing after the damaged edit) ----
@@ -13240,27 +13272,13 @@ unsafe extern "C" fn gn_vkGetDeviceQueue(
         unsafe { *out = ptr::null_mut() };
         return;
     }
-    let mut gq = Box::new(GnQueue {
-        scratch: [0; GN_HANDLE_SCRATCH],
-        real: ptr::null_mut(),
-        gd,
-        next: ptr::null_mut(),
-        family,
-    });
+    let mut real: VkQueue = ptr::null_mut();
     unsafe {
         if let Some(get_queue) = (*gd).f.get_queue {
-            get_queue((*gd).real, family, index, &mut gq.real);
+            get_queue((*gd).real, family, index, &mut real);
         }
+        *out = queue_wrapper(gd, family, real);
     }
-    let gq = Box::into_raw(gq);
-    {
-        let _g = G.lock().unwrap();
-        unsafe {
-            (*gq).next = (*gd).queues;
-            (*gd).queues = gq;
-        }
-    }
-    unsafe { *out = gq.cast::<c_void>() }
 }
 
 unsafe extern "C" fn gn_vkGetDeviceQueue2(
@@ -13289,25 +13307,53 @@ unsafe extern "C" fn gn_vkGetDeviceQueue2(
         unsafe { gn_vkGetDeviceQueue(device, (*info).queueFamilyIndex, (*info).queueIndex, out) };
         return;
     };
-    let mut gq = Box::new(GnQueue {
-        scratch: [0; GN_HANDLE_SCRATCH],
-        real: ptr::null_mut(),
-        gd,
-        next: ptr::null_mut(),
-        family: unsafe { (*info).queueFamilyIndex },
-    });
+    let mut real: VkQueue = ptr::null_mut();
     unsafe {
-        real_fn((*gd).real, info, &mut gq.real);
+        real_fn((*gd).real, info, &mut real);
+        *out = queue_wrapper(gd, (*info).queueFamilyIndex, real);
     }
-    let gq = Box::into_raw(gq);
-    {
-        let _g = G.lock().unwrap();
-        unsafe {
-            (*gq).next = (*gd).queues;
-            (*gd).queues = gq;
+}
+
+/// The one wrapper for `real`. A queue is retrieved, not created: a layer that
+/// maps the queues at device create (MangoHud) looks them up again by the
+/// handle the app presents on, so a fresh wrapper per call misses there.
+/// A driver that hands back no queue gets no wrapper either: the caller sees
+/// the driver's NULL, and repeated calls do not pile up wrappers around it.
+unsafe fn queue_wrapper(gd: *mut GnDevice, family: u32, real: VkQueue) -> VkQueue {
+    if real.is_null() {
+        loud("get_device_queue.null", || {
+            format!("{}", format_args!("proxy: driver returned no queue for family={family}"))
+        });
+        return ptr::null_mut();
+    }
+    let _g = G.lock().unwrap();
+    unsafe {
+        let known = queue_for_real((*gd).queues, real);
+        if !known.is_null() {
+            return known.cast::<c_void>();
         }
+        let gq = Box::into_raw(Box::new(GnQueue {
+            scratch: [0; GN_HANDLE_SCRATCH],
+            real,
+            gd,
+            next: (*gd).queues,
+            family,
+        }));
+        (*gd).queues = gq;
+        gq.cast::<c_void>()
     }
-    unsafe { *out = gq.cast::<c_void>() };
+}
+
+/// The wrapper in the list starting at `head` whose real queue is `real`, or NULL.
+unsafe fn queue_for_real(head: *mut GnQueue, real: VkQueue) -> *mut GnQueue {
+    let mut p = head;
+    while !p.is_null() {
+        if unsafe { (*p).real } == real {
+            return p;
+        }
+        p = unsafe { (*p).next };
+    }
+    ptr::null_mut()
 }
 
 // ------------------------------------------------- swapchain + present
