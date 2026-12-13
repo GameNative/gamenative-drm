@@ -29,14 +29,17 @@
 #define F4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, F4_TAG, __VA_ARGS__)
 
 // FSR 4.1.1 Full is compiled but not served. The fork serves it (its manager ships the same switch
-// at 1, after fixing a missing descriptor at index 11u), and enabling ours on a QCS8550 unit
-// reached the graph and then wedged it: the session compiled, dispatched seven frames, and then
-// stalled at 0.2 fps with the DSP reporting
-//   fastrpc_wait_for_completion: poll mode timeout (0 us) for handle ..., sc 0x4040300
-// while htp_us stayed 0 — the graph never completed an inference. That is a hang, not a slow
-// path, so it stays off until it is understood; a row that wedges the session is worse than a
-// row that is missing. Everything below the switch still builds, so the path is testable.
-// The GPU half is switchable with it and is unmeasured here for the same reason.
+// at 1, after fixing a missing descriptor at index 11u), and enabling ours reaches the graph on
+// both HTP generations and wedges it on both:
+//   Hexagon v73 (QCS8550)  compiled, dispatched 7 frames, then
+//      fastrpc_wait_for_completion: poll mode timeout (0 us) for handle ..., sc 0x4040300
+//      with htp_us 0, a solid blue frame and 0.2 fps
+//   Hexagon v79 (CQ8725S)  dispatched 29 frames with real inferences (htp_us 7.2 ms), then the
+//      dispatch count and htp_us both froze, the frame went green and then black, GPU 0%
+// The GPU half fails the same way from a cold start (6 frames, then frozen, guest process gone) at
+// 27 ms a frame where Lite GPU costs 3.5, so this is the Full path itself and not the DSP
+// transport. A hang is not a slow path, and a row that wedges a session is worse than a row that
+// is absent, so it stays off until it is understood. Everything below the switch still builds.
 #define WL_ENABLE_DEPRECATED_FSR411_FULL 0
 
 // Smart Automatic tuning. The window is long on purpose: a decision made every couple of
