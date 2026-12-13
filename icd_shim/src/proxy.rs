@@ -8519,12 +8519,11 @@ mod tests {
     }
 
     /// The KHR spelling is offered upward only where the driver offers neither
-    /// spelling, and only when the opt-in is set.
+    /// spelling, and only when it is selected.
     ///
-    /// This is the shape that makes `GN_VKSHIM_FORCE_GPL` safe to leave in the
-    /// tree: a driver that lists the name (Turnip) or the EXT name (which already
-    /// gets the alias) is untouched, so only a configuration that cannot run DXVK
-    /// 2.x at all today changes behaviour.
+    /// A driver that lists the name (Turnip) or the EXT name (which already gets
+    /// the alias) is untouched, so only a configuration that cannot run DXVK 2.x
+    /// at all today changes behaviour.
     #[test]
     fn gpl_khr_is_offered_only_where_the_driver_offers_neither_spelling() {
         assert!(gpl_khr_should_advertise(false, false, true));
@@ -8532,6 +8531,16 @@ mod tests {
         assert!(!gpl_khr_should_advertise(true, false, true));
         assert!(!gpl_khr_should_advertise(true, true, true));
         assert!(!gpl_khr_should_advertise(false, true, true));
+    }
+
+    /// The driver's own ID selects it, not anything the session is called.
+    #[test]
+    fn gpl_khr_is_selected_by_the_driver_id_or_the_opt_in() {
+        assert!(gpl_khr_forced(DRIVER_ID_QUALCOMM_PROPRIETARY, false));
+        assert!(!gpl_khr_forced(18, false), "Turnip is not selected");
+        assert!(!gpl_khr_forced(0, false), "an unread ID selects nothing");
+        assert!(gpl_khr_forced(0, true), "the opt-in still covers any driver");
+        assert!(gpl_khr_forced(18, true));
     }
 
     /// The KHR spelling never reaches a driver that does not list it.
@@ -10181,18 +10190,32 @@ static GPL_KHR_ALIASED: AtomicBool = AtomicBool::new(false);
 static GPL_LISTED: AtomicBool = AtomicBool::new(false);
 
 /// Set once the KHR spelling of the pipeline-library extension has been
-/// advertised upward on a driver that lists neither spelling, under
-/// `GN_VKSHIM_FORCE_GPL`.
+/// advertised upward on a driver that lists neither spelling.
 static GPL_KHR_FORCED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `GN_VKSHIM_FORCE_GPL=1` asks the shim to offer the KHR spelling to a
-/// driver that lists neither spelling. Read once: the extension list is queried
-/// per physical device.
-fn gpl_khr_forced() -> bool {
+/// `VK_DRIVER_ID_QUALCOMM_PROPRIETARY`, from `vk.xml`.
+const DRIVER_ID_QUALCOMM_PROPRIETARY: u32 = 8;
+
+/// Whether `GN_VKSHIM_FORCE_GPL=1` asks for the KHR spelling on a driver the shim
+/// would not pick by itself. Read once: the extension list is queried per
+/// physical device.
+fn gpl_khr_env_opt_in() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
     *FLAG.get_or_init(|| {
         std::env::var_os("GN_VKSHIM_FORCE_GPL").is_some_and(|v| v == "1")
     })
+}
+
+/// Whether a driver that lists neither pipeline-library spelling is offered the
+/// KHR one.
+///
+/// The driver answers this itself: `driver_id` is the `driverID` the prerequisite
+/// probe read, so a Qualcomm blob is recognized whatever its package is called and
+/// whichever path loaded it. The session's configuration is not consulted. An ID
+/// the probe could not read (0) selects nothing; the environment opt-in covers
+/// that case and any other driver.
+fn gpl_khr_forced(driver_id: u32, env_opt_in: bool) -> bool {
+    driver_id == DRIVER_ID_QUALCOMM_PROPRIETARY || env_opt_in
 }
 
 /// Whether the KHR pipeline-library name should be offered upward beyond what the
@@ -11159,9 +11182,8 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
                 );
             }
         }
-        // `GN_VKSHIM_FORCE_GPL=1`: a driver that lists *neither* spelling — a
-        // Qualcomm blob enumerates neither, though both strings are in the binary —
-        // is offered the KHR name anyway. DXVK v2.7 requires that name at
+        // A Qualcomm blob lists *neither* spelling, though both strings are in the
+        // binary, and is offered the KHR name anyway. DXVK v2.7 requires that name at
         // adapter-selection time (`ENABLE_EXT(khrPipelineLibrary, true)` in its
         // `dxvk_device_info.cpp`) and refuses its only adapter without it, while it
         // only *uses* pipeline libraries when the EXT feature is present — which it
@@ -11169,12 +11191,16 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
         // "Graphics pipeline libraries not supported" and builds monolithic
         // pipelines, the same path 2.6 and 3.x already take there.
         //
-        // Opt-in, and the app sets it only for a qcom wrapper driver. The name is
-        // stripped again at `vkCreateDevice`: a driver that does not export a name
+        // Selected by the driver's own `driverID`; `GN_VKSHIM_FORCE_GPL=1` asks for
+        // the same on any other driver that lists neither. The name is stripped
+        // again at `vkCreateDevice`: a driver that does not export a name
         // fails the whole create with `VK_ERROR_EXTENSION_NOT_PRESENT`, and
         // gamescope enables every name it sees.
-        if gpl_khr_should_advertise(has_gpl_khr, has_gpl_ext, gpl_khr_forced())
-            && kept < buf.len()
+        if gpl_khr_should_advertise(
+            has_gpl_khr,
+            has_gpl_ext,
+            gpl_khr_forced(DRIVER_ID.load(Ordering::Relaxed), gpl_khr_env_opt_in()),
+        ) && kept < buf.len()
         {
             let mut prop = VkExtensionProperties {
                 extensionName: [0; VK_MAX_EXTENSION_NAME_SIZE],
@@ -11187,10 +11213,9 @@ unsafe extern "C" fn gn_vkEnumerateDeviceExtensionProperties(
             kept += 1;
             if !GPL_KHR_FORCED.swap(true, Ordering::Relaxed) {
                 crate::logf!(
-                    "proxy: advertised VK_KHR_pipeline_library for GN_VKSHIM_FORCE_GPL \
-                     (the driver lists neither pipeline-library name; DXVK 2.x refuses \
-                     the adapter without it, and it is answered by nobody: the driver \
-                     never receives it)"
+                    "proxy: advertised VK_KHR_pipeline_library (the driver lists neither \
+                     pipeline-library name; DXVK 2.x refuses the adapter without it, \
+                     and it is answered by nobody: the driver never receives it)"
                 );
             }
         }
