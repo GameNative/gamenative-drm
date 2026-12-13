@@ -90,10 +90,13 @@ const char *wl_fsr4_qnn_last_error(void) {
 }
 
 // The guest process drops the layer's logcat output on some units (only the guest's own audio
-// tags arrive), so the facts that would otherwise be one line in logcat go to a file beside the
-// status file instead. Written only when QNN init runs, and small enough to leave in place.
+// tags arrive), so on those the facts that would otherwise be one log line have to go to a file.
+// Behind the same verbose switch as the log itself: GN_FSR4_LOG=2 or higher, nothing otherwise —
+// a diagnostic that writes on every launch is a file to explain to every user who finds it.
+static int qnn_log_verbose(void);
+
 static void qnn_diag(const char *fsr4_dir, const char *what, unsigned long long rc) {
-    if (!fsr4_dir || !*fsr4_dir) return;
+    if (!fsr4_dir || !*fsr4_dir || !qnn_log_verbose()) return;
     char path[600];
     snprintf(path, sizeof path, "%s/qnn_diag", fsr4_dir);
     FILE *f = fopen(path, "w");
@@ -1033,7 +1036,7 @@ static int rt_acquire_locked(const char *fsr4_dir, const char *power_mode) {
     }
 
     if (g_rt.Q->logCreate) {
-        uint32_t qll = QNN_LOG_LEVEL_INFO;
+        uint32_t qll = qnn_log_verbose() ? QNN_LOG_LEVEL_INFO : QNN_LOG_LEVEL_WARN;
         g_rt.Q->logCreate(qnn_log_cb, qll, &g_rt.logger);
     }
     Qnn_ErrorHandle_t be = g_rt.Q->backendCreate(g_rt.logger, NULL, &g_rt.backend);
