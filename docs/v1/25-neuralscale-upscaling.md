@@ -99,17 +99,23 @@ NPU milliseconds. A per-container setting only ever *seeds* that word.
 
 ### The backends behind it
 
-One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between eight
+One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between seven
 backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 
 | # | backend | where it runs | shape |
 |---|---|---|---|
 | 0 | FSR 3.1 | Adreno, compute | 3 passes (`fsr3_prepare`, `fsr3_accumulate`, `fsr3_rcas`), size-agnostic |
-| 2 | FSR 4.0.2 INT8 | Hexagon HTP | 103-op U-Net, compiled on device by `libQnnHtpPrepare.so`, cached |
 | 3 | FSR 4.1.2 Lite INT8 | HTP or Adreno | 11 passes around a 31-op network, 27 392 B weights, 25 027 392 B scratch |
 | 4 | FSR 4.1.1 Full INT8 | HTP or Adreno | 28 passes, 20 880 256 B scratch |
 | 5, 6 | 4.1.2 Lite / 4.1.1 Full | Adreno DP4a | as above on the GPU |
 | 7 | Snapdragon GSR 2 | Adreno, compute | 3 passes (`sgsr2_convert`, `sgsr2_activate`, `sgsr2_upscale`) + RCAS, size-agnostic |
+| 8 | Automatic | whatever the ladder picks | see the tuning section |
+
+Ids 1 and 2 are gaps, not backends: 1 was XeSS 3.0 and 2 was FSR 4.0.2, both retired. Neither
+id is defined, so nothing can produce them. The spellings still parse — `xess` lands on FSR 3.1,
+and `fsr4_0_npu` / `fsr4_npu` / `fsr4` / `npu` land on 4.1.2 Lite NPU, which superseded 4.0.2 on
+every unit we serve — and the app sends any value it no longer recognises to Automatic rather
+than leaving the feature silently off.
 
 `FSR 4.1.1 Full (NPU)` is not a fourth model: without the external BananaNative
 v81 pack it runs 4.1.2 Lite on the NPU. The author's ranking, from his replies in
@@ -864,7 +870,7 @@ Two consequences worth stating in the code, not just here:
 
 | item | source | notes |
 |---|---|---|
-| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`auto`, `fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; `fsr4_0_npu` is retired the same way and lands on Lite NPU. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
+| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`auto`, `fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; any value the app does not recognise — a retired id, or a container written by a build older than this one — becomes `auto`. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
 | `auto` | the layer's own chooser, seeded per container | 30-second averages of active gameplay, a 180-frame floor before the first decision, a 60-second cooldown after any downgrade, and a per-session fault blacklist. It starts on Lite NPU where an HTP pack is installed and on FSR 3.1 elsewhere, then walks the ladder in either direction. NPU is never chosen without a pack, and the Full rungs are compiled out with `WL_ENABLE_DEPRECATED_FSR411_FULL` |
 | Anti-throttling | per container, Automatic mode only, and only while an FPS cap is set | reads `thermal_headroom` and `batt_temp_c` from the control file, steps a full rung down after 30 seconds hot, and climbs back only once headroom is `<= 0.75` and the battery is `<= 39.5 C` |
 | Async pipelining | fixed, not a setting | the worker runs one frame ahead and the GPU waits on `ev_async_done`, so it never blocks on an inference. The fork's switchable sync half was removed on both sides: a same-frame wait puts the whole HTP latency inside the frame, and the last release measured it slower than async on every path that had both |

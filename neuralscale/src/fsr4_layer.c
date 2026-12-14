@@ -458,7 +458,6 @@ static const char *quality_mode_name(uint32_t qm, uint32_t rw, uint32_t ow) {
 static const char *backend_id_str(int backend) {
     switch (backend) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "fsr3_gpu";
-        case WL_FSR_BACKEND_FSR4_0_NPU:      return "fsr4_0_npu";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "fsr4_1_lite_npu";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "fsr4_1_full_npu";
         case WL_FSR_BACKEND_FSR4_1_LITE_GPU: return "fsr4_1_lite_gpu";
@@ -472,7 +471,6 @@ static const char *backend_id_str(int backend) {
 static const char *backend_default_tag(int backend) {
     switch (backend) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "FSR3.1-GPU";
-        case WL_FSR_BACKEND_FSR4_0_NPU:      return "FSR4.0-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "FSR4.1-Lite-NPU";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "FSR4.1-Full-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_GPU: return "FSR4.1-Lite-GPU";
@@ -493,7 +491,7 @@ static int parse_backend_str(const char *v) {
     if (!strncmp(v, "fsr4_1_lite_npu", 15) || !strncmp(v, "412_lite_npu", 12)) return WL_FSR_BACKEND_FSR4_1_LITE_NPU;
     if (!strncmp(v, "fsr4_1_full_npu", 15) || !strncmp(v, "412_full_npu", 12)) return WL_FSR_BACKEND_FSR4_1_FULL_NPU;
     if (!strncmp(v, "fsr4_0_npu", 10) || !strncmp(v, "fsr4_npu", 8) || !strncmp(v, "fsr4", 4) || !strncmp(v, "npu", 3))
-        return WL_FSR_BACKEND_FSR4_0_NPU;
+        return WL_FSR_BACKEND_FSR4_1_LITE_NPU;
     if (!strncmp(v, "fsr3", 4) || !strncmp(v, "gpu", 3)) return WL_FSR_BACKEND_FSR3_GPU;
     return WL_FSR_BACKEND_FSR4_1_LITE_GPU;
 }
@@ -525,7 +523,7 @@ static void read_live_ctrl(LiveCtrlState *out) {
     if (cached.backend < 0) {
         const char *env_b = getenv("GN_FSR4_BACKEND");
         if (!env_b || !*env_b) env_b = getenv("GN_FSR4_ENGINE");
-        cached.backend = (env_b && *env_b) ? parse_backend_str(env_b) : WL_FSR_BACKEND_FSR4_0_NPU;
+        cached.backend = (env_b && *env_b) ? parse_backend_str(env_b) : WL_FSR_BACKEND_FSR4_1_LITE_NPU;
         const char *env_sh = getenv("GN_FSR4_SHARPNESS");
         cached.sharpness = (env_sh && *env_sh) ? (float)atof(env_sh) : 0.55f;
         if (cached.sharpness < 0.0f) cached.sharpness = 0.0f;

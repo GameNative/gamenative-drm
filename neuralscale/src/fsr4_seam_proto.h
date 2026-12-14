@@ -25,10 +25,12 @@ extern "C" {
 // Multi-backend IDs shared across Android Vulkan layer, Windows bridge DLLs, and Java/Kotlin UI
 enum {
     WL_FSR_BACKEND_FSR3_GPU        = 0, /* FSR 3.1 (GPU) */
-    // 1 carries no backend: it was XeSS 3.0, removed because its runtime is a closed binary
-    // that no version of this tree can build or verify. The values on either side keep their
-    // numbers, because the app, the bridges and the layer exchange these as integers.
-    WL_FSR_BACKEND_FSR4_0_NPU      = 2, /* FSR 4.0.2 INT8 (Hexagon HTP NPU) */
+    // 1 was XeSS 3.0, whose runtime is a closed binary no version of this tree can build or
+    // verify; 2 was FSR 4.0.2, superseded by 4.1.2 Lite on every unit we serve. Neither is
+    // defined, so nothing can produce a backend that no longer exists. `live_ctrl` packs the id
+    // into one word with the enabled bit and the sharpness, so the numbers are left unused
+    // rather than recycled — that way a stale bridge DLL disagrees about the retired backend
+    // only, not about every backend above the gap.
     WL_FSR_BACKEND_FSR4_1_LITE_NPU = 3, /* FSR 4.1.2 Lite INT8 (Hexagon HTP NPU) */
     WL_FSR_BACKEND_FSR4_1_FULL_NPU = 4, /* FSR 4.1.1 Full INT8 (Hexagon HTP NPU) */
     WL_FSR_BACKEND_FSR4_1_LITE_GPU = 5, /* FSR 4.1.2 Lite INT8 (Adreno Vulkan DP4a GPU) */

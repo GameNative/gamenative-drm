@@ -887,7 +887,6 @@ static const char *resolve_power_mode(void) {
 static const char *backend_display_name(int b) {
     switch (b) {
         case WL_FSR_BACKEND_FSR3_GPU:        return "FSR3.1-GPU";
-        case WL_FSR_BACKEND_FSR4_0_NPU:      return "FSR4.0-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_NPU: return "FSR4.1-Lite-NPU";
         case WL_FSR_BACKEND_FSR4_1_FULL_NPU: return "FSR4.1-Full-NPU";
         case WL_FSR_BACKEND_FSR4_1_LITE_GPU: return "FSR4.1-Lite-GPU";
@@ -1634,21 +1633,18 @@ int wl_fsr4_pipe_dispatch(WlFsr4Pipeline *p, VkCommandBuffer cb,
             backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
         } else if (backend == WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
             backend = WL_FSR_BACKEND_FSR4_1_LITE_GPU;
-        } else if (backend == WL_FSR_BACKEND_FSR4_0_NPU) {
-            backend = WL_FSR_BACKEND_FSR4_1_LITE_NPU;
         }
 #endif
         // A stored value can name a backend this build no longer serves. Everything unknown
-        // becomes FSR 3.1, except 4.0.2, which was superseded by Lite NPU rather than dropped.
+        // becomes FSR 3.1; the retired 4.0.2 spelling never arrives here, because the parser
+        // resolves it to Lite NPU where the string is read.
         if (backend != WL_FSR_BACKEND_FSR3_GPU &&
             backend != WL_FSR_BACKEND_SGSR2_GPU &&
             backend != WL_FSR_BACKEND_FSR4_1_LITE_NPU &&
             backend != WL_FSR_BACKEND_FSR4_1_LITE_GPU &&
             backend != WL_FSR_BACKEND_FSR4_1_FULL_NPU &&
             backend != WL_FSR_BACKEND_FSR4_1_FULL_GPU) {
-            backend = (backend == WL_FSR_BACKEND_FSR4_0_NPU)
-                      ? WL_FSR_BACKEND_FSR4_1_LITE_NPU
-                      : WL_FSR_BACKEND_FSR3_GPU;
+            backend = WL_FSR_BACKEND_FSR3_GPU;
         }
     }
 
