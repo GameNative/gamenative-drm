@@ -5,14 +5,21 @@
 #   NPU off state=offline
 #   NPU off state=absent             (module never loaded this boot — nothing to do)
 #
-# The module itself stays loaded: it cannot be reloaded in the same boot (a second
-# insmod fails with EIO while the platform device it registered is still there), so
-# `rmmod` would leave the DSP unusable until the next reboot. `stop` on the remoteproc
-# state file is what actually releases the DSP: the state goes offline and fastrpc
-# removes /dev/fastrpc-cdsp.
+# Two steps, in this order. `stop` on the remoteproc state file releases the DSP: the
+# state goes offline and fastrpc removes /dev/fastrpc-cdsp. Then the module is unloaded,
+# because creating the platform device is all it was ever needed for, and it has no
+# business staying resident after the session that asked for it.
+#
+# What the unload does not do is give the device back. The platform device stays
+# registered and owned by the stock remoteproc driver, so a second insmod in the same
+# boot fails with EIO (the node already exists) — and never needs to succeed again,
+# because `start` on the state file brings the DSP up without us. Measured on the Odin 3:
+# stop -> rmmod rc=0 -> state=start -> running, /dev/fastrpc-cdsp present, compute-cb@0..12
+# re-registered by the stock driver.
 set -u
 
 RPROC_NAME=32300000.remoteproc-cdsp
+MODULE=enable_cdsp_kcfi
 
 say() { code=$1; shift; echo "NPU $*"; exit "$code"; }
 
@@ -47,4 +54,8 @@ case "$st" in
     *) say 1 "fail state=$st" ;;
 esac
 
-say 0 "off state=$(state)"
+# Creating the device was the module's only job, so it goes now that the session is over.
+# The device it registered stays behind, which is what lets `start` work without it.
+rmmod "$MODULE" 2>/dev/null
+
+say 0 "off state=$(state) module=$(grep -q "^$MODULE " /proc/modules && echo loaded || echo unloaded)"

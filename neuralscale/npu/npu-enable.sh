@@ -11,12 +11,12 @@
 # registers it, the remoteproc driver then brings the DSP up. Two properties of that
 # module shape everything here:
 #
-#   * It can be loaded once per boot. A second insmod fails with EIO while the device is
-#     registered (verified on both devices), and rmmod leaves the registered device
-#     behind, so the module is never unloaded and never probed twice.
-#   * Because the device stays registered, switching the DSP afterwards is just the
-#     standard remoteproc state file: `stop` releases the DSP and its /dev node, `start`
-#     brings it back. That is the enable/disable pair; insmod is a one-time precondition.
+#   * It is needed once per boot, to create the platform device. A second insmod fails
+#     with EIO because the node then already exists — so this script loads it only while
+#     `rpdir` is empty, and after that first time never again.
+#   * The device outlives the module. `stop` releases the DSP and its /dev node, `start`
+#     brings it back, and both work with the module unloaded — the disable script unloads
+#     it after every session, and the next enable goes straight to `start`.
 #
 # The payload carries one directory per kernel (npu/6.6.87/, npu/5.15.123/), because the
 # device is the same node on both but the loader is not: the Odin 3's 6.6 GKI takes the
