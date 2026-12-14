@@ -178,7 +178,6 @@ struct WlFsr411FullGpu {
     pthread_cond_t npu_cv;
     pthread_cond_t npu_done_cv;
     int npu_q_slot[4];
-    int npu_q_sync[4];
     uint32_t npu_q_seq[4];
     uint32_t npu_q_head, npu_q_tail;
     uint32_t last_htp_us;
@@ -514,11 +513,10 @@ static void *f411_npu_exec_worker(void *arg) {
 
     const int is_burst_override = (strcmp(p->power_mode, "burst") == 0);
     int htp_gear = is_burst_override ? 2 : 0;
-    int last_was_sync = -1;
+    int async_inited = 0;
     int htp_is_idle = 0;
     double ema_frame_ms = 22.0;
     double ema_htp_ms = 0.0;
-    double ema_pre_us = 0.0;
     int high_pressure_frames = 0;
     int low_pressure_frames = 0;
     int64_t last_dispatch_ns = 0;
@@ -548,87 +546,31 @@ static void *f411_npu_exec_worker(void *arg) {
         }
         uint32_t qi = p->npu_q_head & 3u;
         int slot = p->npu_q_slot[qi];
-        int is_sync = p->npu_q_sync[qi];
         uint32_t seq = p->npu_q_seq[qi];
         p->npu_q_head++;
         pthread_mutex_unlock(&p->npu_mu);
 
-        // A synchronous frame is the user's own profile: it was chosen for the frame budget and
-        // there is no slack to spend on dividends. An asynchronous one has a queue behind it, so
-        // the cheapest rung that still meets the frame is the right one, and coming back from
-        // idle has to re-assert the profile because the votes were withdrawn.
+        // Every frame is asynchronous, so there is a queue behind it: the cheapest rung that
+        // still meets the frame is the right one, and coming back from idle has to re-assert the
+        // profile because the votes were withdrawn.
         if (p->npu_qnn) {
-            if (is_sync) {
-                if (last_was_sync != 1 || htp_is_idle) {
-                    wl_fsr4_qnn_set_power_mode(p->power_mode);
-                    last_was_sync = 1;
-                    htp_is_idle = 0;
-                    high_pressure_frames = 0;
-                    low_pressure_frames = 0;
-                }
-            } else {
-                if (last_was_sync != 0) {
-                    htp_gear = is_burst_override ? 2 : 0;
-                    last_was_sync = 0;
-                    htp_is_idle = 0;
-                    high_pressure_frames = 0;
-                    low_pressure_frames = 0;
-                    ema_frame_ms = 22.0;
-                    ema_htp_ms = 0.0;
-                    wl_fsr4_qnn_set_power_mode(f411_htp_gear_mode(htp_gear, p->power_mode));
-                } else if (htp_is_idle) {
-                    wl_fsr4_qnn_set_power_mode(f411_htp_gear_mode(htp_gear, p->power_mode));
-                    htp_is_idle = 0;
-                }
+            if (!async_inited) {
+                htp_gear = is_burst_override ? 2 : 0;
+                async_inited = 1;
+                htp_is_idle = 0;
+                high_pressure_frames = 0;
+                low_pressure_frames = 0;
+                ema_frame_ms = 22.0;
+                ema_htp_ms = 0.0;
+                wl_fsr4_qnn_set_power_mode(f411_htp_gear_mode(htp_gear, p->power_mode));
+            } else if (htp_is_idle) {
+                wl_fsr4_qnn_set_power_mode(f411_htp_gear_mode(htp_gear, p->power_mode));
+                htp_is_idle = 0;
             }
         }
 
         int gpu_ready = 0;
-        if (is_sync && p->ev_e1[slot] && p->vk.GetEventStatus) {
-            // The GPU has just been handed this frame's commands, so the wait is one frame of
-            // work and it is predictable: sleep most of the measured average, then spin the
-            // last 200 us. A 3 ms sched_yield loop woke the thread thousands of times a second
-            // to do nothing, and the launch of the graph was the only thing it bought.
-            if (p->vk.GetEventStatus(p->vk.device, p->ev_e1[slot]) == VK_EVENT_SET) {
-                gpu_ready = 1;
-            } else {
-                struct timespec t0, now;
-                clock_gettime(CLOCK_MONOTONIC, &t0);
-                int64_t t0_ns = (int64_t)t0.tv_sec * 1000000000LL + (int64_t)t0.tv_nsec;
-                if (ema_pre_us >= 250.0 && !p->npu_stop) {
-                    int64_t sleep_us = (int64_t)(ema_pre_us * 0.70);
-                    if (sleep_us < 100) sleep_us = 100;
-                    if (sleep_us > 12000) sleep_us = 12000;
-                    struct timespec st = { 0, (long)(sleep_us * 1000LL) };
-                    clock_nanosleep(CLOCK_MONOTONIC, 0, &st, NULL);
-                }
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t spin_start_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
-                const int64_t spin_limit_ns = 200000LL;
-                const int64_t max_wait_ns   = 250000000LL;
-                while (!p->npu_stop) {
-                    if (p->vk.GetEventStatus(p->vk.device, p->ev_e1[slot]) == VK_EVENT_SET) {
-                        gpu_ready = 1;
-                        clock_gettime(CLOCK_MONOTONIC, &now);
-                        int64_t ready_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
-                        double wait_us = (double)(ready_ns - t0_ns) * 1e-3;
-                        if (wait_us >= 50.0 && wait_us <= 25000.0) {
-                            ema_pre_us = (ema_pre_us <= 0.0) ? wait_us : (0.80 * ema_pre_us + 0.20 * wait_us);
-                        }
-                        break;
-                    }
-                    clock_gettime(CLOCK_MONOTONIC, &now);
-                    int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
-                    if ((now_ns - t0_ns) >= max_wait_ns) break;
-                    if ((now_ns - spin_start_ns) < spin_limit_ns) {
-                        sched_yield();
-                    } else {
-                        struct timespec ts = { 0, 100000L };
-                        clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
-                    }
-                }
-            }
-        } else if (p->npu_retire_buf.mapped) {
+        if (p->npu_retire_buf.mapped) {
             // The retire slot is written by a compute pass that follows the graph, so the first
             // look is always too early: one 1 ms sleep covers the common case, then 250 us
             // steps. Polling this at 50 us cost 20 timer wakeups per frame for the same answer.
@@ -678,7 +620,7 @@ static void *f411_npu_exec_worker(void *arg) {
                 last_dispatch_ns = now_ns;
                 ema_htp_ms = (ema_htp_ms <= 0.0) ? ms : (0.80 * ema_htp_ms + 0.20 * ms);
 
-                if (!is_sync && !is_burst_override) {
+                if (!is_burst_override) {
                     if (ema_htp_ms > 0.68 * ema_frame_ms) {
                         high_pressure_frames++;
                         low_pressure_frames = 0;
@@ -709,11 +651,9 @@ static void *f411_npu_exec_worker(void *arg) {
             }
         }
 
-        // Signal whichever event this frame's consumer is waiting on, even after a timeout, so the
-        // GPU can never wait on an event that will not come.
-        if (is_sync && p->ev_e2[slot] && p->vk.SetEvent) {
-            p->vk.SetEvent(p->vk.device, p->ev_e2[slot]);
-        } else if (!is_sync && p->ev_async_done[slot] && p->vk.SetEvent) {
+        // Signal ev_async_done even after a timeout, so the GPU can never wait on an event that
+        // will not come.
+        if (p->ev_async_done[slot] && p->vk.SetEvent) {
             p->vk.SetEvent(p->vk.device, p->ev_async_done[slot]);
         }
 
@@ -1232,7 +1172,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
                                 VkImage exp_img, VkFormat exp_fmt,
                                 VkImage out_img, VkFormat out_fmt, VkImageUsageFlags out_usage,
                                 uint32_t ow, uint32_t oh,
-                                int use_npu, int npu_sync, float sharpness,
+                                int use_npu, float sharpness,
                                 int *out_used_npu,
                                 uint32_t *out_gpu_us,
                                 uint32_t *out_htp_us,
@@ -1496,89 +1436,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
     memcpy(cm + 1024, tensors, sizeof tensors);
 
     int wrote_out = 0;
-    if (active_npu && npu_sync && p->vk.CmdSetEvent && p->vk.CmdWaitEvents && p->ev_e1[0] && p->ev_e2[0]) {
-        // ---- FSR 4.1.1 Full INT8 NPU (SYNC / ZERO-COPY AHB — ONLY 2-3 GPU SHADERS!) ----
-        int ns = (int)(p->npu_frame_idx & 1u);
-        uint32_t seq = (uint32_t)(++p->npu_frame_idx);
-        p->npu_slot_meta_valid[0] = 0;
-        p->npu_slot_meta_valid[1] = 0;
-        if (p->vk.ResetEvent) {
-            p->vk.ResetEvent(p->vk.device, p->ev_e1[ns]);
-            p->vk.ResetEvent(p->vk.device, p->ev_e2[ns]);
-        }
-        VkDeviceAddress in_addr  = p->npu_ahb_addr + (VkDeviceSize)ns * WL_FSR411_FULL_SLOT_STRIDE;
-        VkDeviceAddress out_addr = in_addr + WL_FSR411_FULL_OUT_OFFSET;
-
-        f411_write_frame_descs(p, slot_pre,  vcol, vdep, vmv, vcol, vout_target, in_addr,  WL_FSR411_FULL_IN_BYTES,  pr, preset);
-        f411_write_frame_descs(p, slot_post, vcol, vdep, vmv, vcol, vout_target, out_addr, WL_FSR411_FULL_OUT_BYTES, pr, preset);
-        f411_mem_bar2(p, cb, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT);
-
-        f411_bind_desc_slot(p, cb, slot_pre);
-
-        // Optional pass-00 SPD
-        if (run_spd) {
-            f411_img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-            VkDeviceAddress spd_addr = p->const_buf[slot_pre].addr + 512u;
-            uint32_t push_exp[4] = { (uint32_t)spd_addr, (uint32_t)(spd_addr >> 32), 90u, 93u };
-            p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pipes[0]);
-            p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_exp);
-            p->vk.CmdDispatch(cb, f411_div_up(rw, 64u), f411_div_up(rh, 64u), 1u);
-            f411_img_bar2(p, cb, p->img_exp_out.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            p->spd_was_run = 1;
-        }
-
-        // Pass 1 (prepass) writes [1,542,962,16] S8 directly to AHB+in_off
-        VkDeviceAddress caddr = p->const_buf[slot_pre].addr;
-        uint32_t push_pre[4] = { (uint32_t)caddr, (uint32_t)(caddr >> 32), 0u, 12u };
-        p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pipes[1]);
-        p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_pre);
-        p->vk.CmdDispatch(cb, f411_div_up(F411_UW, 16u), f411_div_up(F411_UH, 16u), 1u);
-
-        f411_mem_bar2(p, cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                      VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
-        p->vk.CmdSetEvent(cb, p->ev_e1[ns], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
-        pthread_mutex_lock(&p->npu_mu);
-        p->npu_slot_done[ns] = 0;
-        {
-            uint32_t qi = p->npu_q_tail & 3u;
-            p->npu_q_slot[qi] = ns;
-            p->npu_q_sync[qi] = 1;
-            p->npu_q_seq[qi] = seq;
-            p->npu_q_tail++;
-        }
-        pthread_cond_signal(&p->npu_cv);
-        pthread_mutex_unlock(&p->npu_mu);
-
-        // Honest 2-segment GPU timer: pause around Sync wait on Hexagon HTP!
-        wl_gpu_timer_pause(&p->timer, &p->vk, cb, tslot);
-        VkMemoryBarrier mb_e2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
-        p->vk.CmdWaitEvents(cb, 1u, &p->ev_e2[ns], VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            1u, &mb_e2, 0u, NULL, 0u, NULL);
-        wl_gpu_timer_resume(&p->timer, &p->vk, cb, tslot);
-
-        // Transition history/recurrent/reproj for postpass (pass-27) + bind AHB+out_off
-        f411_img_bar2(p, cb, p->img_hist.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        f411_img_bar2(p, cb, p->img_recurrent.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        f411_img_bar2(p, cb, p->img_reproj.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-        f411_bind_desc_slot(p, cb, slot_post);
-        uint32_t push_post[4] = { (uint32_t)caddr, (uint32_t)(caddr >> 32), 51u, 63u };
-        p->vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pr->pipes[27]);
-        p->vk.CmdPushConstants(cb, p->pipe_lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, push_post);
-        p->vk.CmdDispatch(cb, f411_div_up(F411_UW, 32u), f411_div_up(F411_UH, 32u), 1u);
-        wrote_out = 1;
-        if (out_used_npu) *out_used_npu = 1;
-    } else if (active_npu) {
+    if (active_npu) {
         // ---- FSR 4.1.1 Full INT8 NPU (ASYNC PIPELINED / ZERO-COPY AHB — ONLY 2-3 GPU SHADERS!) ----
         int cur  = (int)(p->npu_frame_idx & 1u);
         int prev = cur ^ 1;
@@ -1730,7 +1588,6 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
         {
             uint32_t qi = p->npu_q_tail & 3u;
             p->npu_q_slot[qi] = cur;
-            p->npu_q_sync[qi] = 0;
             p->npu_q_seq[qi] = seq;
             p->npu_q_tail++;
         }
@@ -1791,6 +1648,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
         // ---- FSR 4.1.1 Full INT8 GPU (OPTIMIZED ADRENO DP4a: Tier 1.1 direct-out + Tier 1.2 SPD skip) ----
         p->npu_slot_meta_valid[0] = 0;
         p->npu_slot_meta_valid[1] = 0;
+        f411_set_internal_layout(p, cb, 0);
         f411_write_frame_descs(p, slot_pre, vcol, vdep, vmv, vcol, vout_target,
                                p->scratch_buf.addr, p->scratch_buf.size, pr, preset);
         f411_mem_bar2(p, cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -1897,7 +1755,7 @@ int wl_fsr411_full_gpu_dispatch(WlFsr411FullGpu *p, VkCommandBuffer cb,
     if (out_htp_us) *out_htp_us = active_npu ? p->last_htp_us : 0u;
     if (out_dispatches) *out_dispatches = p->dispatches;
     if (out_reason) {
-        if (active_npu) *out_reason = npu_sync ? "ok_fsr411_full_npu_sync" : "ok_fsr411_full_npu_async";
+        if (active_npu) *out_reason = "ok_fsr411_full_npu_async";
         else *out_reason = (preset == 0) ? "ok_fsr411_full_gpu_qual" : "ok_fsr411_full_gpu_perf";
     }
     return 2;

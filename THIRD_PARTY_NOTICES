@@ -55,6 +55,31 @@ The Windows bridge DLLs the application ships are built from sources vendored in
 `build_win_dlls.ps1`), which is the corresponding source GPL-3 requires to travel
 with those binaries.
 
+`neuralscale/npu/` carries the CDSP modules and the two scripts that switch them, which
+the application runs as root through the device's own pservice binder. The scripts are
+this project's own work, GPL-3.0-or-later. One directory per kernel, because each kernel's
+loader refuses the other's image: `neuralscale/npu/<kernel>/enable_cdsp_<kernel>.ko`, built
+from `neuralscale/npu/<kernel>/src/`. The modules themselves are not ours:
+
+**`6.6.87/enable_cdsp_6.6.87.ko`** — registers the `32300000.remoteproc-cdsp` platform
+device that AYN ships disabled on the Odin 3 Portal. **GPL-2.0**, by **yantalibal-null**
+(`yantalibal-null/Nexagon-sm8750`): `neuralscale/npu/6.6.87/src/mod.c` and `mod_meta.S` are
+that project's `src/mod.c` and the `mod_meta.S` printed in its
+`AYN_Odin3_Ultra_Hexagon_NPU_Guide.md`, carried here unmodified. The binary is **built from
+those two files by `tools/build-npu-module.sh`**, not copied from anywhere:
+`tools/build-npu-module.sh` runs the guide's own three commands (clang, `ld.lld -r`,
+llvm-objcopy) and the result is byte-identical to the image tested on an Odin 3,
+`a06279d165713227cb8ee0e36967ccb83309278d814de34979953e5253815c1c`, 8360 bytes. The source
+travels in this repository because GPL-2 requires it to travel with the binary, and the
+build is reproducible from this checkout alone.
+
+**`5.15.123/enable_cdsp_5.15.123.ko`** — the same device registration for the Android 13 /
+5.15.123 kernel, where a hand-assembled image will not survive the loader: it faults in
+`flush_module_icache` at `insmod`, so this one is built by Kbuild against a 5.15 arm64 tree
+(`neuralscale/npu/5.15.123/src/`, `tools/build-npu-module-5.15.sh`) with the target
+kernel's symbol CRCs supplied through `KBUILD_EXTRA_SYMBOLS`. Same upstream logic and the same
+GPL-2.0 provenance as the module above; the source for it is that directory.
+
 GameNative's `THIRD_PARTY_NOTICES` records the same split.
 
 ---

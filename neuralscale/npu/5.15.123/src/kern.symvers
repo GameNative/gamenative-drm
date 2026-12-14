@@ -1,0 +1,6 @@
+0x0222dd63	module_layout	vmlinux	EXPORT_SYMBOL	
+0x92997ed8	_printk	vmlinux	EXPORT_SYMBOL	
+0x160c9308	of_find_node_opts_by_path	vmlinux	EXPORT_SYMBOL	
+0xba82ac8f	of_find_property	vmlinux	EXPORT_SYMBOL	
+0x9b0800fe	of_platform_device_create	vmlinux	EXPORT_SYMBOL	
+0xdf7a4c69	__ubsan_handle_cfi_check_fail_abort	vmlinux	EXPORT_SYMBOL	

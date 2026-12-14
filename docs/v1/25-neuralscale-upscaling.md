@@ -99,17 +99,23 @@ NPU milliseconds. A per-container setting only ever *seeds* that word.
 
 ### The backends behind it
 
-One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between eight
+One `wl_fsr4_pipe_dispatch(p, cb, frame, cfg, out)` call picks between seven
 backends (`fsr4_seam_proto.h`, `WL_FSR_BACKEND_*`):
 
 | # | backend | where it runs | shape |
 |---|---|---|---|
 | 0 | FSR 3.1 | Adreno, compute | 3 passes (`fsr3_prepare`, `fsr3_accumulate`, `fsr3_rcas`), size-agnostic |
-| 2 | FSR 4.0.2 INT8 | Hexagon HTP | 103-op U-Net, compiled on device by `libQnnHtpPrepare.so`, cached |
 | 3 | FSR 4.1.2 Lite INT8 | HTP or Adreno | 11 passes around a 31-op network, 27 392 B weights, 25 027 392 B scratch |
 | 4 | FSR 4.1.1 Full INT8 | HTP or Adreno | 28 passes, 20 880 256 B scratch |
 | 5, 6 | 4.1.2 Lite / 4.1.1 Full | Adreno DP4a | as above on the GPU |
 | 7 | Snapdragon GSR 2 | Adreno, compute | 3 passes (`sgsr2_convert`, `sgsr2_activate`, `sgsr2_upscale`) + RCAS, size-agnostic |
+| 8 | Automatic | whatever the ladder picks | see the tuning section |
+
+Ids 1 and 2 are gaps, not backends: 1 was XeSS 3.0 and 2 was FSR 4.0.2, both retired. Neither
+id is defined, so nothing can produce them. The spellings still parse — `xess` lands on FSR 3.1,
+and `fsr4_0_npu` / `fsr4_npu` / `fsr4` / `npu` land on 4.1.2 Lite NPU, which superseded 4.0.2 on
+every unit we serve — and the app sends any value it no longer recognises to Automatic rather
+than leaving the feature silently off.
 
 `FSR 4.1.1 Full (NPU)` is not a fourth model: without the external BananaNative
 v81 pack it runs 4.1.2 Lite on the NPU. The author's ranking, from his replies in
@@ -118,8 +124,9 @@ the thread, puts 4.1.2 Lite NPU first for fidelity with no graphical issues, FSR
 last.
 
 **SGSR 2 is the one backend with no fixed target.** Every FSR 4 path renders into
-1920×1080 internally and blits out, which is why a container of any other size
-cannot run them at all; `sgsr2_gpu.c` takes `renderSize`/`displaySize` as data,
+1920×1080 internally and blits out, so a container of any other size runs them with one
+linear scale rather than not at all — above 1080p that scale only magnifies what the model
+produced, which is a quality ceiling rather than a refusal; `sgsr2_gpu.c` takes `renderSize`/`displaySize` as data,
 dispatches at `(dim + 7) / 8`, and rebuilds its targets in `s2_ensure_targets`
 whenever a dimension changes — including mid-session, so a game that moves its
 render size keeps working. It reads a reactive mask and the game's exposure
@@ -194,6 +201,67 @@ resolves), loads the arch stub, pushes skel and `.cat` files onto
 user setting. Graphs land in `filesDir/fsr4/v81/` as `nf4_k1h.bin` (2×) and
 `nf4up_k1h.bin` (3×); the built-in path compiles its 103-op graph on a background
 thread and caches it.
+
+### Switching the DSP on
+
+Every row above assumes the CDSP is running. Neither handheld ships it that way: the
+devicetree marks `32300000.remoteproc-cdsp` `status = "no"`, so nothing registers the
+platform device, `qcom_q6v5_pas` never probes it and the FastRPC node the QNN runtime opens
+does not exist. `neuralscale/npu/` closes that gap — a module that rewrites `status` through
+the node's writable property value and calls `of_platform_device_create()`, plus two
+scripts the app runs as root through the device's own pservice binder (no Magisk, no `su`).
+
+The layout is one directory per kernel — `npu/<kernel>/enable_cdsp_<kernel>.ko`, built from
+`npu/<kernel>/src/` — because each kernel's loader refuses the other's image, and so is the
+build. The gate is the **symbol CRC, not the build string**: both 5.15 units (Nova and RP6)
+run kernels from the same source tree and differ only in their localversion commit, so their
+`__versions` tables are identical and the one 5.15 image loads on both even though its own
+vermagic reads `5.15.194-…` — these vendor kernels do not enforce vermagic, while
+`module_layout`'s CRC is checked. On a new device, dump the CRCs from `/vendor/lib/modules`
+before building anything (`kofacts.py` in the notes does it); only a differing CRC justifies a
+fourth image. The Odin 3's 6.6 GKI has no headers to build against, so its image is
+hand-assembled (`6.6.87/src/mod.c` + `mod_meta.S`, which supplies the kCFI type words,
+`__versions` CRCs, `__this_module` and the PLT padding modpost would normally generate). A
+5.15 kernel refuses that approach: a hand-built image gets as far as `flush_module_icache`
+and faults, so the Nova's image is an ordinary Kbuild product (`5.15.123/src/`, built
+against a 5.15 arm64 tree with the target's CRCs handed to modpost through
+`KBUILD_EXTRA_SYMBOLS`). `npu-enable.sh` derives both the directory and the file name from
+`uname -r` and refuses anything else before it loads a thing.
+
+Two device facts differ between them, and both matter to a script rather than to this
+layer. 6.6 creates `/dev/fastrpc-cdsp`; 5.15's vendor FastRPC keeps one node
+(`/dev/adsprpc-smd`) for every DSP and selects the CDSP by domain id 3 — `cdsprpcd` then
+logs `remote_handle_open ... on domain 3` and its handles show up as
+`cdsprpcd_<pid>_<n>_3` under `/sys/kernel/debug/adsprpc/`, which is the check that the NPU
+side is actually reachable rather than merely powered. The module also cannot be reloaded
+within a boot (a second `insmod` fails with EIO while the device it registered exists, and
+`rmmod` leaves the device behind), so enabling is the module once and then the remoteproc
+`state` file — that is what makes disable/enable cheap.
+
+Turning the DSP on is necessary but not sufficient, and the gap took three things to close on a
+v73 unit (Nova, RP6 — both QCS8550):
+
+- **The arch pair.** The payload shipped stubs and skels for V79/V81 only, so QNN found no v73
+  pair and `QnnDevice_create` returned `0x36b1` (14001, INVALID_CONFIG). It now carries
+  `libQnnHtpV73Stub.so` and `adsp/libQnnHtpV73Skel.so` from the same QAIRT build as the host
+  libraries (2.48.40.260702151143). A pair borrowed from the device's own Android 13 firmware is
+  refused by this host even though the arch matches — the host validates stub against skel.
+- **A linker namespace that can see both halves.** The stub's `DT_NEEDED` is the bare soname
+  `libcdsprpc.so`, resolved in whichever namespace the stub is loaded from, and QNN loads the
+  stub itself in the process's default namespace where `/vendor/lib64` does not exist. The layer
+  now creates a SHARED namespace parented on `sphal`, with the payload directory prepended to the
+  search path, and loads the core, the stub and the FastRPC client through it. ISOLATED does not
+  work: it has to be granted every library the chain needs, and `libc.so` alone makes that
+  impractical. A payload-local copy of `libcdsprpc.so` does not work either — it then fails on
+  `vendor.qti.hardware.dsp@1.0.so`, which is the whole vendor library set.
+- **`vtcmSizeInMB` and the `v81/` cache path.** These stay as they are and are harmless: they are
+  the graph's tensor dimensions and its on-device compile target, not an arch gate. QNN picks the
+  skel for the DSP it finds.
+
+Verified on the Nova: `npu=1`, `npu_state=ready`, `backend_tag=FSR4.1-Lite-NPU`,
+`reason=ok_fsr412_lite_npu_async`, with gameplay rendering normally. The graph runs in ~14.5 ms
+there against ~5.8 ms for the Lite GPU path, so on QCS8550 the NPU is a fidelity choice rather
+than a speed one, and Automatic is expected to prefer the GPU rung on frame time.
 
 ### What the fork actually ships
 
@@ -429,7 +497,7 @@ list.
 | `fsr4_seam_proto.h` | **gamenative-drm**, `neuralscale/` | it is the ABI between the DLLs and the layer; one copy, in the repo that ships the layer |
 | the layer's manifest | **app**, written at launch | its `library_path` is a device path, so it cannot be a build artefact |
 | `fsr4npu_win/*` (bridges) | **app**, prebuilt into the APK | MinGW/x86_64, loaded by the game; nothing in this repo can link it |
-| HTP skels + QNN userspace (8 files, 117.3 MB, 34.8 MB at zstd -19) | **app**, payload (§6.3) | the fork bundles all of it; its README states no restriction and its notices carry no Qualcomm entry |
+| HTP skels + QNN userspace (10 files, 129.6 MB, 37.6 MB at zstd -19) | **app**, payload (§6.3) | the fork bundles all of it; its README states no restriction and its notices carry no Qualcomm entry |
 | backend / sync / sharpness / control file | **app** | per-container settings, §8 |
 | the HUD's per-frame GPU/NPU milliseconds | **app**, read from the layer's status file | the layer already publishes it |
 
@@ -570,8 +638,7 @@ runs an upscaler.
 - **The class falls back.** `effectiveBackend` answers `GPU` when the stored class is `NPU`
   and that pair is absent.
 - **The control seed** is written in the layer's own grammar
-  (`GN_FSR4_CTRL_FILE`: `enabled=`, `backend=`, `npu_sync=` and
-  `sharpness=` as a 0–1 float).
+  (`GN_FSR4_CTRL_FILE`: `enabled=`, `backend=` and `sharpness=` as a 0–1 float).
 - **The rest of the layer's inputs are the app's to supply**, because the layer
   cannot read them: `GN_FSR4_POWER` (NPU voltage corner), `GN_FSR4_PRESET`
   (`ultraperf` forces the 3× model), `GN_FSR4_STATUS_FILE` (no default — unset
@@ -803,16 +870,16 @@ Two consequences worth stating in the code, not just here:
 
 | item | source | notes |
 |---|---|---|
-| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`auto`, `fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; `fsr4_0_npu` is retired the same way and lands on Lite NPU. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
+| Backend choice | per-container **seed**, live override in-session | seven values, each the layer's own ID verbatim (`auto`, `fsr3_gpu`, `fsr4_1_lite_npu`, `fsr4_1_full_npu`, `fsr4_1_lite_gpu`, `fsr4_1_full_gpu`, `sgsr2_gpu`, plus `off`), so `backend_from_str` receives what it parses and the app keeps no second mapping to drift. `fsr4_1_full_npu` and `fsr4_1_full_gpu` are retired and land on the Lite backend of the same half; any value the app does not recognise — a retired id, or a container written by a build older than this one — becomes `auto`. The NPU rows are gated on the payload's QNN runtime and an arch skel, not on a device probe — QNN reports its own failure when a unit has no compute PD |
 | `auto` | the layer's own chooser, seeded per container | 30-second averages of active gameplay, a 180-frame floor before the first decision, a 60-second cooldown after any downgrade, and a per-session fault blacklist. It starts on Lite NPU where an HTP pack is installed and on FSR 3.1 elsewhere, then walks the ladder in either direction. NPU is never chosen without a pack, and the Full rungs are compiled out with `WL_ENABLE_DEPRECATED_FSR411_FULL` |
 | Anti-throttling | per container, Automatic mode only, and only while an FPS cap is set | reads `thermal_headroom` and `batt_temp_c` from the control file, steps a full rung down after 30 seconds hot, and climbs back only once headroom is `<= 0.75` and the battery is `<= 39.5 C` |
-| Sync vs async | per-container, switchable live | same-frame wait (low latency) or one frame pipelined, as `npu_sync` |
+| Async pipelining | fixed, not a setting | the worker runs one frame ahead and the GPU waits on `ev_async_done`, so it never blocks on an inference. The fork's switchable sync half was removed on both sides: a same-frame wait puts the whole HTP latency inside the frame, and the last release measured it slower than async on every path that had both |
 | Sharpness | the upscaler's own control | RCAS inside FSR 4, 0–1000 on the wire; gamescope's `--fsr-sharpness` stays with the QuickMenu's filter row and the two never share a value |
 | Layer `.so` | built here by the packager, shipped inside `neuralscale-<version>.tzst` at `layer/` (§6.3) | GPL-3-or-later, same licence family as this repo |
 | Layer manifest | written by the app at launch | a device path, not a build artefact |
 | Bridge DLLs | built from `fsr4npu_win/` with MinGW, shipped in the payload | they are the feature, not glue |
 | AMD `.wpack` graphs, weights, SPIR-V | the same payload, read from `Winlator-NeuralScale` at pack time | AMD MIT; recorded in `THIRD_PARTY_NOTICES` |
-| HTP skels + QNN userspace (8 files, 117.3 MB raw) | **payload** `neuralscale-<version>.tzst`, fetched and pinned (§6.3) | Qualcomm QAIRT redistributables; credit line only, the same posture the fork takes |
+| HTP skels + QNN userspace (10 files, 129.6 MB raw) | **payload** `neuralscale-<version>.tzst`, staged from `neuralscale/qnn/` in this repo (§6.3) | Qualcomm QAIRT redistributables; credit line only, the same posture the fork takes |
 
 Permission is settled. Asked in that thread whether GameNative could take it, the
 author answered "not at all! just add some credits and feel free to implement
