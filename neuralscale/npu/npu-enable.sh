@@ -22,14 +22,29 @@
 # device is the same node on both but the loader is not: the Odin 3's 6.6 GKI takes the
 # hand-assembled image, the Nova's 5.15 takes the one Kbuild built against a matching
 # tree. This picks by kernel version and loads nothing on anything else — a mismatched
-# module is the most likely way to get the stock driver to restart the device. For the
-# same reason panic_on_oops goes to 0 before the load and stays there: the panel is worth
-# more than a reboot on a fault that this module's own load would provoke.
+# module is the most likely way to get the stock driver to restart the device.
+#
+# Nothing this script changes outlives it. The staged module copy is deleted and
+# panic_on_oops goes back to the value it had, on every exit path — including a failure
+# halfway through — because the cleanup hangs off a trap rather than off the happy path.
 set -u
 
 TMP=/data/local/tmp/neuralscale-npu
 RPROC_NAME=32300000.remoteproc-cdsp
+MODULE=enable_cdsp_kcfi
+PANIC_FILE="$TMP/panic_old"
 HERE=$(dirname "$0")
+
+cleanup() {
+    if [ -f "$PANIC_FILE" ]; then
+        v=$(cat "$PANIC_FILE" 2>/dev/null)
+        [ -n "$v" ] && echo "$v" > /proc/sys/kernel/panic_on_oops 2>/dev/null
+    fi
+    rm -f "$PANIC_FILE" "$TMP/module.ko" 2>/dev/null
+    rmdir "$TMP" 2>/dev/null
+    return 0
+}
+trap cleanup EXIT INT TERM HUP
 
 # The kernel an image was built for, e.g. 6.6.87 out of 6.6.87-android15-8-maybe-dirty-4k.
 # Both halves are pinned: the directory the module lives in, and the checksum it must have.
@@ -80,15 +95,22 @@ pick_module || say 0 "skip reason=kernel-$(uname -r)"
 if [ "$st" != running ]; then
     # The module is the one-time precondition: with the device registered below, every
     # later enable of this boot is the state file alone.
-    if [ -z "$(rpdir)" ] && ! grep -q '^enable_cdsp_kcfi ' /proc/modules; then
+    if [ -z "$(rpdir)" ] && ! grep -q "^$MODULE " /proc/modules; then
         [ -f "$KO" ] || say 1 "fail reason=module-missing"
         sum=$(sha256sum "$KO" 2>/dev/null | cut -d' ' -f1)
         [ "$sum" = "$KO_SHA" ] || say 1 "fail reason=module-changed"
-        mkdir -p "$TMP"
+        mkdir -p "$TMP" || say 1 "fail reason=tmp"
         # The loader wants a root-owned copy; the payload directory is the app's.
         cp "$KO" "$TMP/module.ko" && chmod 644 "$TMP/module.ko" ||
             say 1 "fail reason=copy"
-        echo 0 > /proc/sys/kernel/panic_on_oops
+        # The load is the only step here that can fault the kernel, and at the default
+        # setting a fault in this module's init is a reboot. Lower it first, and refuse the
+        # load if the write did not take: a session without the NPU beats a session that
+        # resets the handheld. The trap puts the old value back.
+        echo "$(cat /proc/sys/kernel/panic_on_oops 2>/dev/null)" > "$PANIC_FILE" 2>/dev/null
+        echo 0 > /proc/sys/kernel/panic_on_oops 2>/dev/null
+        [ "$(cat /proc/sys/kernel/panic_on_oops 2>/dev/null)" = 0 ] ||
+            say 1 "fail reason=panic_on_oops"
         insmod "$TMP/module.ko" 2>/dev/null
         rc=$?
         [ "$rc" -eq 0 ] || say 1 "fail state=$(state) insmod=$rc"
