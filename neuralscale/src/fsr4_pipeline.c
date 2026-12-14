@@ -28,18 +28,13 @@
 #define F4_LOGW(...) __android_log_print(ANDROID_LOG_WARN, F4_TAG, __VA_ARGS__)
 #define F4_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, F4_TAG, __VA_ARGS__)
 
-// FSR 4.1.1 Full is compiled but not served. The fork serves it (its manager ships the same switch
-// at 1, after fixing a missing descriptor at index 11u), and enabling ours reaches the graph on
-// both HTP generations and wedges it on both:
-//   Hexagon v73 (QCS8550)  compiled, dispatched 7 frames, then
-//      fastrpc_wait_for_completion: poll mode timeout (0 us) for handle ..., sc 0x4040300
-//      with htp_us 0, a solid blue frame and 0.2 fps
-//   Hexagon v79 (CQ8725S)  dispatched 29 frames with real inferences (htp_us 7.2 ms), then the
-//      dispatch count and htp_us both froze, the frame went green and then black, GPU 0%
-// The GPU half fails the same way from a cold start (6 frames, then frozen, guest process gone) at
-// 27 ms a frame where Lite GPU costs 3.5, so this is the Full path itself and not the DSP
-// transport. A hang is not a slow path, and a row that wedges a session is worse than a row that
-// is absent, so it stays off until it is understood. Everything below the switch still builds.
+// FSR 4.1.1 Full is compiled but not served, on either half. Serving it was measured twice: the
+// graph compiles and dispatches on v73 (7 frames) and v79 (29 frames at 7.2 ms HTP) and then the
+// frame loop stops retiring, and the GPU-only path does the same from a cold start after six
+// frames at 27.5 ms a frame where Lite GPU costs 3.5. Restoring the missing
+// `f411_set_internal_layout(p, cb, 0)` on the GPU path changed neither number, so the layout was a
+// real omission but not this fault. A row that wedges a game is worse than a row that is absent;
+// everything below the switch still builds.
 #define WL_ENABLE_DEPRECATED_FSR411_FULL 0
 
 // Smart Automatic tuning. The window is long on purpose: a decision made every couple of
