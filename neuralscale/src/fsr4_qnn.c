@@ -40,6 +40,9 @@ typedef int (*pfn_rpcmem_to_fd)(void *po);
 typedef Qnn_ErrorHandle_t (*pfn_qnn_get_providers)(const QnnInterface_t ***list, uint32_t *n);
 typedef Qnn_ErrorHandle_t (*pfn_qnn_sys_get_providers)(const QnnSystemInterface_t ***list, uint32_t *n);
 typedef const fsr4_native_handle *(*pfn_ahb_get_native_handle)(const AHardwareBuffer *buf);
+typedef int  (*pfn_ahb_allocate)(const AHardwareBuffer_Desc *desc, AHardwareBuffer **out);
+typedef void (*pfn_ahb_release)(AHardwareBuffer *buf);
+typedef int  (*pfn_ahb_send_handle)(const AHardwareBuffer *buf, int sock);
 
 typedef struct {
     int refs;
@@ -410,6 +413,49 @@ static void request_rpc_first(qnn_rt *rt, const char *dir) {
     if (rc != 0) F4_LOGW("remote_handle_control unsigned PD returned %d (continuing)", rc);
 }
 
+// The three AHardwareBuffer entry points this file needs live in libandroid.so, and linking
+// that turns into a DT_NEEDED the guest's loader has to resolve before any of our code runs --
+// which not every device's namespace can do, for a layer that would otherwise load and quietly
+// use its GPU path. So they are resolved at use instead of at load: dlsym on the default scope
+// first, because the guest usually has it already, then an explicit dlopen for the case where
+// the layer itself is what pulls it in. Absent is a supported answer -- the AHB tier reports
+// itself unavailable and qnn_ahb_alloc falls through to rpcmem.
+static struct {
+    pfn_ahb_allocate    allocate;
+    pfn_ahb_release     release;
+    pfn_ahb_send_handle send_handle;
+    int tried;
+} g_ahb;
+
+static void ahb_api_resolve(void) {
+    if (g_ahb.tried) return;
+    g_ahb.tried = 1;
+    g_ahb.allocate    = (pfn_ahb_allocate)dlsym(RTLD_DEFAULT, "AHardwareBuffer_allocate");
+    g_ahb.release     = (pfn_ahb_release)dlsym(RTLD_DEFAULT, "AHardwareBuffer_release");
+    g_ahb.send_handle = (pfn_ahb_send_handle)dlsym(RTLD_DEFAULT, "AHardwareBuffer_sendHandleToUnixSocket");
+    if (g_ahb.allocate && g_ahb.release && g_ahb.send_handle) return;
+
+    void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("/system/lib64/libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) {
+        F4_LOGI("libandroid.so not resolvable; the AHardwareBuffer tier is unavailable");
+        return;
+    }
+    if (!g_ahb.allocate)    g_ahb.allocate    = (pfn_ahb_allocate)dlsym(lib, "AHardwareBuffer_allocate");
+    if (!g_ahb.release)     g_ahb.release     = (pfn_ahb_release)dlsym(lib, "AHardwareBuffer_release");
+    if (!g_ahb.send_handle) g_ahb.send_handle = (pfn_ahb_send_handle)dlsym(lib, "AHardwareBuffer_sendHandleToUnixSocket");
+}
+
+static int ahb_available(void) {
+    ahb_api_resolve();
+    return g_ahb.allocate && g_ahb.release && g_ahb.send_handle;
+}
+
+static void ahb_release(AHardwareBuffer **buf) {
+    if (*buf && g_ahb.release) g_ahb.release(*buf);
+    *buf = NULL;
+}
+
 static int extract_ahb_dmabuf(qnn_ahb *b, uint64_t min_bytes) {
     pfn_ahb_get_native_handle get_nh = (pfn_ahb_get_native_handle)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
     if (!get_nh) {
@@ -433,7 +479,7 @@ static int extract_ahb_dmabuf(qnn_ahb *b, uint64_t min_bytes) {
     }
     int sv[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
-    int s = AHardwareBuffer_sendHandleToUnixSocket(b->ahb, sv[0]);
+    int s = g_ahb.send_handle(b->ahb, sv[0]);
     if (s != 0) { close(sv[0]); close(sv[1]); return -1; }
     char payload[256], cbuf[CMSG_SPACE(sizeof(int) * 16)];
     struct iovec iov = {payload, sizeof payload};
@@ -477,7 +523,7 @@ static void qnn_ahb_free(qnn_ahb *b) {
         if (b->mapped) { munmap(b->mapped, b->bytes); b->mapped = NULL; }
         if (b->dmabuf_fd >= 0) { close(b->dmabuf_fd); b->dmabuf_fd = -1; }
     }
-    if (b->ahb) { AHardwareBuffer_release(b->ahb); b->ahb = NULL; }
+    ahb_release(&b->ahb);
     if (b->lib_nativewin) { dlclose(b->lib_nativewin); b->lib_nativewin = NULL; }
     if (b->lib_rpc) { dlclose(b->lib_rpc); b->lib_rpc = NULL; }
     b->rpc_free = NULL;
@@ -497,9 +543,10 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
     desc.layers = 1;
     desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
     desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | (1ULL << 24);
-    if (AHardwareBuffer_allocate(&desc, &b->ahb) != 0 || !b->ahb) {
+    if (!ahb_available()) return 0;
+    if (g_ahb.allocate(&desc, &b->ahb) != 0 || !b->ahb) {
         desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
-        if (AHardwareBuffer_allocate(&desc, &b->ahb) != 0) b->ahb = NULL;
+        if (g_ahb.allocate(&desc, &b->ahb) != 0) b->ahb = NULL;
     }
     if (b->ahb) {
         b->dmabuf_fd = extract_ahb_dmabuf(b, (uint64_t)bytes);
@@ -517,8 +564,7 @@ static int qnn_ahb_alloc(qnn_ahb *b, size_t bytes, size_t dline) {
         } else {
             F4_LOGW("extract_ahb_dmabuf(%zu B) failed; trying rpcmem fallback", bytes);
         }
-        AHardwareBuffer_release(b->ahb);
-        b->ahb = NULL;
+        ahb_release(&b->ahb);
     }
 
     // Tier 3: FastRPC rpcmem ION buffer (works on all Qualcomm SoCs including non-AHB drivers)

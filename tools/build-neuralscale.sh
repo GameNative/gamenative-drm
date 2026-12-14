@@ -49,12 +49,15 @@ CC="$BIN/aarch64-linux-android28-clang"
 OUT="$ROOT/target/aarch64-linux-android/release"
 CFLAGS=(-fPIC -O3 -DNDEBUG)
 DEFINES=(-DANDROID -DVK_USE_PLATFORM_ANDROID_KHR=1)
-# -landroid: AHardwareBuffer_* live in libandroid/libnativewindow, not libc, and
-# an unresolved import there fails dlopen of the whole layer in the guest.
-# -lm: log2 and friends. Both are in the upstream CMakeLists' link line
+# No -landroid. AHardwareBuffer_* are resolved with dlsym at first use (fsr4_qnn.c), so the
+# layer carries no DT_NEEDED on libandroid.so: a NEEDED there is a load-time obligation the
+# guest's namespace has to satisfy before any of our code runs, and not every device does.
+# With the imports gone the AHB tier reports itself unavailable and qnn_ahb_alloc falls
+# through to rpcmem, which is a GPU-path session rather than a layer that will not load.
+# -lm: log2 and friends. Both it and -llog are in the upstream CMakeLists' link line
 # (`android log dl m`), and dropping either leaves dangling imports that a
 # host-side readelf spot-check does not show -- tools/check-elf-deps.sh does.
-LINK_EXTRA=(-Wl,--strip-all -Wl,-z,max-page-size=16384 -landroid -llog -lm)
+LINK_EXTRA=(-Wl,--strip-all -Wl,-z,max-page-size=16384 -llog -lm)
 
 # -Wall -Wextra, and exactly the two exemptions the vendored code's own CMakeLists
 # takes: Vulkan structs are initialised positionally to their first members
