@@ -302,6 +302,9 @@ const ALLOWED_COMMANDS: &[&str] = &[
     // Dirties the backend and re-polls it: the connector's mode list is read
     // again, so a rate the app changed mid-session becomes the mode.
     "backend_set_dirty",
+    // Whether gamescope draws the cursor into its frame: 0 = never,
+    // 1 = its default. The app's show-cursor setting reaches it through this.
+    "cursor_composite",
 ];
 
 /// Whether the session is suspended. Under the `auto`/`manual` suspend policy
