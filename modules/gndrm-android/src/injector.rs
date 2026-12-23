@@ -107,6 +107,28 @@ mod gsprivate {
 }
 use gsprivate::client::gamescope_private::{Event as GsPrivateEvent, GamescopePrivate};
 
+// gamescope's input-method protocol, vendored (from gamescope, MIT). A client
+// on the seat can commit text: gamescope builds its own keymap of spare
+// keycodes for the string's keysyms (src/ime.cpp type_text), so any script
+// reaches the focused window whatever the seat's layout. Key events cannot
+// carry a keysym; this is the route for characters no key has.
+#[allow(dead_code, non_camel_case_types, unused_imports, clippy::all)]
+mod gsime {
+    pub mod client {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!("protocols/gamescope-input-method.xml");
+        }
+        use self::__interfaces::*;
+        wayland_scanner::generate_client_code!("protocols/gamescope-input-method.xml");
+    }
+}
+use gsime::client::gamescope_input_method::{Event as GsImeEvent, GamescopeInputMethod};
+use gsime::client::gamescope_input_method_manager::GamescopeInputMethodManager;
+
 /// Minimal xkb keymap (validated against libxkbcommon: compiles with 8
 /// mods, 0 layouts). Contents barely matter: gamescope forces its seat
 /// keymap onto every device it adopts (`wlserver_new_input` keyboard path).
@@ -122,6 +144,8 @@ enum InputEvent {
     PointerButton(i32, bool),
     PointerAxis(i32, f32),
     Key(i32, bool),
+    /// Committed text (UTF-8): typed through the gamescope input method.
+    Text(String),
     /// An allowlisted concommand and its value, run through
     /// `gamescope_private.execute`.
     Command {
@@ -277,6 +301,13 @@ pub fn pointer_axis(axis: i32, value: f32) {
 }
 pub fn key(code: i32, pressed: bool) {
     post(InputEvent::Key(code, pressed));
+}
+
+/// Type committed text in any script through gamescope's input method.
+pub fn text(text: String) {
+    if !text.is_empty() {
+        post(InputEvent::Text(text));
+    }
 }
 
 /// Frame-rate cap asked of gamescope; u32::MAX = nothing pending.
@@ -443,6 +474,12 @@ struct State {
     gs_private: Option<GamescopePrivate>,
     /// gamescope's ReShade global; absent if the build has no ReShade support.
     gs_reshade: Option<GamescopeReshade>,
+    /// gamescope's input-method global and the object on the seat; absent if
+    /// not offered or the seat already has an input method.
+    gs_ime_manager: Option<GamescopeInputMethodManager>,
+    gs_ime: Option<GamescopeInputMethod>,
+    /// Last serial gamescope's `done` event carried; commit must echo it.
+    gs_ime_serial: u32,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -487,6 +524,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.gs_reshade =
                         Some(registry.bind::<GamescopeReshade, _, _>(name, 1, qh, ()));
                 }
+                "gamescope_input_method_manager" => {
+                    state.gs_ime_manager =
+                        Some(registry.bind::<GamescopeInputMethodManager, _, _>(name, version.min(3), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -514,6 +555,37 @@ empty_dispatch!(ZwlrVirtualPointerV1);
 empty_dispatch!(ZwpVirtualKeyboardManagerV1);
 empty_dispatch!(ZwpVirtualKeyboardV1);
 empty_dispatch!(wayland_client::protocol::wl_display::WlDisplay);
+
+impl Dispatch<GamescopeInputMethodManager, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _manager: &GamescopeInputMethodManager,
+        _event: <GamescopeInputMethodManager as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<GamescopeInputMethod, ()> for State {
+    fn event(
+        state: &mut Self,
+        _ime: &GamescopeInputMethod,
+        event: GsImeEvent,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            GsImeEvent::Done { serial } => state.gs_ime_serial = serial,
+            GsImeEvent::Unavailable => {
+                state.gs_ime = None;
+                log_warn!("{}", format_args!("input method unavailable (another is on the seat)"));
+            }
+        }
+    }
+}
 
 impl Dispatch<GamescopeReshade, ()> for State {
     fn event(
@@ -635,6 +707,9 @@ fn connect_and_run(
         gs_control: None,
         gs_private: None,
         gs_reshade: None,
+        gs_ime_manager: None,
+        gs_ime: None,
+        gs_ime_serial: 0,
     };
     event_queue
         .roundtrip(&mut state)
@@ -663,6 +738,17 @@ fn connect_and_run(
             "gamescope_control not offered; fps cap unavailable"
         );
     }
+    if let Some(manager) = &state.gs_ime_manager {
+        state.gs_ime = Some(manager.create_input_method(seat, &qh, ()));
+    } else {
+        log_warn!(
+            "gamescope_input_method_manager not offered; committed text unavailable"
+        );
+    }
+    // Take the input method's initial `done` so the first commit has its serial.
+    event_queue
+        .roundtrip(&mut state)
+        .map_err(|e| format!("{}", format_args!("input method roundtrip: {e}")))?;
     conn.flush()
         .map_err(|e| format!("{}", format_args!("flush: {e}")))?;
     log_info!(
@@ -797,6 +883,12 @@ fn apply(state: &State, ev: InputEvent) {
             }
         }
         InputEvent::Command { name, value } => apply_command(state, name, value),
+        InputEvent::Text(text) => {
+            if let Some(ime) = &state.gs_ime {
+                ime.set_string(text);
+                ime.commit(state.gs_ime_serial);
+            }
+        }
     }
 }
 

@@ -7,6 +7,7 @@
 {
   global:
     Java_app_gamenative_display_GameNativeDrm_nativeKey;
+    Java_app_gamenative_display_GameNativeDrm_nativeText;
     Java_app_gamenative_display_GameNativeDrm_nativePointerAxis;
     Java_app_gamenative_display_GameNativeDrm_nativePointerAbsolute;
     Java_app_gamenative_display_GameNativeDrm_nativePointerButton;
