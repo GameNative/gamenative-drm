@@ -1781,6 +1781,23 @@ pub extern "system" fn Java_app_gamenative_display_GameNativeDrm_nativePointerAx
     }
 }
 
+/// `GameNativeDrm.nativeText(text)` — committed text (UTF-8) typed through
+/// gamescope's input method, for characters no keycode can carry.
+#[no_mangle]
+pub extern "system" fn Java_app_gamenative_display_GameNativeDrm_nativeText(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) {
+    let text: String = match env.get_string(&text) {
+        Ok(s) => s.to_string_lossy().into_owned(),
+        Err(_) => return,
+    };
+    if let Err(e) = std::panic::catch_unwind(|| injector::text(text)) {
+        report_panic("gndrm-input", e.as_ref());
+    }
+}
+
 /// `GameNativeDrm.nativeKey(keyCode, pressed)` — evdev key code.
 #[no_mangle]
 pub extern "system" fn Java_app_gamenative_display_GameNativeDrm_nativeKey(
